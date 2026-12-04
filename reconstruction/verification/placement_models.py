@@ -46,7 +46,7 @@ def main():
         hook = work / 'capture.so'
         subprocess.run(['cc', '-shared', '-fPIC', 'capture.c', '-ldl', '-o', hook], cwd=work, check=True)
         result = subprocess.run([exe, 'cfg.json', '0'], cwd=work, capture_output=True, text=True,
-                                env={**os.environ, 'STDGEN_SEED': '1', 'LD_PRELOAD': str(hook)}, timeout=600)
+                                env={**os.environ, 'STDGEN_SEED': '1', 'LD_PRELOAD': str(hook)}, timeout=1800)
         if result.returncode:
             raise SystemExit(result.stderr or result.stdout)
         observed = sorted(work.glob('model-*.smt2'))

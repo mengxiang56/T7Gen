@@ -38,8 +38,8 @@ def run_count(rows, config, args, root, name):
     config = copy.deepcopy(config)
     config['paths']['outputPath'] = './gds/'
     config['para'].update(NUM_ROWS=rows, H240_ROUTE_ALTERNATIVES=1, H240_KEEP_WIDTH_STEPS=1)
+    config['para']['H240_SECONDS']=args.seconds
     if rows>1:
-        config['para']['H240_SECONDS']=min(600,args.seconds)
         if args.max_metal_layer is not None:
             config['para']['max_metal_layer']=args.max_metal_layer
     (directory / 'config.json').write_text(json.dumps(config, indent=2)+'\n')
@@ -49,7 +49,7 @@ def run_count(rows, config, args, root, name):
             proc = subprocess.run([args.generator, 'config.json', str(args.index)], cwd=directory,
                                   env={**os.environ, 'STDGEN_SEED': str(args.seed)},
                                   stdout=log, stderr=subprocess.STDOUT, timeout=args.seconds)
-            status = 'finished' if proc.returncode == 0 else 'failed'
+            status = 'finished' if proc.returncode == 0 else ('timeout' if proc.returncode == 124 else 'failed')
             rc = proc.returncode
         except subprocess.TimeoutExpired:
             status, rc = 'timeout', None
@@ -143,12 +143,12 @@ def main():
     p.add_argument('output', type=Path, help='new archive directory')
     p.add_argument('--generator', type=Path, default=Path(__file__).resolve().parents[1]/'bin/MGen')
     p.add_argument('--rows', default='1,2,3,4')
-    p.add_argument('--seconds', type=int, default=600)
+    p.add_argument('--seconds', type=int, default=1800)
     p.add_argument('--max-metal-layer',type=int,choices=range(2,6),help='multi-row internal metal ceiling (default M2)')
     p.add_argument('--seed', type=int, default=1)
     args = p.parse_args()
     counts = sorted(set(int(v) for v in args.rows.split(',')))
-    if not counts or min(counts)<1 or not 1<=args.seconds<=600 or args.index<0:
+    if not counts or min(counts)<1 or not 1<=args.seconds<=1800 or args.index<0:
         p.error('positive row counts, positive time budget and nonnegative cell index required')
     args.generator = args.generator.resolve(strict=True)
     config = json.loads(args.config.read_text())

@@ -231,6 +231,8 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         throw std::runtime_error("requested routing grid exceeds supported cell size");
     const auto start=Clock::now();
     const auto deadline=start+std::chrono::seconds(cfg.seconds);
+    std::cout<<"cell-budget seconds="<<cfg.seconds<<" rows="<<cfg.rows
+             <<" router="<<(cfg.negotiated_routing ? "pathfinder" : "population")<<std::endl;
     double evaluation_seconds=0,route_seconds=0;
     struct Timer {
         double& total;

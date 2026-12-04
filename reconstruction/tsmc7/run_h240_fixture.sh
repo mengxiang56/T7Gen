@@ -98,7 +98,7 @@ producer="$src/../bin/MGen"
 if (( legacy )) && [[ -x "$src/../bin/MGen-before-library-neighbors" ]]; then
     producer="$src/../bin/MGen-before-library-neighbors"
 fi
-STDGEN_SEED=${STDGEN_SEED:-1} timeout -k 2s 600s "$producer" n7.json 0 > n7.log
+STDGEN_SEED=${STDGEN_SEED:-1} timeout -k 2s 1800s "$producer" n7.json 0 > n7.log
 if (( ! legacy )); then
     shift 4
     gds="$work/n7/$cell.gds2"

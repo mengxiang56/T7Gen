@@ -9,6 +9,8 @@
 #include "third_party/nlohmann/json.hpp"
 
 #include <algorithm>
+#include <csignal>
+#include <unistd.h>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -38,6 +40,10 @@ stdgen::Config load_config(const char* path) {
                      field(root, "paths", "outputPath", std::string{}),
                      integer("NUM_ROWS"), integer("GS_RELAX"), integer("VT"), integer("LG"),
                      integer("LEXT"), integer("CPP"), integer("TFIN"), integer("NPPN") == 1};
+    const auto seconds=field(root,"para","H240_SECONDS",nlohmann::json(c.max_generation_seconds));
+    if (!seconds.is_number_integer() || seconds<1 || seconds>c.max_generation_seconds)
+        throw std::runtime_error("H240_SECONDS outside 1..1800");
+    c.seconds=seconds.get<int>();
     c.technology = root.value("technology", std::string("asap7"));
     if (c.rows>1 && c.technology=="tsmc7-h240-p57-svt") {
         auto cap=root.at("para").value("max_metal_layer",nlohmann::json(2));
@@ -56,8 +62,7 @@ stdgen::Config load_config(const char* path) {
                 throw std::runtime_error("H240_FIXED_WIDTH_NM must be a whole number of 57 nm sites, at least 114 nm");
             c.fixed_width_nm=width.get<int>();
         }
-        c.seconds=field(root,"para","H240_SECONDS",600);
-        if (c.seconds<1 || c.seconds>600) throw std::runtime_error("H240_SECONDS outside 1..600");
+
     }
     c.save_width_steps=integer("H240_KEEP_WIDTH_STEPS")!=0;
     c.complex_channel=integer("H240_COMPLEX_SEARCH")!=0;
@@ -100,6 +105,14 @@ int main(int argc, char** argv) {
         const long index = std::strtol(argv[2], nullptr, 10);
         std::cout << "Config address: " << argv[1] << '\n';
         auto cfg = load_config(argv[1]);
+        // One wall clock covers input, placement, routing and output even for
+        // backends without a cooperative solver deadline.
+        std::signal(SIGALRM,[](int) {
+            constexpr char message[]="MGen: cell generation wall-clock budget expired\n";
+            (void)!write(STDERR_FILENO,message,sizeof(message)-1);
+            _exit(124);
+        });
+        alarm(cfg.seconds);
         std::cout << cfg.cdl.string() << "\noutput at " << cfg.output.string() << '\n';
         auto cells = stdgen::read_cdl(cfg.cdl,cfg.technology=="tsmc7-h240-p57-svt");
         if (index < 0 || static_cast<unsigned long>(index) >= cells.size())

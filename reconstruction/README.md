@@ -4,6 +4,8 @@ MGen 是 StdGen 的独立 C++ 重构，在 Linux x86-64 上独立生成标准单
 
 ## 运行
 
+每次 MGen 单颗生成默认使用 1,800 秒墙钟预算。ASAP7 和 H240 的单行、多行共用这个上限。显式设置整数 `para.H240_SECONDS`（1–1,800）可指定更短的试验预算。外部 LVS、填充与 DRC 单独计时。
+
 H240 单行后端对超过 24 管的网表先尝试双排共享扩散与按网络布线。原库最大单元 DCCKBD24（124 管）在 600 秒预算内达到单行宽度下界并通过 LVS、布线和填充后 DRC。报告提供逐颗实测、失败结果、默认 GDS 和可复现的运行方式。[600 秒容量和宽度报告](results/tsmc7-scale600/report.md)
 
 重复结构较少的 H240 大单元可以用 `bin/MGen-complex-preview` 和 `para.H240_COMPLEX_SEARCH=1` 尝试双排扩散路径和联合布线。这个入口用于研究。输出 GDS 后须分别检查单体 LVS、详细布线以及填充后阵列 DRC。98 管 CMPE42D4 的实测结果、下界和复现命令见[复杂单元报告](results/tsmc7-complex600/report.md)。
@@ -38,7 +40,9 @@ bash reconstruction/tsmc7/run_h240_fixture.sh --integrate-library "$N7_ROOT" "$Q
 
 ### TSMC7 多行候选
 
-H240/P57 两鳍 SVT 使用同一个 `bin/MGen`。设置 `para.NUM_ROWS` 生成指定行数，设置 `para.H240_ROUTE_ALTERNATIVES=1` 同时输出此次搜索找到的候选。下面的批处理入口默认尝试原库的 1、2、3、4 行，每种行数各限 600 秒。需要新建输出目录，每行分别保存 GDS、输入配置和日志。示例从本次归档读取真实 CMPE42D4 的配置和网表。
+双行反馈搜索沿截线拥塞排名，每批取 20 类行分配。首轮每类试 2 种去镜像块序，次轮复用已测记录，加深至累计 10 种。各类行分配共用单颗预算。[CMPE42D1 分轮实测与覆盖表](results/tsmc7-native-multirow/cmpe42d1-round-quota-dec04/README.md)
+
+H240/P57 两鳍 SVT 使用同一个 `bin/MGen`。设置 `para.NUM_ROWS` 生成指定行数，设置 `para.H240_ROUTE_ALTERNATIVES=1` 同时输出此次搜索找到的候选。下面的批处理入口默认尝试原库的 1、2、3、4 行，每次单颗生成默认限 1,800 秒，包含布局和布线。可显式指定更短预算。需要新建输出目录，每行分别保存 GDS、输入配置和日志。示例从本次归档读取真实 CMPE42D4 的配置和网表。
 
 ```bash
 python3 reconstruction/tsmc7/row_sweep.py \

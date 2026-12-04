@@ -114,11 +114,19 @@ z3::expr crossing_terminals(const Cell& cell, const std::vector<size_t>& group_o
     return cost.simplify();
 }
 
+using BlockOrder=std::vector<std::vector<size_t>>;
+struct OrderSearch {
+    // Patterns stored in the canonical horizontal orientation for this row assignment.
+    std::map<BlockOrder,std::vector<std::vector<bool>>> flips;
+    bool exhausted=false;
+};
+
 void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& groups,
                  const std::vector<Placement>& blocks, int nrows, int fixed_width_nm,
                  const PlacementFeedback* feedback,
-                 const std::function<bool(const std::vector<int>&)>& visit) {
-    if (nrows==1) { visit(std::vector<int>(groups.size())); return; }
+                 const std::function<bool(const std::vector<int>&,unsigned,OrderSearch&)>& visit) {
+    OrderSearch single_pass;
+    if (nrows==1) { visit(std::vector<int>(groups.size()),10,single_pass); return; }
     const bool enumerate=feedback!=nullptr;
     z3::context c;
     z3::optimize opt(c);
@@ -377,12 +385,27 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
                 for (size_t j=0;j<v.rows.size();++j) std::cout<<(j?",":"")<<v.rows[j];
                 std::cout<<'\n';
             }
-            for (const auto& v:batch) {
-                std::cout<<"row-search assignment="<<++visited<<" crossing_terminals="<<v.score[6]<<" rows=";
-                for (size_t j=0;j<v.rows.size();++j) std::cout<<(j?",":"")<<v.rows[j];
-                std::cout<<std::endl;
-                if (visit(v.rows)) return;
+            // Breadth first over a ranked cohort; deepen the same partition
+            // only after every member has had a chance to route two orders.
+            constexpr size_t cohort_size=20;
+            for (size_t first=0;first<batch.size();first+=cohort_size) {
+                size_t end=std::min(first+cohort_size,batch.size());
+                std::vector<OrderSearch> history(end-first);
+                for (unsigned quota:{2u,10u}) {
+                    for (size_t i=first;i<end;++i) {
+                        auto& search=history[i-first];
+                        if (search.exhausted) continue;
+                        const auto& v=batch[i];
+                        std::cout<<"row-search assignment="<<visited+i+1<<" round="<<(quota==2 ? 1:2)
+                            <<" quota="<<quota<<" previous_orders="<<search.flips.size()
+                            <<" crossing_terminals="<<v.score[6]<<" rows=";
+                        for (size_t j=0;j<v.rows.size();++j) std::cout<<(j?",":"")<<v.rows[j];
+                        std::cout<<std::endl;
+                        if (visit(v.rows,quota,search)) return;
+                    }
+                }
             }
+            visited+=batch.size();
         }
         if (!visited) throw std::runtime_error("row-assignment constraints are infeasible");
         return;
@@ -410,7 +433,8 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
             for (size_t i=0;i<result.size();++i) std::cout<<(i?",":"")<<result[i];
             std::cout<<std::endl;
         }
-        if (visit(result) || !enumerate) return;
+        OrderSearch search;
+        if (visit(result,10,search) || !enumerate) return;
         opt.add(z3::mk_or(different));
     }
 }
@@ -528,7 +552,8 @@ void constrain_h240_od_edges(z3::optimize& opt,const std::vector<Placement>& blo
 }
 
 std::optional<Placement> global_placement(const Cell& cell, const std::vector<Placement>& blocks,
-                           const std::vector<int>& rows, int nrows,const PlacementFeedback* feedback,const Config& config) {
+                           const std::vector<int>& rows, int nrows,const PlacementFeedback* feedback,const Config& config,
+                           unsigned order_limit,OrderSearch& search) {
     z3::context ctx;
     z3::optimize opt(ctx);
     const int max_x = static_cast<int>(cell.devices.size()*3 / nrows) + 6;
@@ -662,52 +687,63 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
 
     // Count the simultaneous horizontal mirror once. Exclude each tested flip
     // pattern at any translation, and the complete order after two patterns.
-    using Order=std::vector<std::vector<size_t>>;
-    std::map<Order,unsigned> attempts;
-    constexpr unsigned flip_limit=2, order_limit=10;
+    auto matches_order=[&](const BlockOrder& order,bool mirrored) {
+        auto matches=ctx.bool_val(true);
+        for (const auto& band:order) for (size_t j=1;j<band.size();++j) {
+            const auto& left=vars[band[j-1]].x;
+            const auto& right=vars[band[j]].x;
+            matches=matches && (mirrored ? left>right : left<right);
+        }
+        return matches;
+    };
+    auto exclude=[&](const BlockOrder& order,const std::vector<bool>& flips,bool whole_order) {
+        for (bool mirrored:{false,true}) {
+            auto matches=matches_order(order,mirrored);
+            if (!whole_order) for (size_t i=0;i<vars.size();++i)
+                matches=matches && (vars[i].flip==ctx.bool_val(flips[i]!=mirrored));
+            opt.add(!matches);
+        }
+    };
+    for (const auto& [order,patterns]:search.flips) {
+        if (patterns.size()>=2) exclude(order,patterns.front(),true);
+        else for (const auto& flips:patterns) exclude(order,flips,false);
+    }
     for (;;) {
         placement::remaining(opt,feedback);
         const auto status=opt.check();
         if (status==z3::unsat) {
-            std::cout<<"block-order unsat distinct="<<attempts.size()<<std::endl;
+            search.exhausted=order_limit>2 || search.flips.empty();
+            std::cout<<"block-order unsat distinct="<<search.flips.size()<<std::endl;
             return std::nullopt;
         }
         if (status!=z3::sat) throw std::runtime_error("block-order solver unknown/timeout");
         const auto model=opt.get_model();
-        Order order(nrows);
+        BlockOrder order(nrows);
         std::vector<int> x;
-        auto same_flips=ctx.bool_val(true), reflected_flips=ctx.bool_val(true);
+        std::vector<bool> flips;
         for (size_t i=0;i<vars.size();++i) {
             order[rows[i]].push_back(i);
             x.push_back(model.eval(vars[i].x).get_numeral_int());
-            const bool flip=model.eval(vars[i].flip,true).is_true();
-            same_flips=same_flips && (vars[i].flip==ctx.bool_val(flip));
-            reflected_flips=reflected_flips && (vars[i].flip==ctx.bool_val(!flip));
+            flips.push_back(model.eval(vars[i].flip,true).is_true());
         }
-        auto forward=ctx.bool_val(true), reverse=ctx.bool_val(true);
-        for (auto& row:order) {
-            std::sort(row.begin(),row.end(),[&](size_t a,size_t b){return x[a]<x[b];});
-            for (size_t j=1;j<row.size();++j) {
-                forward=forward && (vars[row[j-1]].x<vars[row[j]].x);
-                reverse=reverse && (vars[row[j-1]].x>vars[row[j]].x);
-            }
-        }
-        Order mirror=order;
-        for (auto& row:mirror) std::reverse(row.begin(),row.end());
-        const auto& canonical=std::min(order,mirror);
-        auto& visits=attempts[canonical];
-        ++visits;
+        for (auto& band:order)
+            std::sort(band.begin(),band.end(),[&](size_t a,size_t b){return x[a]<x[b];});
+        BlockOrder mirror=order;
+        for (auto& band:mirror) std::reverse(band.begin(),band.end());
+        if (mirror<order) {order=std::move(mirror);flips.flip();}
+        auto& patterns=search.flips[order];
+        patterns.push_back(flips);
+        const auto& canonical=order;
         std::cout<<"block-order signature=";
         for (size_t r=0;r<canonical.size();++r) {
             if (r) std::cout<<'/';
             for (size_t j=0;j<canonical[r].size();++j) std::cout<<(j?",":"")<<canonical[r][j];
         }
-        std::cout<<" flip_attempt="<<visits<<" distinct="<<attempts.size()<<std::endl;
+        std::cout<<" flip_attempt="<<patterns.size()<<" distinct="<<search.flips.size()<<std::endl;
         auto p=read(model);
         if (feedback->try_route(p)) return p;
-        if (visits==flip_limit) opt.add(!forward && !reverse);
-        else opt.add(!(forward && same_flips) && !(reverse && reflected_flips));
-        if (attempts.size()==order_limit) return std::nullopt;
+        if (search.flips.size()>=order_limit) return std::nullopt;
+        exclude(order,flips,order_limit==2 || patterns.size()>=2);
     }
 }
 
@@ -746,7 +782,7 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     }
     const int usable = std::min(static_cast<int>(blocks.size()), config.rows);
     std::optional<Placement> result;
-    assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows) {
+    assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search) {
         std::cout << "RowAssignmentCluster : " << cell.name << " : " << usable << '\n';
         for (size_t i=0;i<rows.size();++i) std::cout << "cluster_" << i << " : " << rows[i] << '\n';
         if (config.complex_channel && config.technology=="tsmc7-h240-p57-svt" && config.rows==1 &&
@@ -754,7 +790,7 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
             result=n7::order_blocks(blocks);
             std::cout<<"H240 subset placement: "<<blocks.size()<<" blocks, "<<n7::width(*result)/2<<" nm"<<std::endl;
         } else {
-            result=global_placement(cell,blocks,rows,usable,feedback,config);
+            result=global_placement(cell,blocks,rows,usable,feedback,config,quota,search);
         }
         return result.has_value();
     });

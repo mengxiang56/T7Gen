@@ -17,7 +17,8 @@ struct Config {
     bool complex_channel = false;
     bool save_width_steps = false;
     int max_metal_layer = 2;
-    int seconds = 600;
+    static constexpr int max_generation_seconds = 1800;
+    int seconds = max_generation_seconds;
     bool library_neighbors = false;
     int fixed_width_nm = 0;
     bool static_m0_protection = true;
