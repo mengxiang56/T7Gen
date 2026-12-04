@@ -311,6 +311,7 @@ public:
     std::shared_ptr<HaloCache> halos=std::make_shared<HaloCache>();
     std::shared_ptr<HaloCache> same_net_halos=std::make_shared<HaloCache>();
     const std::vector<int>* landing_cost=nullptr;
+    bool static_m0_protection=true;
     BranchFailures* failures=nullptr;
     bool m2_jumps = false;
     int jump_track=0;
@@ -450,7 +451,7 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
     std::vector<Node> parent(tracks.node_count(),Node{0,0,-1});
     __gnu_pbds::priority_queue<Frontier,Later,__gnu_pbds::pairing_heap_tag> queue;
     std::vector<int> best_cost;
-    if (tracks.landing_cost) best_cost.assign(parent.size(),std::numeric_limits<int>::max());
+    if (tracks.physical_rows) best_cost.assign(parent.size(),std::numeric_limits<int>::max());
     for (Node a:starts) {
         if (!best_cost.empty()) best_cost[tracks.index(a)]=0;
         parent[tracks.index(a)]=a;
@@ -479,7 +480,7 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
             const bool reused=in_use.count(b);
             int next=cost+(reused ? 0 : distance(a,b));
             if (!best_cost.empty()) {
-                if (!reused && b.z==1) next+=(*tracks.landing_cost)[index/tracks.levels];
+                if (tracks.landing_cost && !reused && b.z==1) next+=(*tracks.landing_cost)[index/tracks.levels];
                 if (next>=best_cost[index]) continue;
                 best_cost[index]=next;
             } else if (prev.z!=-1) continue;
@@ -728,7 +729,7 @@ class Population {
         shuffle_job(order);
         Tracks tracks=grid;
         for (auto id:member.genes) if (id) occupy(tracks,id);
-        if (grid.physical_rows) {
+        if (grid.physical_rows && grid.static_m0_protection) {
             std::vector<int> priority(jobs.size());
             for (auto net:order) if (!member.genes[net]) {
                 for (const auto& group:jobs[net].contacts) {
@@ -738,8 +739,11 @@ class Population {
                 }
             }
             std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return priority[a]>priority[b];});
-            if (first) std::rotate(order.begin(),std::find(order.begin(),order.end(),*first),
-                                   std::next(std::find(order.begin(),order.end(),*first)));
+        }
+        // Retry the newly unblocked net first in either ordering mode.
+        if (first) {
+            auto target=std::find(order.begin(),order.end(),*first);
+            std::rotate(order.begin(),target,std::next(target));
         }
         for (auto net:order) {
             if (tracks.expired()) break;
@@ -755,7 +759,7 @@ class Population {
             if (found!=attempts.end()) id=found->second;
             else {
                 std::vector<int> costs;
-                if (grid.physical_rows) {
+                if (grid.physical_rows && grid.static_m0_protection) {
                     costs=protect_landings(tracks,member,net);
                     tracks.landing_cost=&costs;
                 }
@@ -1003,6 +1007,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
     for (const auto& name:pins)
         if (!n7::rail(name) && name!="VBB" && name!="VPP" && !all.count(name)) return {};
     Tracks grid(n7::last_column(p),cfg.cpp/2,cfg.rows,true,cfg.max_metal_layer);
+    grid.static_m0_protection=cfg.static_m0_protection;
     grid.deadline=deadline;
     grid.devices_layout=&p;
     // Protect both M2 ends at a mirrored boundary. A usable VIA1/VIA2

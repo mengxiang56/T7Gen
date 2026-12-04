@@ -20,6 +20,7 @@ struct Config {
     int seconds = 600;
     bool library_neighbors = false;
     int fixed_width_nm = 0;
+    bool static_m0_protection = true;
 };
 
 struct Fet {
