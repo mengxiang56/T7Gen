@@ -51,7 +51,19 @@ inline Rectangle footprint(int col,int t,int z,int w,int h) {
     if (z>=3 && z%4==3 && h>=2*hy) cy=std::clamp(cy,hy,h-hy);
     return {l,m,std::max(0,cx-hx),std::max(0,cy-hy),std::min(w,cx+hx),std::min(h,cy+hy)};
 }
-inline bool track_conflict(const Rectangle& a,const Rectangle& b) {
+enum class NetRelation { Unknown, Same, Different };
+
+// CELL.VIA0.S.1: a narrow M1 covers the via, with centre lines within
+// 5 nm and at least 12.5 nm of parallel projection (units are half nm).
+inline bool centered_via0(const Rectangle& cut,const Rectangle* m1) {
+    return m1 && m1->layer==31 && m1->right-m1->left<=80 &&
+        m1->left<=cut.left && m1->right>=cut.right &&
+        std::abs((m1->left+m1->right)-(cut.left+cut.right))<=20 &&
+        std::min(m1->top,cut.top)-std::max(m1->bottom,cut.bottom)>=25;
+}
+inline bool track_conflict(const Rectangle& a,const Rectangle& b,
+                           NetRelation relation=NetRelation::Unknown,
+                           const Rectangle* m1a=nullptr,const Rectangle* m1b=nullptr) {
     if (a.layer!=b.layer) return false;
     int dx=std::max(a.left-b.right,b.left-a.right);
     int dy=std::max(a.bottom-b.top,b.bottom-a.top);
@@ -59,6 +71,22 @@ inline bool track_conflict(const Rectangle& a,const Rectangle& b) {
     if (a.layer==179) return std::max(dx,dy)<74 && (std::min(dx,dy)<21 || dx*dx+dy*dy<52*52);
     if (a.layer==159 || (a.layer>=51 && a.layer<=54)) {
         int distance=(a.layer==51 && a.mask==b.mask) || a.layer==52 ? 188:100;
+        auto square=[](const Rectangle& cut){return cut.right-cut.left==40 && cut.top-cut.bottom==40;};
+        // Only the audited H240 axis-facing square pairs have these exceptions.
+        // Unknown ownership, corners, bars and higher cuts keep their old halo.
+        if ((a.layer==159 || (a.layer==51 && a.mask!=b.mask &&
+             (a.mask==255 || a.mask==256) && (b.mask==255 || b.mask==256))) &&
+            square(a) && square(b)) {
+            if (dx>=0 && dy<0) {
+                if (relation==NetRelation::Different) distance=84;
+                if (relation==NetRelation::Same) distance=a.layer==159 ? 64 : 74;
+            }
+            if (dy>=0 && dx<0) {
+                if (relation==NetRelation::Different) distance=88;
+                if (relation==NetRelation::Same && a.layer==159)
+                    distance=centered_via0(a,m1a) && centered_via0(b,m1b) ? 40 : 64;
+            }
+        }
         int gx=std::max(dx,0),gy=std::max(dy,0);
         return gx*gx+gy*gy<distance*distance;
     }

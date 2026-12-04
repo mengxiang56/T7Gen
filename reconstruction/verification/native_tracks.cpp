@@ -60,8 +60,43 @@ void check_grid() {
     b.mask=256;
     require(!track_conflict(a,b),"independent mask phase");
 }
-// Each wall occupies every lower metal. A real A* branch and its cuts
-// must cross the wall on the configured last layer, in its legal direction.
+void check_cut_spacing() {
+    const Rectangle a{159,250,0,0,40,40},v{159,250,0,80,40,120};
+    const Rectangle m1{31,255,-17,-40,57,180}, wide{31,255,-21,-40,61,180};
+    const Rectangle offset{31,255,-5,-40,69,180}, short_projection{31,255,-17,17,57,180};
+    using R=NetRelation;
+    require(!track_conflict(a,v,R::Same,&m1,&m1),"aligned same-net VIA0 at 20 nm");
+    for (const auto* bad:{&wide,&offset,&short_projection})
+        require(track_conflict(a,v,R::Same,bad,&m1),"invalid VIA0 narrow M1 exception");
+    require(track_conflict(a,v,R::Different,&m1,&m1),"foreign vertical VIA0");
+    for (int layer:{159,51}) {
+        Rectangle l{layer,255,0,0,40,40},r{layer,256,114,0,154,40};
+        require(!track_conflict(l,r,R::Same) && track_conflict(l,r,R::Different),"37 nm owner split");
+        int own=layer==159 ? 64:74;
+        r.left=40+own;r.right=r.left+40;
+        require(!track_conflict(l,r,R::Same),"inclusive same-net horizontal threshold");
+        --r.left;--r.right;
+        require(track_conflict(l,r,R::Same),"under same-net threshold");
+        r={layer,256,124,0,164,40};
+        require(!track_conflict(l,r,R::Different),"foreign 42 nm horizontal threshold");
+        --r.left;--r.right;require(track_conflict(l,r,R::Different),"foreign below 42 nm");
+        r={layer,256,0,128,40,168};
+        require(!track_conflict(l,r,R::Different),"foreign 44 nm vertical threshold");
+        --r.bottom;--r.top;require(track_conflict(l,r,R::Different),"foreign below 44 nm");
+    }
+    Rectangle l{51,255,0,0,40,40},r{51,255,227,0,267,40};
+    require(track_conflict(l,r,R::Same),"93.5 nm same color VIA1");
+    ++r.left;++r.right;require(!track_conflict(l,r,R::Same),"94 nm same color VIA1");
+    Tracks grid(32,28,2,true,2);
+    const Node source{4,2,2}, neighbor{4,4,2};
+    for (auto relation:{R::Same,R::Different,R::Same}) {
+        Tracks::Bits bits(grid.blocked.size());
+        grid.mark_keepout(bits,source,relation);
+        require(Tracks::has(bits,grid.index(neighbor))==(relation==R::Different),
+                "same-net and foreign via halo caches must stay separate");
+    }
+}
+// A real branch and its cuts must cross each wall on the configured last layer.
 void check_upper_branches() {
     for (int cap:{2,3,4,5}) {
         bool horizontal=cap%2==0;
@@ -105,4 +140,4 @@ void check_feedback() {
     require(p.width==1 && seen.size()==3,"same-width retry before wider tier");
 }
 }
-int main() {check_grid();check_upper_branches();check_feedback();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion\n";}
+int main() {check_grid();check_cut_spacing();check_upper_branches();check_feedback();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion\n";}

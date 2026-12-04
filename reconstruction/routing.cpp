@@ -309,6 +309,8 @@ public:
     bool expired() const {return physical_rows && std::chrono::steady_clock::now()>=deadline;}
     using HaloCache=std::map<Node,std::vector<std::size_t>>;
     std::shared_ptr<HaloCache> halos=std::make_shared<HaloCache>();
+    std::shared_ptr<HaloCache> same_net_halos=std::make_shared<HaloCache>();
+    const std::vector<int>* landing_cost=nullptr;
     BranchFailures* failures=nullptr;
     bool m2_jumps = false;
     int jump_track=0;
@@ -330,21 +332,32 @@ public:
     }
     // SimpleRouter::checkDRC (0x490b60) rejects a metal grid vertex if
     // another net occupies a cardinal neighbor on the same logical level.
-    void mark_keepout(Bits& bits,Node n) const {
+    bool geometry_conflict(Node a,Node b,n7::NetRelation relation) const {
+        int w=n7::x(last)+n7::pitch,h=physical_rows*n7::height;
+        auto box=[&](Node n,int z){return n7::footprint(n.col,n.track,z,w,h);};
+        auto ca=box(a,a.z),cb=box(b,b.z);
+        if (a.z==2 && relation==n7::NetRelation::Same) {
+            auto ma=box(a,3),mb=box(b,3);
+            return n7::track_conflict(ca,cb,relation,&ma,&mb);
+        }
+        return n7::track_conflict(ca,cb,relation);
+    }
+    const std::vector<size_t>& halo(Node n,n7::NetRelation relation) const {
+        auto& cache=relation==n7::NetRelation::Same ? *same_net_halos : *halos;
+        auto [it,inserted]=cache.try_emplace(n);
+        if (inserted) {
+            // M0 pads only cover the adjacent half-CPP columns on this track.
+            const int dc=n.z==1 ? 1:20, dt=n.z==1 ? 0:36;
+            for (int c=std::max(0,n.col-dc);c<=std::min(last,n.col+dc);++c)
+                for (int t=std::max(0,n.track-dt);t<=std::min(top,n.track+dt);++t)
+                    if (geometry_conflict(n,{c,t,n.z},relation)) it->second.push_back(index({c,t,n.z}));
+        }
+        return it->second;
+    }
+    void mark_keepout(Bits& bits,Node n,n7::NetRelation relation=n7::NetRelation::Different) const {
         mark(bits,index(n));
         if (physical_rows) {
-            auto [it,inserted]=halos->try_emplace(n);
-            if (inserted) {
-                int w=n7::x(last)+n7::pitch,h=physical_rows*n7::height;
-                auto rect=n7::footprint(n.col,n.track,n.z,w,h);
-                // Bounds cover the widest pad and the furthest mask keepout.
-                for (int c=std::max(0,n.col-20);c<=std::min(last,n.col+20);++c)
-                    for (int t=std::max(0,n.track-36);t<=std::min(top,n.track+36);++t) {
-                        if (n7::track_conflict(rect,n7::footprint(c,t,n.z,w,h)))
-                            it->second.push_back(index({c,t,n.z}));
-                    }
-            }
-            for (auto i:it->second) mark(bits,i);
+            for (auto i:halo(n,relation)) mark(bits,i);
             return;
         }
         if (n.z==0) return;
@@ -436,13 +449,17 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
                                           Goal goal,Estimate estimate,const std::set<Node>& in_use) {
     std::vector<Node> parent(tracks.node_count(),Node{0,0,-1});
     __gnu_pbds::priority_queue<Frontier,Later,__gnu_pbds::pairing_heap_tag> queue;
+    std::vector<int> best_cost;
+    if (tracks.landing_cost) best_cost.assign(parent.size(),std::numeric_limits<int>::max());
     for (Node a:starts) {
+        if (!best_cost.empty()) best_cost[tracks.index(a)]=0;
         parent[tracks.index(a)]=a;
         queue.push({a,estimate(a),0});
     }
     while (!queue.empty()) {
         if (tracks.expired()) return std::nullopt;
         auto [a,rank,cost]=queue.top(); queue.pop();
+        if (!best_cost.empty() && cost!=best_cost[tracks.index(a)]) continue;
         if (Tracks::has(tracks.blocked,tracks.index(a))) continue;
         if (goal(a)) {
             std::vector<Node> path{a};
@@ -457,9 +474,16 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
         }
         for (Node b:tracks.neighbors(a)) {
             Node& prev=parent[tracks.index(b)];
-            if (prev.z!=-1 || Tracks::has(tracks.occupied,tracks.index(b))) continue;
+            const auto index=tracks.index(b);
+            if (Tracks::has(tracks.occupied,index)) continue;
+            const bool reused=in_use.count(b);
+            int next=cost+(reused ? 0 : distance(a,b));
+            if (!best_cost.empty()) {
+                if (!reused && b.z==1) next+=(*tracks.landing_cost)[index/tracks.levels];
+                if (next>=best_cost[index]) continue;
+                best_cost[index]=next;
+            } else if (prev.z!=-1) continue;
             prev=a;
-            int next=cost+(in_use.count(b) ? 0 : distance(a,b));
             queue.push({b,next+estimate(b),next});
         }
     }
@@ -536,11 +560,8 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
                     if (std::abs(a.z-b.z)!=2) continue;
                     Node cut{a.col,a.track,(a.z+b.z)/2};
                     if (holes.count(cut) || std::find(new_cuts.begin(),new_cuts.end(),cut)!=new_cuts.end()) continue;
-                    auto rect=[&](Node n) {
-                        return n7::footprint(n.col,n.track,n.z,n7::x(tracks.last)+n7::pitch,tracks.physical_rows*n7::height);
-                    };
                     auto conflict=std::find_if(new_cuts.begin(),new_cuts.end(),[&](Node n){
-                        return n.z==cut.z && n7::track_conflict(rect(n),rect(cut));
+                        return n.z==cut.z && tracks.geometry_conflict(n,cut,n7::NetRelation::Same);
                     });
                     if (conflict!=new_cuts.end()) {
                         if (tracks.failures && !observed_pair) observed_pair=std::make_pair(*conflict,cut);
@@ -579,17 +600,16 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
                 if (own_cuts && holes.insert(via).second) {
                     if (Tracks::has(own_cuts->blocked,tracks.index(via))) {
                         if (tracks.failures) {
-                            auto rect=[&](Node n){return n7::footprint(n.col,n.track,n.z,
-                                n7::x(tracks.last)+n7::pitch,tracks.physical_rows*n7::height);};
+                            observed_pair.reset();
                             for (Node prior:holes) if (!(prior==via) && prior.z==via.z &&
-                                n7::track_conflict(rect(prior),rect(via))) {
+                                tracks.geometry_conflict(prior,via,n7::NetRelation::Same)) {
                                 observed_pair=std::make_pair(prior,via); break;
                             }
                             tracks.failures->add(job.name,i,j,"blocked-commit",observed_pair);
                         }
                         return std::nullopt;
                     }
-                    own_cuts->mark_keepout(own_cuts->blocked,via);
+                    own_cuts->mark_keepout(own_cuts->blocked,via,n7::NetRelation::Same);
                     auto index=tracks.index(via);
                     own_cuts->blocked[index/64]&=~(std::uint64_t(1)<<(index%64));
                 }
@@ -683,11 +703,44 @@ class Population {
         pool.push_back(std::move(entry));
         return it->second;
     }
-    void reroute(Candidate& member) {
+    unsigned targeted_rips=0;
+    size_t landing(Node a) const { return grid.index({a.col,a.track,1}); }
+
+    // A contact is lost even if a foreign M0 pad only shadows it. Charge
+    // every candidate M0 vertex whose printed halo reaches this contact.
+    std::vector<int> protect_landings(const Tracks& active,const Candidate& member,size_t net) const {
+        std::vector<int> costs(active.node_count()/active.levels);
+        for (size_t other:net_ids) if (other!=net && !member.genes[other]) {
+            for (const auto& group:jobs[other].contacts) {
+                size_t free=0;
+                for (Node a:group) free+=!Tracks::has(active.blocked,landing(a));
+                if (!free) continue;
+                const int penalty=free==1 ? 4096 : 128/static_cast<int>(free)+1;
+                for (Node a:group) if (!Tracks::has(active.blocked,landing(a)))
+                    for (auto k:grid.halo({a.col,a.track,1},n7::NetRelation::Different))
+                        costs[k/active.levels]=std::min(16384,costs[k/active.levels]+penalty);
+            }
+        }
+        return costs;
+    }
+    void reroute(Candidate& member,std::optional<size_t> first=std::nullopt) {
         auto order=net_ids;
         shuffle_job(order);
         Tracks tracks=grid;
         for (auto id:member.genes) if (id) occupy(tracks,id);
+        if (grid.physical_rows) {
+            std::vector<int> priority(jobs.size());
+            for (auto net:order) if (!member.genes[net]) {
+                for (const auto& group:jobs[net].contacts) {
+                    int free=0;
+                    for (Node a:group) free+=!Tracks::has(tracks.blocked,landing(a));
+                    priority[net]+=12/std::max(1,free);
+                }
+            }
+            std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return priority[a]>priority[b];});
+            if (first) std::rotate(order.begin(),std::find(order.begin(),order.end(),*first),
+                                   std::next(std::find(order.begin(),order.end(),*first)));
+        }
         for (auto net:order) {
             if (tracks.expired()) break;
             if (member.genes[net]) continue;
@@ -701,7 +754,13 @@ class Population {
             std::size_t id=0;
             if (found!=attempts.end()) id=found->second;
             else {
+                std::vector<int> costs;
+                if (grid.physical_rows) {
+                    costs=protect_landings(tracks,member,net);
+                    tracks.landing_cost=&costs;
+                }
                 auto route=route_job(tracks,jobs[net],links);
+                tracks.landing_cost=nullptr;
                 if (route) id=store(net,std::move(*route));
                 if (attempts.size()>=16384) attempts.clear();
                 attempts.emplace(std::move(key),id);
@@ -765,6 +824,33 @@ class Population {
     }
     void mutate(Candidate& member,double probability) {
         if (uniform()>probability) return;
+        if (grid.physical_rows) {
+            // For a completely sealed terminal group reopen a real landing
+            // by evicting all owners of that site (including spacing halos).
+            std::vector<size_t> victims;
+            std::optional<size_t> first;
+            for (size_t net:net_ids) if (!member.genes[net]) {
+                for (const auto& group:jobs[net].contacts) {
+                    std::vector<size_t> cheapest;
+                    for (Node a:group) {
+                        std::vector<size_t> owners;
+                        for (size_t other:net_ids) if (auto id=member.genes[other])
+                            if (Tracks::has(pool[id-1].keepout,landing(a))) owners.push_back(other);
+                        if (owners.empty()) {cheapest.clear();break;}
+                        if (cheapest.empty() || owners.size()<cheapest.size()) cheapest=std::move(owners);
+                    }
+                    if (!cheapest.empty() && (!first || cheapest.size()<victims.size())) {
+                        first=net;victims=std::move(cheapest);
+                    }
+                }
+            }
+            if (first) {
+                for (auto owner:victims) member.genes[owner]=0;
+                targeted_rips+=victims.size();
+                reroute(member,first);
+                return;
+            }
+        }
         int a=roll(grid.last+1), b=roll(grid.last+1);
         int c=roll(grid.top+1)*18, d=roll(grid.top+1)*18;
         Region cut{std::min(a,b),std::min(c,d),std::max(a,b),std::max(c,d)};
@@ -826,6 +912,25 @@ public:
             mutation_probability=std::pow(10.0,2*(average/best-1));
         }
         if (grid.physical_rows) std::stable_sort(population.begin(),population.end(),[](const Candidate& a,const Candidate& b) {return a.fitness>b.fitness;});
+        if (grid.physical_rows && grid.failures) {
+            const auto& best=population.front();
+            std::cout<<"targeted-rip owners="<<targeted_rips<<'\n';
+            for (size_t net:net_ids) {
+                int sealed=0;
+                for (const auto& group:jobs[net].contacts) {
+                    bool open=false;
+                    for (Node a:group) {
+                        bool blocked=false;
+                        for (size_t other:net_ids) if (other!=net && best.genes[other])
+                            blocked|=Tracks::has(pool[best.genes[other]-1].keepout,landing(a));
+                        if (!blocked) {open=true;break;}
+                    }
+                    sealed+=!open;
+                }
+                std::cout<<"landing-snapshot net="<<jobs[net].name<<" connected="<<bool(best.genes[net])
+                         <<" sealed_groups="<<sealed<<" groups="<<jobs[net].contacts.size()<<'\n';
+            }
+        }
         std::vector<NetRoute> result;
         for (auto i:net_ids) {
             const auto id=population.front().genes[i];
