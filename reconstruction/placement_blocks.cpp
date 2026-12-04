@@ -331,8 +331,49 @@ void block_spacing(z3::optimize& opt, const std::vector<BlockVar>& vars) {
     }
 }
 
+// Coordinates are half-CPP columns. At column zero the OD is 24.5 nm
+// from the edge. A boundary FILL3 occupies [24.5,146.5] nm and needs
+// 46 nm clearance to active OD, hence ceil((122+46)/28.5) = 6 columns.
+// A functional gate at the direct edge occupies the dummy's centre gate
+// in either polarity: both bands must reach the edge, or both leave room.
+void constrain_h240_od_edges(z3::optimize& opt,const std::vector<Placement>& blocks,
+                             const std::vector<BlockVar>& vars,int nrows,const z3::expr& columns) {
+    auto& ctx=opt.ctx();
+    constexpr int dummy_clearance_columns=6;
+    for (int row=0;row<nrows;++row) {
+        // Mirror row_offsets(): a single whole-site translation for both
+        // polarities and both edges. The original x's still drive HPWL.
+        const auto shift=2*ctx.int_const(("od_shift_sites_"+std::to_string(row)).c_str());
+        std::array<z3::expr,2> at_left{ctx.bool_val(false),ctx.bool_val(false)};
+        auto at_right=at_left;
+        auto dummy_left=ctx.bool_val(true), dummy_right=ctx.bool_val(true);
+        for (size_t i=0;i<vars.size();++i) {
+            const auto& v=vars[i];
+            if (v.row!=row) continue;
+            for (int p=0;p<2;++p) {
+                const auto& band=p ? blocks[i].p : blocks[i].n;
+                if (band.empty()) continue;
+                int lo=v.width, hi=0;
+                for (const auto& device:band) {
+                    lo=std::min(lo,device.x);
+                    hi=std::max(hi,device.x+2);
+                }
+                const auto left=v.x+shift+z3::ite(v.flip,ctx.int_val(v.width-hi),ctx.int_val(lo));
+                const auto right=v.x+shift+z3::ite(v.flip,ctx.int_val(v.width-lo),ctx.int_val(hi));
+                opt.add(left>=0 && right<=columns);
+                at_left[p]=at_left[p] || left==0;
+                at_right[p]=at_right[p] || right==columns;
+                dummy_left=dummy_left && left>=dummy_clearance_columns;
+                dummy_right=dummy_right && right<=columns-dummy_clearance_columns;
+            }
+        }
+        opt.add(((at_left[0] && at_left[1]) || dummy_left).simplify());
+        opt.add(((at_right[0] && at_right[1]) || dummy_right).simplify());
+    }
+}
+
 std::optional<Placement> global_placement(const Cell& cell, const std::vector<Placement>& blocks,
-                           const std::vector<int>& rows, int nrows,const PlacementFeedback* feedback,int fixed_width_nm) {
+                           const std::vector<int>& rows, int nrows,const PlacementFeedback* feedback,const Config& config) {
     z3::context ctx;
     z3::optimize opt(ctx);
     const int max_x = static_cast<int>(cell.devices.size()*3 / nrows) + 6;
@@ -405,8 +446,15 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
     }
     block_spacing(opt,vars);
     opt.add(width>=0);
+    const int fixed_width_nm=config.fixed_width_nm;
     if (fixed_width_nm) opt.add(width==2*(fixed_width_nm/57-2));
     for (const auto& b : vars) opt.add(width>=b.x+b.extent);
+    if (feedback && nrows>1 && config.technology=="tsmc7-h240-p57-svt") {
+        // Automatic 3+-row generation reserves four extra sites after placement.
+        const int extra_columns=!fixed_width_nm && nrows>=3 ? 8 : 0;
+        opt.add(width%2==0);
+        constrain_h240_od_edges(opt,blocks,vars,nrows,width+extra_columns);
+    }
     if (!fixed_width_nm) opt.minimize(width);
     const auto wire = ctx.int_const("horizontal_wl");
     auto hpwl = ctx.int_val(0);
@@ -465,7 +513,10 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
     for (;;) {
         placement::remaining(opt,feedback);
         const auto status=opt.check();
-        if (status==z3::unsat) return std::nullopt;
+        if (status==z3::unsat) {
+            std::cout<<"block-order unsat distinct="<<attempts.size()<<std::endl;
+            return std::nullopt;
+        }
         if (status!=z3::sat) throw std::runtime_error("block-order solver unknown/timeout");
         const auto model=opt.get_model();
         Order order(nrows);
@@ -548,7 +599,7 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
             result=n7::order_blocks(blocks);
             std::cout<<"H240 subset placement: "<<blocks.size()<<" blocks, "<<n7::width(*result)/2<<" nm"<<std::endl;
         } else {
-            result=global_placement(cell,blocks,rows,usable,feedback,config.fixed_width_nm);
+            result=global_placement(cell,blocks,rows,usable,feedback,config);
         }
         return result.has_value();
     });
