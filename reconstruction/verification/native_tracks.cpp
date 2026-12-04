@@ -139,5 +139,47 @@ void check_feedback() {
     });
     require(p.width==1 && seen.size()==3,"same-width retry before wider tier");
 }
+
+void check_negotiation() {
+    Tracks grid(20,28,2,true,2);
+    // build_jobs supplies M0 sites; route_job lands on their device contacts.
+    Job fixed{"fixed",{{{2,2,1}},{{6,2,1}}},false,{}};
+    Job movable{"movable",{{{2,2,1},{2,8,1}},{{6,2,1},{6,8,1}}},false,{}};
+    make_spanning_tree(fixed);
+    make_spanning_tree(movable);
+    Job distant{"distant",{{{14,18,1}},{{18,18,1}}},false,{}};
+    make_spanning_tree(distant);
+    const auto solved=pathfinder(grid,{fixed,movable,distant},1);
+    require(solved[0].connected && solved[1].connected && solved[2].connected,"negotiated alternate M0 landings");
+    auto rival=fixed;
+    rival.name="rival";
+    const auto denied=pathfinder(grid,{fixed,rival},1);
+    require(denied[0].connected!=denied[1].connected,"mandatory shared contact must prevent acceptance");
+    auto blocked=grid;
+    Tracks::mark(blocked.blocked,grid.index({2,2,1}));
+    require(!pathfinder(blocked,{fixed},1).front().connected,"fixed physical obstacles must never become negotiable");
+
+    auto cut=[&](int t,const char* name) {
+        auto p=grid.physical({4,t,2});
+        return NetRoute{name,{},{{p,p}},{0,0,-1},true};
+    };
+    // Two distinct, adjacent VIA0 sites. The spacing halo alone conflicts.
+    std::vector<NegotiatedRoute> adjacent;
+    adjacent.emplace_back(cut(2,"first"),grid);
+    adjacent.emplace_back(cut(4,"second"),grid);
+    NegotiationCosts costs(grid.node_count());
+    for (const auto& route:adjacent) route.account(costs,1);
+    Congestion conflict(grid,costs,adjacent);
+    require(conflict.sites.size()==2 && conflict.pairs==1,"foreign VIA0 spacing in negotiated demand");
+    bool refused=false;
+    try {verify_negotiated_routes(grid,{cut(2,"first"),cut(4,"second")});}
+    catch (const std::logic_error&) {refused=true;}
+    require(refused,"final spacing check independent of historical costs");
+    adjacent[1].account(costs,-1);
+    auto k=grid.index({4,4,2});
+    costs.present=2;
+    ++costs.history[k];
+    require(costs.price(k,4)==24,"base times historical and present costs");
 }
-int main() {check_grid();check_cut_spacing();check_upper_branches();check_feedback();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion\n";}
+}
+int main() {check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

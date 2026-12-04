@@ -21,6 +21,7 @@ struct Config {
     bool library_neighbors = false;
     int fixed_width_nm = 0;
     bool static_m0_protection = true;
+    bool negotiated_routing = true;
 };
 
 struct Fet {

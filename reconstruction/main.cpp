@@ -45,6 +45,11 @@ stdgen::Config load_config(const char* path) {
             throw std::runtime_error("para.max_metal_layer must be an integer from 2 to 5");
         c.max_metal_layer=cap.get<int>();
         c.static_m0_protection=field(root,"para","H240_STATIC_M0_PROTECTION",true);
+        const bool legacy_policy=root.at("para").contains("H240_STATIC_M0_PROTECTION");
+        const auto router=field(root,"para","H240_ROUTER",std::string(legacy_policy ? "population" : "pathfinder"));
+        if (router!="pathfinder" && router!="population") throw std::runtime_error("unknown H240_ROUTER: "+router);
+        if (legacy_policy && router=="pathfinder") throw std::runtime_error("static M0 protection is a population-router policy");
+        c.negotiated_routing=router=="pathfinder";
         if (root.at("para").contains("H240_FIXED_WIDTH_NM")) {
             const auto& width=root.at("para").at("H240_FIXED_WIDTH_NM");
             if (!width.is_number_integer() || width<114 || width>1000000 || width.get<int>()%57)

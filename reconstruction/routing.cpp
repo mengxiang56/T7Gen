@@ -296,6 +296,14 @@ struct BranchFailures {
         ++sample.count;
     }
 };
+struct NegotiationCosts {
+    std::vector<int> demand,history;
+    int present=0;
+    explicit NegotiationCosts(size_t size):demand(size),history(size,1) {}
+    std::int64_t price(size_t i,int base) const {
+        return std::int64_t(base)*history[i]*(1+std::int64_t(present)*demand[i]);
+    }
+};
 class Tracks {
 public:
     using Bits=std::vector<std::uint64_t>;
@@ -311,6 +319,7 @@ public:
     std::shared_ptr<HaloCache> halos=std::make_shared<HaloCache>();
     std::shared_ptr<HaloCache> same_net_halos=std::make_shared<HaloCache>();
     const std::vector<int>* landing_cost=nullptr;
+    const NegotiationCosts* negotiation=nullptr;
     bool static_m0_protection=true;
     BranchFailures* failures=nullptr;
     bool m2_jumps = false;
@@ -434,7 +443,7 @@ int distance(Node a,Node b) {
 }
 struct Frontier {
     Node site;
-    int rank, cost;
+    std::int64_t rank, cost;
 };
 struct Later {
     bool operator()(const Frontier& a,const Frontier& b) const {
@@ -450,12 +459,13 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
                                           Goal goal,Estimate estimate,const std::set<Node>& in_use) {
     std::vector<Node> parent(tracks.node_count(),Node{0,0,-1});
     __gnu_pbds::priority_queue<Frontier,Later,__gnu_pbds::pairing_heap_tag> queue;
-    std::vector<int> best_cost;
-    if (tracks.physical_rows) best_cost.assign(parent.size(),std::numeric_limits<int>::max());
+    std::vector<std::int64_t> best_cost;
+    if (tracks.physical_rows) best_cost.assign(parent.size(),std::numeric_limits<std::int64_t>::max());
     for (Node a:starts) {
-        if (!best_cost.empty()) best_cost[tracks.index(a)]=0;
+        const auto initial=tracks.negotiation && !in_use.count(a) ? tracks.negotiation->price(tracks.index(a),1) : 0;
+        if (!best_cost.empty()) best_cost[tracks.index(a)]=initial;
         parent[tracks.index(a)]=a;
-        queue.push({a,estimate(a),0});
+        queue.push({a,initial+estimate(a),initial});
     }
     while (!queue.empty()) {
         if (tracks.expired()) return std::nullopt;
@@ -478,7 +488,17 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
             const auto index=tracks.index(b);
             if (Tracks::has(tracks.occupied,index)) continue;
             const bool reused=in_use.count(b);
-            int next=cost+(reused ? 0 : distance(a,b));
+            const int base=distance(a,b);
+            auto next=cost;
+            if (tracks.negotiation) {
+                // A layer change visits a cut as well as the destination metal.
+                const bool via=std::abs(a.z-b.z)==2;
+                if (!reused) next+=tracks.negotiation->price(index,via ? 1 : base);
+                if (via) {
+                    Node cut{a.col,a.track,(a.z+b.z)/2};
+                    if (!in_use.count(cut)) next+=tracks.negotiation->price(tracks.index(cut),base-1);
+                }
+            } else if (!reused) next+=base;
             if (!best_cost.empty()) {
                 if (tracks.landing_cost && !reused && b.z==1) next+=(*tracks.landing_cost)[index/tracks.levels];
                 if (next>=best_cost[index]) continue;
@@ -598,6 +618,7 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
             if (std::abs(a.z-b.z)<2) add_edge(a,b);
             else {
                 Node via{a.col,a.track,(a.z+b.z)/2};
+                if (tracks.negotiation) in_use.insert(via);
                 if (own_cuts && holes.insert(via).second) {
                     if (Tracks::has(own_cuts->blocked,tracks.index(via))) {
                         if (tracks.failures) {
@@ -648,6 +669,164 @@ struct Region {
         return false;
     }
 };
+
+// A resource is overused when an actual vertex lies in another net's
+// printed spacing halo. Two unoccupied, overlapping halos are harmless.
+struct NegotiatedRoute {
+    std::optional<NetRoute> route;
+    std::vector<Node> used;
+    std::vector<size_t> keepout;
+
+    NegotiatedRoute()=default;
+    NegotiatedRoute(NetRoute path,const Tracks& grid):route(std::move(path)) {
+        std::set<Node> vertices;
+        for (const auto& [a,b]:route->edges)
+            for (Point p:{a,b}) vertices.insert({p.col,p.y/18,p.z});
+        used.assign(vertices.begin(),vertices.end());
+        for (Node n:used) {
+            keepout.push_back(grid.index(n));
+            const auto& halo=grid.halo(n,n7::NetRelation::Different);
+            keepout.insert(keepout.end(),halo.begin(),halo.end());
+        }
+        std::sort(keepout.begin(),keepout.end());
+        keepout.erase(std::unique(keepout.begin(),keepout.end()),keepout.end());
+    }
+    void account(NegotiationCosts& costs,int change) const {
+        for (size_t i:keepout) costs.demand[i]+=change;
+    }
+};
+
+struct Congestion {
+    std::set<Node> sites;
+    std::vector<std::set<size_t>> neighbors;
+    std::vector<size_t> active;
+    size_t missing=0, pairs=0;
+    Congestion(const Tracks& grid,const NegotiationCosts& costs,const std::vector<NegotiatedRoute>& routes)
+        :neighbors(routes.size()) {
+        for (size_t i=0;i<routes.size();++i) {
+            for (Node n:routes[i].used) {
+                auto k=grid.index(n);
+                if (costs.demand[k]<2) continue;
+                sites.insert(n);
+                for (size_t j=0;j<routes.size();++j) {
+                    const auto& halo=routes[j].keepout;
+                    if (i!=j && std::binary_search(halo.begin(),halo.end(),k)) {
+                        neighbors[i].insert(j);
+                        neighbors[j].insert(i);
+                    }
+                }
+            }
+        }
+        for (size_t i=0;i<routes.size();++i) {
+            missing+=!routes[i].route;
+            if (!routes[i].route || !neighbors[i].empty()) active.push_back(i);
+            pairs+=neighbors[i].size();
+        }
+        pairs/=2;
+    }
+
+    // Retain a conflict-free partial result for callers comparing the number
+    // of unrouted nets. Missing and temporarily colliding routes are distinct.
+    std::vector<size_t> compatible(const std::vector<NegotiatedRoute>& routes) const {
+        auto edges=neighbors;
+        std::vector<bool> drop(routes.size());
+        for (;;) {
+            auto it=std::max_element(edges.begin(),edges.end(),[](const auto& a,const auto& b){return a.size()<b.size();});
+            if (it==edges.end() || it->empty()) break;
+            size_t i=it-edges.begin();
+            drop[i]=true;
+            for (auto j:*it) edges[j].erase(i);
+            it->clear();
+        }
+        std::vector<size_t> kept;
+        for (size_t i=0;i<routes.size();++i) if (routes[i].route && !drop[i]) kept.push_back(i);
+        return kept;
+    }
+};
+
+// Independently check actual vertices rather than trusting incremental demand
+// counts. The writer's contact, access, rail and merged-metal gates follow.
+void verify_negotiated_routes(const Tracks& grid,const std::vector<NetRoute>& result) {
+    std::vector<Node> prior;
+    for (const auto& route:result) if (route.connected) {
+        std::set<Node> used;
+        for (const auto& [a,b]:route.edges)
+            for (Point p:{a,b}) used.insert({p.col,p.y/18,p.z});
+        std::vector<Node> cuts;
+        for (Node n:used) {
+            if (Tracks::has(grid.blocked,grid.index(n)) || Tracks::has(grid.occupied,grid.index(n)))
+                throw std::logic_error("negotiated route intersects a fixed obstacle");
+            for (Node other:prior) if (n.z==other.z && grid.geometry_conflict(n,other,n7::NetRelation::Different))
+                throw std::logic_error("foreign geometry conflict after negotiation");
+            if (n.z>0 && n.z%2==0) {
+                for (Node cut:cuts) if (n.z==cut.z && grid.geometry_conflict(n,cut,n7::NetRelation::Same))
+                    throw std::logic_error("same-net cut conflict after negotiation");
+                cuts.push_back(n);
+            }
+        }
+        prior.insert(prior.end(),used.begin(),used.end());
+    }
+}
+
+std::vector<NetRoute> pathfinder(Tracks grid,const std::vector<Job>& jobs,unsigned seed) {
+    constexpr unsigned max_rounds=64;
+    const bool trace=std::getenv("STDGEN_TRACE_PATHFINDER")!=nullptr;
+    const size_t count=jobs.size();
+    NegotiationCosts costs(grid.node_count());
+    grid.negotiation=&costs;
+    std::vector<NegotiatedRoute> routes(count);
+    std::vector<NetRoute> best;
+    for (const auto& job:jobs) {
+        best.push_back({job.name,{},{},{0,0,-1},false});
+        for (const auto& group:job.contacts) for (Node n:group)
+            Tracks::mark(grid.devices,grid.index({n.col,n.track,0}));
+    }
+    std::mt19937 rng(seed);
+    std::vector<size_t> active(count);
+    std::iota(active.begin(),active.end(),0);
+    size_t best_kept=0;
+    for (unsigned round=1;round<=max_rounds && !active.empty() && !grid.expired();++round) {
+        costs.present=round==1 ? 0 : 2*(round-1);
+        std::shuffle(active.begin(),active.end(),rng);
+        size_t rerouted=0;
+        for (size_t i:active) {
+            if (grid.expired()) break;
+            auto& slot=routes[i];
+            slot.account(costs,-1);
+            std::vector<size_t> links(jobs[i].spanning_tree.size());
+            std::iota(links.begin(),links.end(),0);
+            std::shuffle(links.begin(),links.end(),rng);
+            auto next=route_job(grid,jobs[i],links);
+            // If a branch search fails, keep its previous tentative route.
+            if (next) slot=NegotiatedRoute(std::move(*next),grid);
+            slot.account(costs,1);
+            ++rerouted;
+        }
+        Congestion congestion(grid,costs,routes);
+        auto kept=congestion.compatible(routes);
+        if (kept.size()>best_kept) {
+            for (size_t i=0;i<count;++i) best[i]={jobs[i].name,{},{},{0,0,-1},false};
+            for (size_t i:kept) best[i]=*routes[i].route;
+            best_kept=kept.size();
+        }
+        if (trace) {
+            std::cout<<"pf-round round="<<round<<" rerouted="<<rerouted<<" missing="<<congestion.missing
+                     <<" pairs="<<congestion.pairs<<" sites="<<congestion.sites.size()<<" legal_open="<<count-kept.size()
+                     <<" absent=";
+            for (auto i:congestion.active) if (!routes[i].route) std::cout<<jobs[i].name<<',';
+            std::cout<<" edges=";
+            for (auto i:congestion.active) for (auto j:congestion.neighbors[i]) if (j>i)
+                std::cout<<jobs[i].name<<':'<<jobs[j].name<<',';
+            std::cout<<" locations=";
+            for (auto n:congestion.sites) std::cout<<n.col<<':'<<n.track<<':'<<n.z<<',';
+            std::cout<<'\n';
+        }
+        for (Node n:congestion.sites) ++costs.history[grid.index(n)];
+        active=std::move(congestion.active);
+    }
+    verify_negotiated_routes(grid,best);
+    return best;
+}
 
 class Population {
     Tracks grid;
@@ -1037,8 +1216,19 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
         std::cout<<'\n';
     }
     const int w=n7::width(p), h=cfg.rows*n7::height;
-    Population population(std::move(grid),std::move(jobs),seed);
-    auto result=population.run(true);
+    std::vector<NetRoute> result;
+    if (cfg.negotiated_routing) {
+        // Ordinary VIA0 must clear the two external boundaries even during negotiation.
+        for (int t=0;t<=grid.top;t+=2) {
+            const auto via=n7::footprint(0,t,2,w,h);
+            if (via.bottom>=100 && via.top<=h-100) continue;
+            for (int c=0;c<=grid.last;c+=2) Tracks::mark(grid.blocked,grid.index({c,t,2}));
+        }
+        result=pathfinder(std::move(grid),jobs,seed);
+    } else {
+        Population population(std::move(grid),std::move(jobs),seed);
+        result=population.run(true);
+    }
     for (const auto& [key,sample]:failures.edges) {
         const auto& [net,i,j,reason]=key;
         std::cout<<"branch-failure net="<<net<<" edge="<<i<<","<<j<<" reason="<<reason
