@@ -191,22 +191,37 @@ bool separate_rails_ok(const RowGeometry& g,const Placement& placement,int rows,
     }
     return true;
 }
-// A legal site footprint can still merge into an illegal final length.
-bool legal_m1_stripes(const RowGeometry& g) {
+// Audit the union actually sent to GDS, including altered pin stems.
+bool legal_m1_stripes(const RowGeometry& g,std::string& failure) {
     std::map<std::tuple<int,int,int>,std::vector<std::pair<int,int>>> stripes;
     for (auto b:g.boxes) if (b.layer==31)
         stripes[{b.mask,b.left,b.right}].emplace_back(b.bottom,b.top);
+    std::vector<Rectangle> merged;
     for (auto& [axis,segments]:stripes) {
+        const auto [mask,left,right]=axis;
         std::sort(segments.begin(),segments.end());
         auto [lo,hi]=segments.front();
         for (auto [a,b]:segments) {
             if (a>hi) {
-                if (!legal_m1_length(hi-lo)) return false;
+                merged.push_back({31,mask,left,lo,right,hi});
                 lo=a;
             }
             hi=std::max(hi,b);
         }
-        if (!legal_m1_length(hi-lo)) return false;
+        merged.push_back({31,mask,left,lo,right,hi});
+    }
+    for (size_t i=0;i<merged.size();++i) {
+        const auto& m=merged[i];
+        if (!legal_m1_length(m.top-m.bottom)) {failure="merged M1 length";return false;}
+        for (size_t j=0;j<i;++j) if (track_conflict(merged[j],m)) {
+            failure="merged M1 spacing";return false;
+        }
+    }
+    for (const auto& cut:g.boxes) if (cut.layer==159 && cut.mask==250) {
+        if (std::none_of(merged.begin(),merged.end(),[&](const Rectangle& m) {
+            return cut.left-m.left>=6 && m.right-cut.right>=6 &&
+                   cut.bottom-m.bottom>=60 && m.top-cut.top>=60;
+        })) {failure="VIA0 enclosure by M1";return false;}
     }
     return true;
 }
@@ -337,8 +352,8 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                     std::cout<<"access rejected "<<id<<" "<<failure<<std::endl;
                     return;
                 }
-                if (!legal_m1_stripes(geometry)) {
-                    std::cout<<"route rejected by merged M1 length check"<<std::endl;
+                if (!legal_m1_stripes(geometry,failure)) {
+                    std::cout<<"route rejected by "<<failure<<" check"<<std::endl;
                     return;
                 }
                 std::cout<<"access accepted "<<id<<failure<<std::endl;

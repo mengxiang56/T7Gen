@@ -37,7 +37,7 @@ void check_grid() {
     for (int c:{0,2,4,6,12}) for (int t:{2,4,6,10,20}) {
         auto rect=[&](int z){return footprint(c,t,z,2052,1920);};
         auto m1=rect(3);
-        require(legal_m1_length(m1.top-m1.bottom) && !legal_m1_length(224) &&
+        require(m1.top-m1.bottom==240 && legal_m1_length(240) && !legal_m1_length(200) && !legal_m1_length(224) &&
                 !legal_m1_length(320),"H240 M1 legal non-minimum-pitch dimension");
         auto m2=rect(5),m3=rect(7),m4=rect(9),m5=rect(11);
         require(m2.left>=m2_side_clearance && 2052-m2.right>=m2_side_clearance,"mirrored M2 side clearance");
@@ -55,6 +55,16 @@ void check_grid() {
             }
         }
     }
+    Rectangle stem{31,255,0,0,74,240},facing{31,255,0,479,74,719};
+    require(track_conflict(stem,facing),"119.5 nm same-column M1 tips");
+    ++facing.bottom;++facing.top;
+    require(!track_conflict(stem,facing),"120 nm same-column M1 tips");
+    Rectangle adjacent{31,256,114,359,188,599};
+    require(track_conflict(stem,adjacent),"59.5 nm adjacent-column short M1 tips");
+    ++adjacent.bottom;++adjacent.top;
+    require(!track_conflict(stem,adjacent),"60 nm adjacent-column short M1 tips");
+    adjacent.bottom=240;adjacent.top=480;
+    require(!track_conflict(stem,adjacent),"flush M1 on distinct columns");
     Rectangle a{32,255,0,0,400,40},b{32,255,0,560,400,600};
     require(track_conflict(a,b),"M2 forbidden parallel spacing");
     b.mask=256;

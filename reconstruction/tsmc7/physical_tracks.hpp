@@ -13,10 +13,12 @@ inline bool signal_track(int t) {
 }
 // Half the 116 nm M2 same-track end spacing at a mirrored side.
 constexpr int m2_side_clearance=116;
+// A 37 nm wide isolated M1 needs 4080 nm² and a legal length class.
+constexpr int m1_site_half_length=120; // half-nm units: 120 nm full length
 inline bool legal_m1_length(int span) {
     // Geometry units are half nm. For a 37 nm M1 the non-minimum
     // pitch length is from the discrete list or at least 180 nm.
-    return span==120 || span==160 || span==200 || span==240 || span==280 || span>=360;
+    return span==2*m1_site_half_length || span==280 || span>=360;
 }
 inline Rectangle footprint(int col,int t,int z,int w,int h) {
     int cx=x(col),cy=y(t),l=0,m=0,hx=0,hy=0;
@@ -32,7 +34,7 @@ inline Rectangle footprint(int col,int t,int z,int w,int h) {
     case 0: l=179;m=(col%2 ? 270:250);hx=hy=16;break;
     case 1: l=180;m=m0_mask(local_track(t));hx=29;hy=20;break;
     case 2: l=159;m=250;hx=hy=20;break;
-    case 3: l=31;m=m1_mask(col);hx=37;hy=140;break; // 140 nm avoids the 120 nm end-spacing class
+    case 3: l=31;m=m1_mask(col);hx=37;hy=m1_site_half_length;break;
     case 4: l=51;m=m1_mask(col);hx=hy=20;break;
     case 5: l=32;m=(cy/80)%2 ? 255:256;hx=184;hy=20;break;
     case 6: l=52;m=290;hx=hy=20;break;
@@ -95,9 +97,15 @@ inline bool track_conflict(const Rectangle& a,const Rectangle& b,
         for (auto range:{std::pair<int,int>{374,438},{514,598},{674,758}})
             if (dy>=range.first && dy<=range.second) return true;
     }
-    if (a.mask==b.mask && (a.layer==31 || a.layer==32)) {
-        if ((a.layer==31 && dx<0 && dy<232) || (a.layer==32 && dy<0 && dx<232)) return true;
+    if (a.layer==31) {
+        if (a.mask==b.mask && dx<0 && dy<240) return true; // same-column tips, 120 nm
+        // M1.S.3.4 / .4.1 act on facing tips of a 120 nm segment.
+        // At 57 nm pitch the lateral gap is 20 nm: positive end gaps
+        // below 60 nm fail, while a flush or overlapping projection is legal.
+        if (dy>0 && (a.top-a.bottom==240 || b.top-b.bottom==240) &&
+            ((dx<40 && dy<152) || (dx<120 && dy<120))) return true;
     }
+    if (a.layer==32 && a.mask==b.mask && dy<0 && dx<232) return true;
     int gap=a.layer>=34 && a.layer<=35 ? 76:40;
     return dx<gap && dy<gap;
 }
