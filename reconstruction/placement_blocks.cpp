@@ -7,6 +7,7 @@
 #include <array>
 #include <iostream>
 #include <optional>
+#include <random>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -232,6 +233,160 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
     }
     vertical=wire_sum;
     opt.minimize(vertical);
+    if (enumerate && nrows==2) {
+        // A block's local solver fixes its transistor order. Preserve its
+        // D/G/S coordinates and both diffusion edge signatures when scoring
+        // provisional row orders. Coordinates here are half-CPP columns.
+        struct Profile {
+            std::map<int,std::pair<int,int>> spans;
+            std::array<std::array<std::string,2>,2> ends;
+        };
+        std::map<std::string,int> signal_ids;
+        std::vector<Profile> profiles(blocks.size());
+        for (size_t i=0;i<blocks.size();++i) {
+            for (int side=0;side<2;++side) for (const auto& d:side ? blocks[i].p : blocks[i].n) {
+                const std::array<std::string,3> pins{d.flipped ? d.fet.source : d.fet.drain,
+                    d.fet.gate,d.flipped ? d.fet.drain : d.fet.source};
+                for (int k=0;k<3;++k) {
+                    const int x=d.x+k;
+                    const auto& name=pins[k];
+                    if (x==0) profiles[i].ends[0][side]=name;
+                    if (x==blocks[i].width) profiles[i].ends[1][side]=name;
+                    if (is_supply(name) || name=="VPP" || name=="VBB") continue;
+                    int id=signal_ids.emplace(name,signal_ids.size()).first->second;
+                    auto& span=profiles[i].spans.emplace(id,std::make_pair(x,x)).first->second;
+                    span.first=std::min(span.first,x);
+                    span.second=std::max(span.second,x);
+                }
+            }
+        }
+        // Rank within the fixed width first. Overflow is an estimate, never
+        // a rejection. The actual spacing and OD models still decide legality.
+        struct Demand {int overflow,peak,run,total;};
+        auto key=[](Demand d){return std::make_tuple(d.overflow,d.peak,d.run,d.total);};
+        auto estimate=[&](const std::vector<int>& order,const std::vector<int>& flips) {
+            int x=0;
+            std::vector<std::pair<int,int>> span(signal_ids.size(),{0,-1});
+            for (size_t j=0;j<order.size();++j) {
+                int b=order[j],f=flips[j],w=blocks[b].width;
+                if (j && profiles[order[j-1]].ends[1-flips[j-1]]!=profiles[b].ends[f])
+                    x+=4; // unmatched end faces: reserve two sites in the rough packing
+                for (auto [id,local]:profiles[b].spans) {
+                    int left=x+(f ? w-local.second : local.first);
+                    int right=x+(f ? w-local.first : local.second);
+                    auto& net=span[id];
+                    if (net.second<0) net={left,right};
+                    else net={std::min(net.first,left),std::max(net.second,right)};
+                }
+                x+=w;
+            }
+            std::vector<int> delta(x/2+2);
+            for (auto [lo,hi]:span) {
+                // Strictly straddle the site cut. Each signal counts once.
+                int first=lo/2+1,stop=(hi+1)/2;
+                if (first<stop) {++delta[first];--delta[stop];}
+            }
+            int overflow=fixed_width_nm ? std::max(0,x-2*(fixed_width_nm/57-2)) : 0;
+            Demand d{overflow,0,0,0};
+            int active=0,run=0;
+            for (int change:delta) {
+                active+=change;
+                run=active>=4 ? run+1 : 0; // four horizontal signal tracks per H240 row
+                d.peak=std::max(d.peak,active);
+                d.run=std::max(d.run,run);
+                d.total+=active;
+            }
+            return d;
+        };
+        std::map<std::vector<int>,Demand> cached;
+        auto row_score=[&](std::vector<int> members) {
+            auto found=cached.find(members);
+            if (found!=cached.end()) return found->second;
+            std::vector<int> order=members,flips(order.size(),0);
+            Demand best=estimate(order,flips);
+            auto sample=[&] {
+                auto score=estimate(order,flips);
+                if (key(score)<key(best)) best=score;
+            };
+            if (order.size()<=5) {
+                do {
+                    for (unsigned mask=0;mask<(1u<<order.size());++mask) {
+                        for (size_t i=0;i<order.size();++i) flips[i]=(mask>>i)&1;
+                        sample();
+                    }
+                } while (std::next_permutation(order.begin(),order.end()));
+            } else {
+                // Bound rough-placement cost for larger rows; equal subsets
+                // see the same sample irrespective of the physical row index.
+                std::mt19937 rng(1);
+                for (int i=0;i<1024;++i) {
+                    std::shuffle(order.begin(),order.end(),rng);
+                    for (int& f:flips) f=rng()&1;
+                    sample();
+                }
+            }
+            cached.emplace(std::move(members),best);
+            return best;
+        };
+
+        z3::solver feasible(c);
+        feasible.add(opt.assertions());
+        feasible.add(row.front()==0); // one representative of each row exchange
+        using Score=std::array<int,7>;
+        struct Candidate {Score score;std::vector<int> rows;};
+        unsigned visited=0;
+        bool exhausted=false;
+        while (!exhausted) {
+            // Small libraries of blocks get a complete ranking. For larger
+            // spaces, visit bounded batches before requesting further models.
+            std::vector<Candidate> batch;
+            while (batch.size()<128) {
+                auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+                    feedback->deadline-std::chrono::steady_clock::now()).count();
+                if (ms<=0) throw std::runtime_error("row-assignment search deadline expired");
+                feasible.set("timeout",static_cast<unsigned>(ms));
+                auto status=feasible.check();
+                if (status==z3::unsat) {exhausted=true;break;}
+                if (status!=z3::sat) throw std::runtime_error("row-assignment solver unknown/timeout");
+                auto model=feasible.get_model();
+                std::vector<int> assignment;
+                std::array<std::vector<int>,2> members;
+                z3::expr_vector different(c);
+                for (size_t i=0;i<row.size();++i) {
+                    int r=model.eval(row[i]).get_numeral_int();
+                    assignment.push_back(r);
+                    members[r].push_back(i);
+                    different.push_back(row[i]!=r);
+                }
+                feasible.add(z3::mk_or(different));
+                auto a=row_score(members[0]),b=row_score(members[1]);
+                Score score{std::max(a.overflow,b.overflow),std::max(a.peak,b.peak),
+                    std::max(a.run,b.run),a.peak+b.peak,a.run+b.run,a.total+b.total,
+                    model.eval(terminal_cost).get_numeral_int()};
+                batch.push_back({score,std::move(assignment)});
+            }
+            std::sort(batch.begin(),batch.end(),[](const Candidate& a,const Candidate& b) {
+                return std::tie(a.score,a.rows)<std::tie(b.score,b.rows);
+            });
+            for (size_t i=0;i<batch.size();++i) {
+                const auto& v=batch[i];
+                std::cout<<"row-rank rank="<<visited+i+1<<" overflow_columns="<<v.score[0]
+                    <<" cut_peak="<<v.score[1]<<" high_run_sites="<<v.score[2]
+                    <<" sum_peaks="<<v.score[3]<<" sum_runs="<<v.score[4]<<" cut_total="<<v.score[5]
+                    <<" crossing_terminals="<<v.score[6]<<" rows=";
+                for (size_t j=0;j<v.rows.size();++j) std::cout<<(j?",":"")<<v.rows[j];
+                std::cout<<'\n';
+            }
+            for (const auto& v:batch) {
+                std::cout<<"row-search assignment="<<++visited<<" crossing_terminals="<<v.score[6]<<" rows=";
+                for (size_t j=0;j<v.rows.size();++j) std::cout<<(j?",":"")<<v.rows[j];
+                std::cout<<std::endl;
+                if (visit(v.rows)) return;
+            }
+        }
+        if (!visited) throw std::runtime_error("row-assignment constraints are infeasible");
+        return;
+    }
     unsigned number=0;
     for (;;) {
         placement::remaining(opt,feedback);
