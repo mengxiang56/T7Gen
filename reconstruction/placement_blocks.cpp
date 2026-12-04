@@ -1,0 +1,558 @@
+#include "model_pool.hpp"
+#include "tsmc7/block_order.hpp"
+#include "placement_internal.hpp"
+#include "single_block.hpp"
+
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <optional>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <tuple>
+#include <unordered_map>
+
+namespace stdgen {
+namespace {
+using placement::is_supply;
+
+// SdcPlacement::disperseTransistors walks the drain/source graph, excluding
+// power rails and excluding gate neighbors. Gates still participate in HPWL.
+std::vector<std::vector<size_t>> components(const Cell& cell) {
+    std::map<std::string, std::vector<size_t>> incident;
+    for (size_t i = 0; i < cell.devices.size(); ++i) {
+        const auto& device = cell.devices[i];
+        for (const auto* net : {&device.drain, &device.source, &device.bulk})
+            if (!is_supply(*net)) incident[*net].push_back(i);
+    }
+    std::vector<bool> seen(cell.devices.size());
+    std::vector<std::vector<size_t>> groups;
+    for (size_t i = 0; i < cell.devices.size(); ++i) {
+        if (seen[i]) continue;
+        auto& group = groups.emplace_back();
+        group.push_back(i);
+        seen[i] = true;
+        for (size_t head = 0; head < group.size(); ++head) {
+            const auto& d = cell.devices[group[head]];
+            for (const auto* net : {&d.drain, &d.source}) {
+                auto it = incident.find(*net);
+                if (it == incident.end()) continue;
+                for (auto neighbor : it->second) {
+                    if (seen[neighbor]) continue;
+                    seen[neighbor] = true;
+                    group.push_back(neighbor);
+                }
+                incident.erase(it);  // All devices at this net are now in the queue.
+            }
+        }
+    }
+    return groups;
+}
+
+Placement partial_placement(const Cell& cell, const std::vector<size_t>& group,const PlacementFeedback* feedback) {
+    Cell part{cell.name, cell.pins, {}};
+    for (auto i : group) {
+        const auto& fet = cell.devices[i];
+        part.devices.push_back(fet);
+    }
+    return placement::solve_single_block(part, nullptr, &cell,feedback);
+}
+
+std::vector<std::string> net_order(const Cell& cell) {
+    std::set<std::string> present;
+    std::vector<std::string> ordered;
+    auto add = [&](const std::string& net) {
+        if (present.insert(net).second) ordered.push_back(net);
+    };
+    for (const auto& pin : cell.pins) add(pin);
+    for (const auto& d : cell.devices) {
+        add(d.drain); add(d.gate); add(d.source); add(d.bulk);
+    }
+    return ordered;
+}
+
+// Every non-supply diffusion net belongs to one electrical block by construction.
+// Count off-row G/D/S terminals relative to that block. For a gate-only input,
+// choose the row with the largest terminal count as its anchor.
+z3::expr crossing_terminals(const Cell& cell, const std::vector<size_t>& group_of,
+                            const std::vector<z3::expr>& rows, int nrows) {
+    auto& ctx=rows.front().ctx();
+    auto zero=ctx.int_val(0);
+    struct Net { std::map<size_t,int> terminals; std::optional<size_t> diffusion; };
+    std::map<std::string,Net> nets;
+    for (size_t i=0;i<cell.devices.size();++i) {
+        const auto& d=cell.devices[i];
+        for (const auto* pin:{&d.drain,&d.source,&d.gate}) {
+            if (is_supply(*pin) || *pin=="VPP" || *pin=="VBB") continue;
+            auto& net=nets[*pin];
+            ++net.terminals[group_of[i]];
+            if (pin!=&d.gate) net.diffusion=group_of[i];
+        }
+    }
+    auto cost=zero;
+    for (const auto& entry:nets) {
+        const auto& net=entry.second;
+        if (net.terminals.size()<2) continue;
+        if (net.diffusion) {
+            for (auto [block,count]:net.terminals)
+                cost=cost+z3::ite(rows[block]==rows[*net.diffusion],zero,ctx.int_val(count));
+        } else {
+            int total=0;
+            for (auto term:net.terminals) total+=term.second;
+            auto maximum=zero;
+            for (int r=0;r<nrows;++r) {
+                auto local=zero;
+                for (auto [block,count]:net.terminals)
+                    local=local+z3::ite(rows[block]==r,ctx.int_val(count),zero);
+                maximum=z3::ite(local>maximum,local,maximum);
+            }
+            cost=cost+total-maximum;
+        }
+    }
+    return cost.simplify();
+}
+
+void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& groups,
+                 const std::vector<Placement>& blocks, int nrows, int fixed_width_nm,
+                 const PlacementFeedback* feedback,
+                 const std::function<bool(const std::vector<int>&)>& visit) {
+    if (nrows==1) { visit(std::vector<int>(groups.size())); return; }
+    const bool enumerate=feedback!=nullptr;
+    z3::context c;
+    z3::optimize opt(c);
+    auto row_var = [&](const std::string& name) {
+        auto expr = c.int_const(name.c_str());
+        opt.add(expr>=0 && expr<nrows);
+        return expr;
+    };
+    std::array<std::vector<std::pair<const Fet*,z3::expr>>,2> devices;
+    std::vector<size_t> group_of(cell.devices.size());
+    for (size_t i=0;i<groups.size();++i)
+        for (auto d : groups[i]) group_of[d]=i;
+    // The cluster solver has an integer row for every N/P device and one per cluster.
+    std::vector<z3::expr> row;
+    for (int p=0;p<2;++p) {
+        for (const auto& d : cell.devices) {
+            if (d.pmos!=p) continue;
+            std::string name=(p?"pmos_row_":"nmos_row_")+std::to_string(devices[p].size());
+            devices[p].emplace_back(&d,row_var(name));
+        }
+    }
+    for (size_t i=0;i<groups.size();++i) row.push_back(row_var("cpm_"+std::to_string(i)));
+    for (const auto& side : devices)
+        for (const auto& [device,r] : side) opt.add(r==row[group_of[device-cell.devices.data()]]);
+    const auto nets=net_order(cell);
+    using RowValues=std::array<std::vector<z3::expr>,2>;
+    std::vector<RowValues> counts(nrows);
+    for (const auto& name : nets)
+        for (int r=0;r<nrows;++r) for (int p=0;p<2;++p)
+            counts[r][p].push_back(c.int_const((name+std::to_string(r)+(p?"p":"n")).c_str()));
+    const auto zero = c.int_val(0), one = c.int_val(1);
+    for (size_t k=0;k<nets.size();++k) {
+        const auto& name=nets[k];
+        for (int r=0;r<nrows;++r) {
+            std::array<z3::expr,2> total{zero,zero};
+            for (int p=0;p<2;++p) {
+                for (const auto& [d,assigned]:devices[p]) {
+                    int degree=(d->drain==name)+(d->source==name);
+                    total[p]=total[p]+z3::ite(assigned==r,c.int_val(degree),zero);
+                }
+            }
+            for (int p=0;p<2;++p) opt.add(counts[r][p][k]==total[p]);
+        }
+    }
+    RowValues loads, widths, breaks;
+    for (int r=0;r<nrows;++r) for (int p=0;p<2;++p) {
+        auto load=zero;
+        for (const auto& entry:devices[p]) load=load+z3::ite(entry.second==r,one,zero);
+        opt.add(load<=static_cast<int>(devices[p].size())/nrows+3);
+        loads[p].push_back(load);
+    }
+    for (int r=0;r<nrows;++r) {
+        if (feedback) opt.add(loads[0][r]+loads[1][r]>=1);
+        for (int p=0;p<2;++p)
+            widths[p].push_back(c.int_const(((p?"pmos_width_":"nmos_width_")+std::to_string(r)).c_str()));
+        for (int p=0;p<2;++p) opt.add(widths[p][r]>=0);
+    }
+    for (int r=0;r<nrows;++r) for (int p=0;p<2;++p) opt.add(widths[p][r]==loads[p][r]);
+    for (int r=0;r<nrows;++r) {
+        for (int p=0;p<2;++p)
+            breaks[p].push_back(c.int_const(((p?"pmos_breaks_":"nmos_breaks_")+std::to_string(r)).c_str()));
+        for (int p=0;p<2;++p) opt.add(breaks[p][r]>=0);
+        std::array<z3::expr,2> odd{zero,zero};
+        for (size_t k=0;k<nets.size();++k) for (int p=0;p<2;++p)
+            odd[p]=odd[p]+z3::ite(counts[r][p][k]%2==1,one,zero);
+        for (int p=0;p<2;++p) opt.add(breaks[p][r]==z3::ite(odd[p]>2,odd[p]-2,zero));
+    }
+    std::vector<z3::expr> estimates;
+    for (int r=0;r<nrows;++r) {
+        // The native row solver exposes a configurable break weight, called with 1.
+        auto n=widths[0][r]+breaks[0][r]*1, p=widths[1][r]+breaks[1][r]*1;
+        estimates.push_back(z3::ite(n>p,n,p));
+    }
+    auto peak=c.int_const("cell_width");
+    opt.add(peak>=0);
+    for (const auto& widest : estimates) {
+        opt.add(widest<=static_cast<int>(cell.devices.size()*2)/nrows);
+        opt.add(peak>=widest);
+    }
+    auto terminal_cost=zero;
+    std::optional<z3::optimize::handle> cost_handle;
+    if (enumerate) {
+        terminal_cost=crossing_terminals(cell,group_of,row,nrows);
+        cost_handle=opt.minimize(terminal_cost);
+        if (fixed_width_nm) {
+            // Blocks on the same row may share an endpoint but cannot overlap in width.
+            for (int r=0;r<nrows;++r) {
+                auto extent=zero;
+                for (size_t b=0;b<blocks.size();++b)
+                    extent=extent+z3::ite(row[b]==r,c.int_val(blocks[b].width),zero);
+                opt.add(extent<=2*(fixed_width_nm/57-2));
+            }
+        }
+    }
+    opt.minimize(peak);
+    auto vertical=c.int_const("vertical_wl");
+    auto wire_sum=zero;
+    for (const auto& name:nets) {
+        auto lo=c.int_const((name+"_lb").c_str()), hi=c.int_const((name+"_ub").c_str());
+        auto length=c.int_const((name+"nvwl").c_str());
+        opt.add(lo>=0); opt.add(hi<nrows); opt.add(lo<=hi); opt.add(length==hi-lo);
+        for (size_t i=0;i<cell.devices.size();++i) {
+            const auto& d=cell.devices[i];
+            // Includes body contacts and supplies. A gate occurrence alone does
+            // not extend the vertical envelope in RowPartitioning::partition_cluster.
+            for (const auto* pin:{&d.drain,&d.source,&d.bulk}) if (*pin==name) {
+                opt.add(lo<=row[group_of[i]]);
+                opt.add(hi>=row[group_of[i]]);
+            }
+        }
+        wire_sum=wire_sum+length;
+    }
+    vertical=wire_sum;
+    opt.minimize(vertical);
+    unsigned number=0;
+    for (;;) {
+        placement::remaining(opt,feedback);
+        auto status=opt.check();
+        if (status==z3::unsat && number) return;
+        if (status!=z3::sat) throw std::runtime_error(status==z3::unsat
+            ? "row-assignment constraints are infeasible" : "row-assignment solver unknown/timeout");
+        const auto model=opt.get_model();
+        std::vector<int> result;
+        z3::expr_vector different(c);
+        for (const auto& r:row) {
+            result.push_back(model.eval(r).get_numeral_int());
+            different.push_back(r!=result.back());
+        }
+        ++number;
+        if (enumerate) {
+            const auto cost=model.eval(terminal_cost);
+            if (!z3::eq(opt.lower(*cost_handle).simplify(),cost.simplify()))
+                throw std::runtime_error("row-assignment minimum not proven before deadline");
+            std::cout<<"row-search assignment="<<number<<" crossing_terminals="<<cost<<" rows=";
+            for (size_t i=0;i<result.size();++i) std::cout<<(i?",":"")<<result[i];
+            std::cout<<std::endl;
+        }
+        if (visit(result) || !enumerate) return;
+        opt.add(z3::mk_or(different));
+    }
+}
+
+struct BlockVar {
+    z3::expr x, flip, merge_left, merge_right, extent;
+    std::array<z3::expr,2> left, right;
+    int width, row;
+};
+
+void block_spacing(z3::optimize& opt, const std::vector<BlockVar>& vars) {
+    auto& ctx = opt.ctx();
+    std::vector<std::vector<z3::expr>> left(vars.size()), right(vars.size());
+    for (size_t i = 0; i < vars.size(); ++i) {
+        const auto& a = vars[i];
+        for (size_t j = 0; j < vars.size(); ++j) {
+            if (i == j || a.row != vars[j].row) continue;
+            const auto& b = vars[j];
+            std::string prefix = std::to_string(i) + "_" + std::to_string(j);
+            auto merge_l = ctx.bool_const((prefix + "_o_l_amo").c_str());
+            auto merge_r = ctx.bool_const((prefix + "_o_r_amo").c_str());
+            left[i].push_back(merge_l);
+            right[i].push_back(merge_r);
+            const auto past_left = a.x > b.x + b.extent && a.merge_left;
+            const auto past_right = a.x + a.extent < b.x && a.merge_right;
+            const auto past_unmerged_left = operator&&(a.x > b.x + b.extent, !a.merge_left);
+            const auto past_unmerged_right = operator&&(a.x + a.extent < b.x, !a.merge_right);
+            auto matches = [&](const auto& lhs, const auto& rhs) {
+                auto both = ctx.bool_val(true);
+                for (size_t side=0; side<lhs.size(); ++side) {
+                    const auto next = both && lhs[side] == rhs[side];
+                    both = next;
+                }
+                return both;
+            };
+            const auto left_match = matches(a.left,b.right);
+            const auto right_match = matches(a.right,b.left);
+            const auto join_left = a.x == b.x + b.extent && left_match;
+            const auto join_right = a.x + a.extent == b.x && right_match;
+            const auto left_only = merge_l && !merge_r;
+            const auto right_only = !merge_l && merge_r;
+            const auto neither = operator&&(!merge_l,!merge_r);
+            const auto close_left = a.x >= b.x + b.extent + 2 && neither;
+            const auto close_right = a.x + a.extent + 2 <= b.x && neither;
+            const auto open_left = a.x >= b.x + b.extent + 4 && neither;
+            const auto open_right = a.x + a.extent + 4 <= b.x && neither;
+            const auto abut_left = a.x == b.x + b.extent && left_only;
+            const auto abut_right = a.x + a.extent == b.x && right_only;
+            // setRPC tests separation and then diffusion equality across both
+            // polarities. Keep its construction order for Z3's tied models.
+            const auto rule = z3::ite(past_left,close_left,
+                              z3::ite(past_right,close_right,
+                              z3::ite(past_unmerged_left,open_left,
+                              z3::ite(past_unmerged_right,open_right,
+                              z3::ite(join_left,abut_left,
+                              z3::ite(join_right,abut_right,ctx.bool_val(false)))))));
+            opt.add(rule.simplify());
+        }
+    }
+    for (size_t i = 0; i < vars.size(); ++i) {
+        // A row occupied by a single block has both merge flags true in the original model.
+        auto any = [&](const std::vector<z3::expr>& adjacent) {
+            if (adjacent.empty()) return ctx.bool_val(true);
+            auto result = ctx.bool_val(false);
+            for (const auto& flag : adjacent) {
+                const auto next = result || flag;
+                result = next;
+            }
+            return result.simplify();
+        };
+        opt.add(vars[i].merge_left == any(left[i]));
+        opt.add(vars[i].merge_right == any(right[i]));
+    }
+}
+
+std::optional<Placement> global_placement(const Cell& cell, const std::vector<Placement>& blocks,
+                           const std::vector<int>& rows, int nrows,const PlacementFeedback* feedback,int fixed_width_nm) {
+    z3::context ctx;
+    z3::optimize opt(ctx);
+    const int max_x = static_cast<int>(cell.devices.size()*3 / nrows) + 6;
+    // The original net index follows the input pins, then newly encountered terminals.
+    std::unordered_map<std::string,int> net_ids;
+    auto grow = [](auto& table) {
+        if (table.size()+1 >= table.bucket_count()) table.rehash(table.bucket_count()*2);
+    };
+    for (const auto& net : net_order(cell)) {
+        grow(net_ids);
+        net_ids.emplace(net,static_cast<int>(net_ids.size()));
+    }
+    // The constructor first inserts the blank (null pointer), then walks the
+    // input cell's string table to build the pointer-keyed table used by setHPWL.
+    // The null key is fixed. For later cells, rebuild the other keys from the
+    // CDL allocation history. The startup heap for the first cell is unknown.
+    std::unordered_map<std::string,std::size_t> parsed_keys;
+    if (cell.source_index != 0)
+        parsed_keys.insert(cell.parsed_nets.begin(), cell.parsed_nets.end());
+    std::unordered_map<std::size_t,std::string> hpwl_order;
+    grow(hpwl_order);
+    hpwl_order.emplace(0,"");
+    for (const auto& [net,id] : net_ids) {
+        grow(hpwl_order);
+        const auto found = parsed_keys.find(net);
+        const auto key = found == parsed_keys.end() ? static_cast<std::size_t>(id+1) : found->second;
+        hpwl_order.emplace(key,net);
+    }
+    net_ids.emplace("",-1);
+    const auto width = ctx.int_const("cell_width");
+    std::vector<BlockVar> vars;
+    std::map<std::string, std::vector<std::pair<size_t,int>>> locations;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto& local = blocks[i];
+        std::string name = std::to_string(i);
+        std::array<std::vector<std::string>,2> stripes;
+        for (int p=0; p<2; ++p) {
+            auto& sites=stripes[p];
+            sites.resize(local.width+1);
+            for (const auto& d : p ? local.p : local.n) {
+                sites[d.x] = d.flipped ? d.fet.source : d.fet.drain;
+                sites[d.x+1] = d.fet.gate;
+                sites[d.x+2] = d.flipped ? d.fet.drain : d.fet.source;
+            }
+        }
+        // setBlockVar materializes the width and both edge tuples before x.
+        const auto block_width = ctx.int_val(local.width);
+        std::array<z3::expr,2> left{ctx.int_val(net_ids.at(stripes[0].front())),
+                                     ctx.int_val(net_ids.at(stripes[1].front()))};
+        std::array<z3::expr,2> right{ctx.int_val(net_ids.at(stripes[0].back())),
+                                      ctx.int_val(net_ids.at(stripes[1].back()))};
+        const auto x = ctx.int_const((name+"_x").c_str());
+        opt.add(x>=0);
+        opt.add(x<=max_x);
+        opt.add(x%2==0);
+        const auto flip = ctx.bool_const((name+"_flip").c_str());
+        BlockVar v{x, flip, ctx.bool_const((name+"_o_l").c_str()), ctx.bool_const((name+"_o_r").c_str()),
+                   block_width, left, right, local.width,rows[i]};
+        for (int p=0; p<2; ++p) {
+            v.left[p] = z3::ite(flip==ctx.bool_val(false),left[p],right[p]);
+            v.right[p] = z3::ite(flip==ctx.bool_val(false),right[p],left[p]);
+            const auto& sites=stripes[p];
+            for (int t=0; t<=local.width; ++t) {
+                const auto& net=sites[t];
+                if (net.empty() || is_supply(net)) continue;
+                locations[net].emplace_back(i,t);
+            }
+        }
+        vars.push_back(v);
+    }
+    block_spacing(opt,vars);
+    opt.add(width>=0);
+    if (fixed_width_nm) opt.add(width==2*(fixed_width_nm/57-2));
+    for (const auto& b : vars) opt.add(width>=b.x+b.extent);
+    if (!fixed_width_nm) opt.minimize(width);
+    const auto wire = ctx.int_const("horizontal_wl");
+    auto hpwl = ctx.int_val(0);
+    for (const auto& entry : hpwl_order) {
+        const auto& net = entry.second;
+        if (net.empty() || is_supply(net)) continue;
+        const auto& pins = locations[net];
+        // The original materializes the net index before its HPWL variables.
+        const auto net_index = ctx.int_val(net_ids.at(net));
+        auto lo = ctx.int_const((net+"_lb").c_str()), hi = ctx.int_const((net+"_rb").c_str());
+        auto length = ctx.int_const((net+"nhwl").c_str());
+        opt.add(lo >= 0); opt.add(hi <= max_x); opt.add(lo <= hi); opt.add(length == hi-lo);
+        auto covers = [&](const z3::expr& x) { return lo <= x && hi >= x; };
+        for (const auto& [index,t] : pins) {
+            const auto& v = vars[index];
+            opt.add(z3::ite(v.flip,covers(v.x+(v.width-t)),covers(v.x+t)));
+        }
+        const auto next = hpwl + length;
+        hpwl = next;
+    }
+    opt.add(wire == hpwl);
+    opt.minimize(wire);
+    z3::expr_vector decisions(ctx);
+    for (const auto& b:vars) { decisions.push_back(b.x); decisions.push_back(b.flip); }
+    auto read=[&](const z3::model& model) {
+        Placement out;
+        out.width=model.eval(width).get_numeral_int();
+        out.reported_width=out.width+1;
+        for (size_t i=0;i<vars.size();++i) {
+            int x=model.eval(vars[i].x).get_numeral_int();
+            bool flip=model.eval(vars[i].flip,true).is_true();
+            for (const auto* side : {&blocks[i].n,&blocks[i].p}) {
+                for (auto d : *side) {
+                    d.row=rows[i];
+                    if (flip) {
+                        d.x=vars[i].width-d.x-2;
+                        d.flipped=!d.flipped;
+                    }
+                    d.x+=x;
+                    (d.fet.pmos ? out.p : out.n).push_back(std::move(d));
+                }
+            }
+        }
+        auto by_site=[](const Placed& a,const Placed& b){return std::tie(a.row,a.x)<std::tie(b.row,b.x);};
+        std::sort(out.n.begin(),out.n.end(),by_site);
+        std::sort(out.p.begin(),out.p.end(),by_site);
+        return out;
+    };
+    if (!feedback || nrows==1) return placement::solve_pool(opt,decisions,feedback,read);
+
+    // Count the simultaneous horizontal mirror once. Exclude each tested flip
+    // pattern at any translation, and the complete order after two patterns.
+    using Order=std::vector<std::vector<size_t>>;
+    std::map<Order,unsigned> attempts;
+    constexpr unsigned flip_limit=2, order_limit=10;
+    for (;;) {
+        placement::remaining(opt,feedback);
+        const auto status=opt.check();
+        if (status==z3::unsat) return std::nullopt;
+        if (status!=z3::sat) throw std::runtime_error("block-order solver unknown/timeout");
+        const auto model=opt.get_model();
+        Order order(nrows);
+        std::vector<int> x;
+        auto same_flips=ctx.bool_val(true), reflected_flips=ctx.bool_val(true);
+        for (size_t i=0;i<vars.size();++i) {
+            order[rows[i]].push_back(i);
+            x.push_back(model.eval(vars[i].x).get_numeral_int());
+            const bool flip=model.eval(vars[i].flip,true).is_true();
+            same_flips=same_flips && (vars[i].flip==ctx.bool_val(flip));
+            reflected_flips=reflected_flips && (vars[i].flip==ctx.bool_val(!flip));
+        }
+        auto forward=ctx.bool_val(true), reverse=ctx.bool_val(true);
+        for (auto& row:order) {
+            std::sort(row.begin(),row.end(),[&](size_t a,size_t b){return x[a]<x[b];});
+            for (size_t j=1;j<row.size();++j) {
+                forward=forward && (vars[row[j-1]].x<vars[row[j]].x);
+                reverse=reverse && (vars[row[j-1]].x>vars[row[j]].x);
+            }
+        }
+        Order mirror=order;
+        for (auto& row:mirror) std::reverse(row.begin(),row.end());
+        const auto& canonical=std::min(order,mirror);
+        auto& visits=attempts[canonical];
+        ++visits;
+        std::cout<<"block-order signature=";
+        for (size_t r=0;r<canonical.size();++r) {
+            if (r) std::cout<<'/';
+            for (size_t j=0;j<canonical[r].size();++j) std::cout<<(j?",":"")<<canonical[r][j];
+        }
+        std::cout<<" flip_attempt="<<visits<<" distinct="<<attempts.size()<<std::endl;
+        auto p=read(model);
+        if (feedback->try_route(p)) return p;
+        if (visits==flip_limit) opt.add(!forward && !reverse);
+        else opt.add(!(forward && same_flips) && !(reverse && reflected_flips));
+        if (attempts.size()==order_limit) return std::nullopt;
+    }
+}
+
+}
+
+Placement place(const Cell& cell, const Config& config,const PlacementFeedback* feedback) {
+    if (config.rows < 1) throw std::runtime_error("NUM_ROWS must be positive");
+    if (cell.devices.empty()) throw std::runtime_error("cell has no active MOS devices");
+    for (const auto& d : cell.devices) {
+        if (config.technology=="asap7" && d.bulk != (d.pmos ? "VDD" : "VSS"))
+            std::cerr << "stdgen: body " << d.bulk << " on " << d.name
+                      << " is represented by the template " << (d.pmos ? "VDD" : "VSS") << " well tie\n";
+    }
+    Z3_global_param_set("opt.enable_sat","true");
+    Z3_global_param_set("timeout","5000000");
+    Z3_global_param_set("model","true");
+    auto groups = components(cell);
+    std::cout << "Partitioning------ \n";
+    for (const auto& group : groups) {
+        for (auto index : group) std::cout << index << ' ';
+        std::cout << "size: " << group.size() << '\n';
+    }
+    std::cout << "disperseTransistors to " << groups.size() << std::endl;
+    if (feedback) std::cout<<"eligible_rows="<<std::min(groups.size(),size_t(config.rows))<<" requested_rows="<<config.rows<<std::endl;
+    if (feedback && config.technology=="tsmc7-h240-p57-svt" && groups.size()<size_t(config.rows))
+        throw std::runtime_error("insufficient electrical blocks for occupied rows: requested "+
+            std::to_string(config.rows)+", available "+std::to_string(groups.size()));
+    if (groups.size() == 1) {
+        if (feedback) return placement::solve_single_block(cell,nullptr,nullptr,feedback,true);
+        return placement::solve_local(cell, true);
+    }
+    std::vector<Placement> blocks;
+    for (const auto& group : groups) {
+        if (feedback) std::cout<<"local block "<<blocks.size()<<" devices="<<group.size()<<std::endl;
+        blocks.push_back(partial_placement(cell,group,feedback));
+    }
+    const int usable = std::min(static_cast<int>(blocks.size()), config.rows);
+    std::optional<Placement> result;
+    assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows) {
+        std::cout << "RowAssignmentCluster : " << cell.name << " : " << usable << '\n';
+        for (size_t i=0;i<rows.size();++i) std::cout << "cluster_" << i << " : " << rows[i] << '\n';
+        if (config.complex_channel && config.technology=="tsmc7-h240-p57-svt" && config.rows==1 &&
+            cell.devices.size()>24 && blocks.size()>=5 && blocks.size()<=14) {
+            result=n7::order_blocks(blocks);
+            std::cout<<"H240 subset placement: "<<blocks.size()<<" blocks, "<<n7::width(*result)/2<<" nm"<<std::endl;
+        } else {
+            result=global_placement(cell,blocks,rows,usable,feedback,config.fixed_width_nm);
+        }
+        return result.has_value();
+    });
+    if (!result) throw std::runtime_error("all eligible row assignments and bounded block orders exhausted");
+    return std::move(*result);
+}
+}

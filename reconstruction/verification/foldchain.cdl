@@ -1,0 +1,12 @@
+.SUBCKT FOLDCHAIN A Y VDD VSS
+MP0 n0 A VDD VDD pmos_rvt w=54n l=20n nfin=4
+MP1 n1 n0 VDD VDD pmos_rvt w=54n l=20n nfin=2
+MP2 n2 n1 VDD VDD pmos_rvt w=54n l=20n nfin=2
+MP3 n3 n2 VDD VDD pmos_rvt w=54n l=20n nfin=4
+MP4 Y n3 VDD VDD pmos_rvt w=54n l=20n nfin=2
+MN0 n0 A VSS VSS nmos_rvt w=54n l=20n nfin=2
+MN1 n1 n0 VSS VSS nmos_rvt w=54n l=20n nfin=2
+MN2 n2 n1 VSS VSS nmos_rvt w=54n l=20n nfin=4
+MN3 n3 n2 VSS VSS nmos_rvt w=54n l=20n nfin=2
+MN4 Y n3 VSS VSS nmos_rvt w=54n l=20n nfin=4
+.ENDS

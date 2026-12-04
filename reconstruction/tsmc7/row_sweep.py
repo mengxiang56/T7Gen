@@ -1,0 +1,181 @@
+"""Generate H240 row counts in independent directories and inventory every GDS."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import time
+import tempfile
+
+import klayout.db as db
+
+
+def fingerprint(path):
+    data = bytearray(path.read_bytes())
+    i = 0
+    while i < len(data):
+        size, tag = struct.unpack_from('>HH', data, i)
+        if size < 4 or size % 2 or i + size > len(data):
+            raise ValueError(f'invalid GDS record in {path}')
+        if tag in (0x0102, 0x0502):
+            data[i+4:i+size] = bytes(size-4)
+        i += size
+    return hashlib.sha256(data).hexdigest()
+
+
+def run_count(rows, config, args, root, name):
+    directory = root / f'r{rows}'
+    directory.mkdir()
+    layouts = directory / 'gds'
+    layouts.mkdir()
+    config = copy.deepcopy(config)
+    config['paths']['outputPath'] = './gds/'
+    config['para'].update(NUM_ROWS=rows, H240_ROUTE_ALTERNATIVES=1, H240_KEEP_WIDTH_STEPS=1)
+    if rows>1:
+        config['para']['H240_SECONDS']=min(600,args.seconds)
+        if args.max_metal_layer is not None:
+            config['para']['max_metal_layer']=args.max_metal_layer
+    (directory / 'config.json').write_text(json.dumps(config, indent=2)+'\n')
+    start = time.monotonic()
+    with (directory / 'generation.log').open('w') as log:
+        try:
+            proc = subprocess.run([args.generator, 'config.json', str(args.index)], cwd=directory,
+                                  env={**os.environ, 'STDGEN_SEED': str(args.seed)},
+                                  stdout=log, stderr=subprocess.STDOUT, timeout=args.seconds)
+            status = 'finished' if proc.returncode == 0 else 'failed'
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            status, rc = 'timeout', None
+    result = dict(rows=rows, status=status, returncode=rc, seconds=round(time.monotonic()-start, 3),
+                  candidates=[])
+    stats = {}
+    manifest = layouts / (name+'.candidates')
+    if rows>1 and manifest.exists():
+        for line in manifest.read_text().splitlines():
+            fields=line.split()
+            if len(fields)==6 and (fields[1]=='primary' or fields[1].startswith('native-')):
+                top,via,occupied,cross=map(int,fields[2:])
+                stats[fields[1]]=dict(highest_metal=top,via_count=via,occupied_rows=occupied,
+                                      cross_row_signals=cross,fully_occupied=occupied==rows)
+    native_run=rows>1 and (directory/'generation.log').read_text(errors='replace').find('native-layout trial=')>=0
+    for gds in sorted(layouts.glob('*.gds2')):
+        ly = db.Layout()
+        ly.read(str(gds))
+        top = ly.top_cell()
+        if not top or top.name != name or abs(ly.dbu-.0005)>1e-12:
+            raise ValueError(f'unexpected cell or grid in {gds}')
+        bounds = top.bbox(ly.layer(108, 0))
+        if bounds.empty() or bounds.height() != rows*480 or bounds.width()%114:
+            raise ValueError(f'unexpected H240 footprint in {gds}')
+        w, h = bounds.width()//2, bounds.height()//2
+        label=gds.name[len(name):-len('.gds2')].lstrip('.') or 'primary'
+        result['candidates'].append(dict(file=str(gds.relative_to(root)), primary=gds.name==name+'.gds2',
+                                         width_nm=w, height_nm=h, area_nm2=w*h, geometry=fingerprint(gds),
+                                         lvs='unverified', drc='unverified',**stats.get(label,{'fully_occupied':False} if native_run else {})))
+    if status == 'finished' and not any(c['primary'] for c in result['candidates']):
+        result['status'] = 'missing_primary'
+    (directory / 'result.json').write_text(json.dumps(result, indent=2)+'\n')
+    return result
+
+
+def save_index(root,index):
+    """Update each row and both evaluation indexes, retaining all aliases."""
+    results=index['runs']
+    def atomic(path,content):
+        with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as temp:
+            temp.write(content)
+        Path(temp.name).replace(path)
+    table=io.StringIO()
+    writer=csv.writer(table,delimiter='\t',lineterminator='\n')
+    writer.writerow(['rows','run','GDS','primary','width_nm','height_nm','area_nm2','geometry_sha256',
+                     'LVS','single_DRC','single_markers','array_DRC','router_markers','filled_geometry','evidence','occupied_rows','cross_row_signals','highest_metal','via_count'])
+    selected = io.StringIO()
+    picks = csv.writer(selected, delimiter='\t', lineterminator='\n')
+    picks.writerow(['rows', 'criterion', 'width_nm', 'height_nm', 'GDS', 'evidence'])
+    accepted = root/'accepted'
+    for row in results:
+        for label, eligible in (
+            ('generated', row['candidates']),
+            ('LVS_correct', [c for c in row['candidates'] if c['lvs']=='correct']),
+            ('array_passed', [c for c in row['candidates'] if c['lvs']=='correct' and c['drc']=='passed'])):
+            eligible=[c for c in eligible if c.get('fully_occupied',True)]
+            if eligible:
+                chosen = min(eligible, key=lambda c:(c['width_nm'], not c['primary'], c['file']))
+                picks.writerow([row['rows'], label, chosen['width_nm'], chosen['height_nm'],
+                                chosen['file'], chosen.get('evidence','')])
+                if label=='array_passed':
+                    accepted.mkdir(exist_ok=True)
+                    output=accepted/f"{index['cell']}.r{row['rows']}.gds2"
+                    if output.exists() and not output.is_symlink():
+                        raise ValueError(f'unexpected file at verified output {output}')
+                    with tempfile.TemporaryDirectory(dir=accepted) as staging:
+                        link=Path(staging)/'layout'
+                        link.symlink_to(Path('..')/chosen['file'])
+                        link.replace(output)
+            elif label=='array_passed':
+                previous=accepted/f"{index['cell']}.r{row['rows']}.gds2"
+                if previous.is_symlink():
+                    previous.unlink()
+        atomic(root/f"r{row['rows']}"/'result.json',json.dumps(row,indent=2)+'\n')
+        if not row['candidates']:
+            writer.writerow([row['rows'],row['status']]+['']*17)
+        for c in row['candidates']:
+            writer.writerow([row['rows'],row['status'],c['file'],c['primary'],c['width_nm'],c['height_nm'],
+                             c['area_nm2'],c['geometry'],c['lvs'],c.get('single_drc','unverified'),
+                             c.get('single_markers',''),c['drc'],c.get('router_drc',''),
+                             c.get('filled_geometry',''),c.get('evidence',''),*(c.get(k,'') for k in ('occupied_rows','cross_row_signals','highest_metal','via_count'))])
+    atomic(root/'selection.tsv',selected.getvalue())
+    atomic(root/'candidates.tsv',table.getvalue())
+    atomic(root/'index.json',json.dumps(index,indent=2)+'\n')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('config', type=Path, help='configuration with paths relative to its directory')
+    p.add_argument('index', type=int)
+    p.add_argument('output', type=Path, help='new archive directory')
+    p.add_argument('--generator', type=Path, default=Path(__file__).resolve().parents[1]/'bin/MGen')
+    p.add_argument('--rows', default='1,2,3,4')
+    p.add_argument('--seconds', type=int, default=600)
+    p.add_argument('--max-metal-layer',type=int,choices=range(2,6),help='multi-row internal metal ceiling (default M2)')
+    p.add_argument('--seed', type=int, default=1)
+    args = p.parse_args()
+    counts = sorted(set(int(v) for v in args.rows.split(',')))
+    if not counts or min(counts)<1 or not 1<=args.seconds<=600 or args.index<0:
+        p.error('positive row counts, positive time budget and nonnegative cell index required')
+    args.generator = args.generator.resolve(strict=True)
+    config = json.loads(args.config.read_text())
+    if config.get('technology') != 'tsmc7-h240-p57-svt':
+        p.error('expected an H240 technology configuration')
+    source = (args.config.resolve().parent / config['paths']['cdlPath']).resolve(strict=True)
+    records = list(re.finditer(r'^[ \t]*\.subckt[ \t]+(\S+)[^\n]*\n.*?^[ \t]*\.ends\b[^\n]*',
+                               source.read_text(), re.I|re.S|re.M))
+    if args.index >= len(records):
+        p.error('cell index outside source')
+    record = records[args.index]
+    name = record[1]
+    root = args.output.resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    (root/'single.cdl').write_text(record[0]+'\n')
+    # Preserve the original library and selected index for placement tie-breaking.
+    (root/'source.cdl').write_bytes(source.read_bytes())
+    config['paths']['cdlPath'] = '../source.cdl'
+    with ThreadPoolExecutor(max_workers=min(4,len(counts))) as pool:
+        results = list(pool.map(lambda rows: run_count(rows,config,args,root,name),counts))
+    index = dict(cell=name, cell_index=args.index, source=str(source),
+                 source_sha256=hashlib.sha256((root/'source.cdl').read_bytes()).hexdigest(), generator_sha256=hashlib.sha256(args.generator.read_bytes()).hexdigest(),
+                 seed=args.seed, seconds_per_count=args.seconds, runs=results)
+    save_index(root,index)
+    print(root/'candidates.tsv')
+    return int(not any(r['candidates'] for r in results))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

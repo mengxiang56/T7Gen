@@ -1,0 +1,8 @@
+{
+  "technology": "tsmc7-h240-p57-svt",
+  "paths": {
+    "cdlPath": "reconstruction/tsmc7/nand2.cdl",
+    "outputPath": "./"
+  },
+  "para": {"NUM_ROWS": 1, "CPP": 57, "LG": 8}
+}

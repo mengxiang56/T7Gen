@@ -1,0 +1,6 @@
+.SUBCKT NAND2 A B Y VDD VSS
+MP0 Y A VDD VDD pmos_rvt L=20n nfin=2
+MP1 Y B VDD VDD pmos_rvt L=20n nfin=2
+MN0 Y A N VSS nmos_rvt L=20n nfin=2
+MN1 N B VSS VSS nmos_rvt L=20n nfin=2
+.ENDS
