@@ -73,6 +73,12 @@ ls "$work"/*.gds2
 
 正常命令为 `MGen CONFIG INDEX`。ASAP7 添加第三个位置参数时同时写出分网调试图。ASAP7 布线有未接通网络时也写调试图，日志标出失败网络，退出码为 255。配置的 `paths.outputPath` 是文件名前缀，作为目录使用时需提供末尾的斜杠并预先创建目录。直接布局分支在工作目录写 `test.smt2`。随机搜索默认取时钟种子，重构版还接受环境变量 `STDGEN_SEED` 以便重复测试。要重现本目录保存的 NAND2 样本，可在命令前设置 `STDGEN_SEED=1`。
 
+### H240 多行限时 SAT 兜底
+
+在双行及以上、最高 M2 的 `population` 配置中，将 `para.H240_SAT_FALLBACK` 设为 `true` 可启用兜底。默认关闭。`H240_SAT_SECONDS` 是单次求解的墙钟上限（默认 180 秒），`H240_SAT_TOP_K` 是不同摆位数上限（默认 3）。整颗单元沿用 `H240_SECONDS` 总预算。启用后，先尝试原生布线与出图门禁，再将候选按剩余断网数、共栅列数和接点模式排序。SAT 运行需要可在 PATH 中调用的 Python 3.9+ 及 `z3-solver`。启用 `H240_LIBRARY_NEIGHBORS` 时，SAT 同时保护左右镜像的 M2 端距。
+
+可选的 `paths.h240LefKit` 指向 T7 工艺根目录，MGen 在归档 GDS 后使用原有导出器生成同名前缀的 LEF。固定底图复测可提供 `paths.h240FixedDevices`（每行依次为器件名、行号、左扩散列、左网、栅网、右网）及 `paths.h240FixedCpo`（每行一个半纳米整数矩形，依次为左、下、右、上）。输入须与 CDL 及固定宽度匹配，信号接点与布线由程序重新生成。[CMPE42D1 实测、命令和签核范围](results/h240-sat-bridge/stage3/README.md)
+
 ## 从源代码构建
 
 构建需要 CMake 3.16 或更新版本、C++17 编译器、GNU libstdc++ 的 PBDS 配对堆头文件和 Z3 C++ 开发头文件。源树内含原程序使用的 nlohmann/json 3.11.3。CMake 优先链接项目附带的 Z3 4.13.1，仅向动态加载器提供这一份求解库。编译器所需的 C++ 运行时由系统提供。用户可用 `-DZ3_LIBRARY=/.../libz3.so` 指定其他版本，不同求解器版本可能选择不同的布局。

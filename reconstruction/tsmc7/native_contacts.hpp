@@ -25,9 +25,11 @@ inline std::vector<std::vector<int>> gate_windows(const Placement& p,int rows) {
 }
 
 inline void append_device_row(RowGeometry& out,const RowGeometry& local,int r,
-                              const std::vector<std::vector<int>>& windows) {
+                              const std::vector<std::vector<int>>& windows,
+                              const std::vector<std::array<int,4>>& fixed={}) {
+    if (r==0) for (auto b:fixed) out.box(17,11,b[0],b[1],b[2],b[3]);
     for (const auto& b:local.boxes) {
-        if (b.layer==108) continue;
+        if (b.layer==108 || (!fixed.empty() && b.layer==17 && b.mask==11)) continue;
         int low=row_coordinate(r,b.bottom),high=row_coordinate(r,b.top);
         if (b.layer==17 && b.mask==11 && (b.bottom+b.top==0 || b.bottom+b.top==2*height)) {
             const int edge=(low+high)/(2*height);

@@ -83,6 +83,14 @@ void check_native_contacts() {
     auto gate=std::find_if(routes.begin(),routes.end(),[](const NetRoute& n){return n.name=="D";});
     require(gate!=routes.end() && gate->connected && gate->terminals.size()==1,
             "population routes a continuous two-row gate through one physical contact");
+    SatRoute sat;
+    auto recovered=route_whole(input,tied,cfg,1,std::chrono::steady_clock::now()+std::chrono::seconds(20),&sat);
+    require(sat.status==SatStatus::Sat && recovered.size()==1 && recovered.front().name=="D" &&
+            recovered.front().pin.z==3 && !recovered.front().terminals.empty() && sat.rows.size()==2,
+            "live SAT bridge returns rooted contacts, pin and cut plans");
+    auto expired=route_whole(input,tied,cfg,1,std::chrono::steady_clock::now(),&sat);
+    require(sat.status==SatStatus::Timeout && expired.empty() && sat.rows.empty(),
+            "expired solver budget returns no native route or cuts");
     placed.n[1].fet.gate="B";
     require(gate_windows(placed,2)[1].empty(),"different gates must stay isolated");
     require(mp_clear(whole,x(1),200) && !mp_clear(whole,x(1),120),"gate landing alongside effective MD");

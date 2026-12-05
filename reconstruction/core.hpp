@@ -23,6 +23,9 @@ struct Config {
     int fixed_width_nm = 0;
     bool static_m0_protection = true;
     bool negotiated_routing = true;
+    bool sat_fallback = false;
+    int sat_seconds = 180, sat_top_k = 3;
+    std::string h240_lef_kit{}, fixed_devices{}, fixed_cpo{};
 };
 
 struct Fet {
@@ -74,6 +77,7 @@ struct Placement {
     int md_bridge = -1;
     int bridge_source_n = -1, bridge_source_p = -1; // MP straps from OD ends to an unused MD column
     std::vector<int> cmd_sites{};
+    std::vector<std::array<int,4>> fixed_cpo{}; // optional fixed FEOL in half-nm
     std::pair<int,int> diffusion_vg_site{-1,-1};
     std::vector<std::pair<int,int>> diffusion_vg_sites{};
     std::vector<int> gate_vd_columns{}; // square MP contacts assigned VD instead of VG

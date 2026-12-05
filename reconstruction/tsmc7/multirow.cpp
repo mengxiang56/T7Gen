@@ -1,10 +1,12 @@
 #include "physical_tracks.hpp"
 #include "native_contacts.hpp"
+#include "sat_router.hpp"
 #include "gate_coloring.hpp"
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <set>
+#include <sstream>
 
 namespace stdgen::n7 {
 namespace {
@@ -96,7 +98,60 @@ std::vector<int> row_offsets(const Placement& p,int r,std::string& failure) {
     return offsets;
 }
 
-bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,const std::vector<NetRoute>& routes) {
+// Fixed FEOL replay never imports contacts or routes. Check every MOS against
+// the CDL and reject poly components that cut a device or short unlike gates.
+Placement read_fixed_devices(const Cell& cell,const Config& cfg) {
+    if (!cfg.fixed_width_nm) throw std::runtime_error("fixed devices require a fixed width");
+    Placement p{};p.width=2*(cfg.fixed_width_nm/57-2);
+    std::map<std::string,Fet> remaining;
+    for (const auto& f:cell.devices) remaining.emplace(f.name,f);
+    std::set<std::tuple<int,int,bool>> used;
+    std::ifstream input(cfg.fixed_devices);
+    if (!input) throw std::runtime_error("cannot open fixed devices");
+    std::string line;
+    while (std::getline(input,line)) {
+        std::istringstream in(line);std::string name,left,gate,right,extra;int row,col;
+        if (!(in>>name>>row>>col>>left>>gate>>right) || (in>>extra) || !remaining.count(name))
+            throw std::runtime_error("invalid fixed device: "+line);
+        auto f=remaining.at(name);remaining.erase(name);
+        bool flip=f.source==left;
+        if (row<0 || row>=cfg.rows || col<0 || col%2 || col+2>p.width || f.gate!=gate ||
+            (flip?f.source:f.drain)!=left || (flip?f.drain:f.source)!=right ||
+            !used.emplace(row,col,f.pmos).second) throw std::runtime_error("invalid fixed topology at "+name);
+        (f.pmos?p.p:p.n).push_back({f,col,flip,row});
+    }
+    if (!remaining.empty()) throw std::runtime_error("fixed placement misses devices");
+    if (!cfg.fixed_cpo.empty()) {
+        std::ifstream mask(cfg.fixed_cpo);
+        if (!mask) throw std::runtime_error("cannot open fixed CPO");
+        while (std::getline(mask,line)) {
+            std::istringstream in(line);std::array<int,4> b;std::string extra;
+            if (!(in>>b[0]>>b[1]>>b[2]>>b[3]) || in>>extra ||
+                b[0]<0 || b[2]>width(p) || b[2]-b[0]<114 || b[0]%57 || b[2]%57 ||
+                b[3]-b[1]!=32 || b[1]<-16 || b[3]>cfg.rows*height+16)
+                throw std::runtime_error("invalid fixed CPO: "+line);
+            p.fixed_cpo.push_back(b);
+        }
+        for (int y:{0,cfg.rows*height})
+            if (std::find(p.fixed_cpo.begin(),p.fixed_cpo.end(),std::array<int,4>{0,y-16,width(p),y+16})==p.fixed_cpo.end())
+                throw std::runtime_error("missing external CPO");
+        RowGeometry g;
+        for (int cx=57;cx<width(p);cx+=pitch) g.box(17,0,cx-8,0,cx+8,cfg.rows*height);
+        for (auto b:p.fixed_cpo) g.box(17,11,b[0],b[1],b[2],b[3]);
+        std::map<std::tuple<int,int,int>,std::string> owners;
+        for (auto band:{&p.n,&p.p}) for (const auto& d:*band) {
+            int cx=x(d.x+1),cy=row_coordinate(d.row,d.fet.pmos?378:102);
+            auto spans=conducting_spans(g,17,cx);
+            auto span=std::find_if(spans.begin(),spans.end(),[&](auto s){return s.first<=cy-38 && cy+38<=s.second;});
+            if (span==spans.end()) throw std::runtime_error("CPO cuts device "+d.fet.name);
+            auto [it,added]=owners.emplace(std::make_tuple(cx,span->first,span->second),d.fet.gate);
+            if (!added && it->second!=d.fet.gate) throw std::runtime_error("CPO shorts unlike gates");
+        }
+    }
+    return p;
+}
+
+bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,const std::vector<NetRoute>& routes,const std::vector<CutPlan>* solved=nullptr) {
     int w=width(p);
     const auto windows=gate_windows(p,cfg.rows);
     geometry.box(108,0,0,0,w,cfg.rows*height);
@@ -113,7 +168,7 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
                 holes.push_back({x(pt.col),y(pt.y/18),16,16});
             }
         }
-        const auto cuts=native_cuts(owners,w);
+        const auto cuts=solved ? solved->at(r) : native_cuts(owners,w);
         if (cuts.violations || !contacts_clear(row,nets) ||
             (row.plan_contacts && contact_window(owners,last_column(row),row.md_bridge).conflicts)) return false;
         auto gates=routed_gates(nets);
@@ -128,7 +183,7 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
             std::cout<<"row="<<r<<" "<<failure<<std::endl;
             return false;
         }
-        append_device_row(geometry,local,r,windows);
+        append_device_row(geometry,local,r,windows,p.fixed_cpo);
         for (auto l:local.labels) {
             if (r && row_y(r,l.y)==r*height) continue;
             geometry.text(l.layer,l.name,l.x,row_y(r,l.y),l.type);
@@ -236,7 +291,91 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     unsigned seed=1;
     if (auto env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
     unsigned trials=0;
-    PlacementFeedback feedback{deadline,[&](const Placement& model) {
+    auto accept=[&](const Placement& p,const std::vector<NetRoute>& routes,const std::vector<CutPlan>* solved,
+                    const std::string& id,unsigned route_seed,int cross,const std::set<int>& occupied,bool wrote) {
+        int cell_width=width(p);
+        RowGeometry g;
+        if (!draw_devices(g,p,cfg,routes,solved)) {
+            std::cout<<"route rejected by row contact/cut legalization"<<std::endl;
+            return wrote;
+        }
+        draw_routing(g,p,cfg,routes);
+        // Verify each modelled transistor on its physical row. Dummy OD
+        // and the overall height cannot satisfy the occupancy check.
+        std::set<int> printed;
+        auto contains=[](const Rectangle& b,int x,int y) {
+            return b.left<x && x<b.right && b.bottom<y && y<b.top;
+        };
+        for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band) {
+            int gx=x(d.x+1),gy=row_y(d.row,d.fet.pmos?378:102);
+            bool od=false,po=false,pode=false;
+            for (auto b:g.boxes) if (contains(b,gx,gy)) {
+                od|=b.layer==6 && b.mask==0;
+                po|=b.layer==17 && b.mask==0;
+                pode|=b.layer==206 && b.mask==28;
+            }
+            if (!od || !po || pode) throw std::logic_error("missing functional gate on assigned row");
+            printed.insert(d.row);
+        }
+        if (printed!=occupied) throw std::logic_error("row occupancy lost before GDS output");
+        auto archive=[&](const RowGeometry& geometry,const std::string& id) {
+            std::string failure;
+            if (!separate_rails_ok(geometry,p,cfg.rows,failure)) {
+                std::cout<<"power rejected "<<id<<" "<<failure<<std::endl; return;
+            }
+            if (!pin_windows(geometry,cell,cell_width,cfg.rows,failure)) {
+                std::cout<<"access rejected "<<id<<" "<<failure<<std::endl;
+                return;
+            }
+            if (!legal_m1_stripes(geometry) || !native_metal_edges_ok(geometry,cell_width,cfg.rows)) {
+                std::cout<<"route rejected by merged M1 length check"<<std::endl;
+                return;
+            }
+            std::cout<<"access accepted "<<id<<failure<<std::endl;
+            int top=0;
+            std::set<std::tuple<int,int,int>> vias;
+            for (auto b:geometry.boxes) {
+                if (b.layer>=31 && b.layer<=35) top=std::max(top,b.layer-30);
+                if ((b.layer>=51 && b.layer<=54) || b.layer==159)
+                    vias.emplace(b.layer,(b.left+b.right)/2,(b.bottom+b.top)/2);
+            }
+            if (top>cfg.max_metal_layer) throw std::logic_error("routed metal exceeds configured cap");
+            auto write_candidate=[&](const std::string& path) {
+                std::ofstream devices(path+".device-rows");
+                devices.exceptions(std::ios::failbit|std::ios::badbit);
+                for (auto band:{&p.p,&p.n}) for (const auto& dev:*band)
+                    devices<<dev.fet.name<<" "<<dev.row<<"\n";
+                devices.close();
+                write_rows(path+".gds2",cell,geometry);
+            };
+            if (!wrote) write_candidate(prefix);
+            if (cfg.emit_route_alternatives) write_candidate(prefix+"."+id);
+            std::ofstream report(prefix+".candidates",wrote?std::ios::app:std::ios::trunc);
+            report.exceptions(std::ios::badbit|std::ios::failbit);
+            if (!wrote) report<<cell_width/pitch<<" primary "<<top<<" "<<vias.size()<<" "<<occupied.size()<<" "<<cross<<"\n";
+            report<<cell_width/pitch<<" "<<id<<" "<<top<<" "<<vias.size()<<" "<<occupied.size()<<" "<<cross<<"\n";
+            wrote=true;
+        };
+        if (solved) {archive(g,id);return wrote;}
+        auto direct=shape_pin_stems(g,cell_width,cfg.rows);
+        archive(direct,id+"-stem");
+        if (wrote && !cfg.emit_route_alternatives) return true;
+        auto access=legalize_row_access(g,cell_width,cfg.rows,
+                std::min(deadline,Clock::now()+std::chrono::seconds(3)),route_seed);
+        if (access) archive(*access,id+"-access");
+        if (!access)
+            std::cout<<"access rejected: no verified landing at this placement / rail choice"<<std::endl;
+        return wrote;
+    };
+    struct Retry {
+        Placement p;std::string key;
+        std::tuple<int,int,int> score;
+        unsigned trial,variant;int cross;std::set<int> occupied;
+    };
+    std::vector<Retry> shortlist;
+    const auto reserve=cfg.sat_fallback ? std::min<long long>(cfg.seconds/2,1LL*cfg.sat_seconds*cfg.sat_top_k) : 0;
+    const auto population_deadline=deadline-std::chrono::seconds(reserve);
+    PlacementFeedback feedback{population_deadline,[&](const Placement& model) {
         Timer evaluate{evaluation_seconds};
         decltype(seen)::key_type key;
         std::map<std::string,std::set<int>> spans;
@@ -272,19 +411,39 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                  <<" occupied_rows="<<occupied.size()<<" cross_row_signals="<<cross<<" cap=M"<<cfg.max_metal_layer<<std::endl;
         bool wrote=false;
         auto base=p;
-        for (unsigned variant=0;variant<16 && Clock::now()<deadline;++variant) {
+        for (unsigned variant=0;variant<16 && Clock::now()<population_deadline;++variant) {
             p=base;
             unsigned choice=trials+variant/2;
             for (int r=0;r<cfg.rows;++r) {
                 const auto& options=offsets[r];
-                int shift=options[choice%options.size()];
+                int shift=cfg.fixed_devices.empty()?options[choice%options.size()]:0;
+                if (std::find(options.begin(),options.end(),shift)==options.end()) return false;
                 choice/=options.size();
                 for (auto band:{&p.n,&p.p}) for (auto& d:*band) if (d.row==r) d.x+=shift;
             }
             p.plan_contacts=(variant%2)!=0;
             auto route_start=Clock::now();
             std::cout<<"route-begin trial="<<trials<<" variant="<<variant<<std::endl;
-            auto routes=route_whole(cell,p,cfg,seed+variant,std::min(deadline,Clock::now()+std::chrono::seconds(5)));
+            bool exhausted=false;
+            auto routes=route_whole(cell,p,cfg,seed+variant,std::min(population_deadline,Clock::now()+std::chrono::seconds(5)),
+                                    nullptr,cfg.sat_fallback?&exhausted:nullptr);
+            auto remember=[&](int missed) {
+                if (!cfg.sat_fallback || routes.empty()) return;
+                std::string signature;
+                for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band)
+                    signature+=d.fet.name+"@"+std::to_string(d.x)+","+std::to_string(d.row)+","+std::to_string(d.flipped)+";";
+                auto seams=gate_windows(p,cfg.rows);
+                int common=0;for (const auto& cols:seams) common+=cols.size();
+                Retry entry{p,signature,{missed,-common,!p.plan_contacts},trials,variant,cross,occupied};
+                auto prior=std::find_if(shortlist.begin(),shortlist.end(),[&](auto& item){return item.key==signature;});
+                if (prior!=shortlist.end()) {
+                    if (prior->score<=entry.score) return;
+                    shortlist.erase(prior);
+                }
+                shortlist.push_back(std::move(entry));
+                std::stable_sort(shortlist.begin(),shortlist.end(),[](auto& a,auto& b){return a.score<b.score;});
+                if (shortlist.size()>size_t(cfg.sat_top_k)) shortlist.pop_back();
+            };
             auto missing=std::count_if(routes.begin(),routes.end(),[](const auto& r){return !r.connected;});
             double elapsed=std::chrono::duration<double>(Clock::now()-route_start).count();
             route_seconds+=elapsed;
@@ -293,80 +452,12 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             for (const auto& route:routes) if (!route.connected) std::cout<<route.name<<',';
             std::cout<<std::endl;
             if (routes.empty() || missing) {
+                if (exhausted) remember(missing);
                 std::cout<<"route rejected jobs="<<routes.size()<<" disconnected="<<missing<<std::endl;
                 continue;
             }
-            RowGeometry g;
-            if (!draw_devices(g,p,cfg,routes)) {
-                std::cout<<"route rejected by row contact/cut legalization"<<std::endl;
-                continue;
-            }
-            draw_routing(g,p,cfg,routes);
-            // Verify each modelled transistor on its physical row. Dummy OD
-            // and the overall height cannot satisfy the occupancy check.
-            std::set<int> printed;
-            auto contains=[](const Rectangle& b,int x,int y) {
-                return b.left<x && x<b.right && b.bottom<y && y<b.top;
-            };
-            for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band) {
-                int gx=x(d.x+1),gy=row_y(d.row,d.fet.pmos?378:102);
-                bool od=false,po=false,pode=false;
-                for (auto b:g.boxes) if (contains(b,gx,gy)) {
-                    od|=b.layer==6 && b.mask==0;
-                    po|=b.layer==17 && b.mask==0;
-                    pode|=b.layer==206 && b.mask==28;
-                }
-                if (!od || !po || pode) throw std::logic_error("missing functional gate on assigned row");
-                printed.insert(d.row);
-            }
-            if (printed!=occupied) throw std::logic_error("row occupancy lost before GDS output");
-            auto archive=[&](const RowGeometry& geometry,const std::string& id) {
-                std::string failure;
-                if (!separate_rails_ok(geometry,p,cfg.rows,failure)) {
-                    std::cout<<"power rejected "<<id<<" "<<failure<<std::endl; return;
-                }
-                if (!pin_windows(geometry,cell,cell_width,cfg.rows,failure)) {
-                    std::cout<<"access rejected "<<id<<" "<<failure<<std::endl;
-                    return;
-                }
-                if (!legal_m1_stripes(geometry) || !native_metal_edges_ok(geometry,cell_width,cfg.rows)) {
-                    std::cout<<"route rejected by merged M1 length check"<<std::endl;
-                    return;
-                }
-                std::cout<<"access accepted "<<id<<failure<<std::endl;
-                int top=0;
-                std::set<std::tuple<int,int,int>> vias;
-                for (auto b:geometry.boxes) {
-                    if (b.layer>=31 && b.layer<=35) top=std::max(top,b.layer-30);
-                    if ((b.layer>=51 && b.layer<=54) || b.layer==159)
-                        vias.emplace(b.layer,(b.left+b.right)/2,(b.bottom+b.top)/2);
-                }
-                if (top>cfg.max_metal_layer) throw std::logic_error("routed metal exceeds configured cap");
-                auto write_candidate=[&](const std::string& path) {
-                    std::ofstream devices(path+".device-rows");
-                    devices.exceptions(std::ios::failbit|std::ios::badbit);
-                    for (auto band:{&p.p,&p.n}) for (const auto& dev:*band)
-                        devices<<dev.fet.name<<" "<<dev.row<<"\n";
-                    devices.close();
-                    write_rows(path+".gds2",cell,geometry);
-                };
-                if (!wrote) write_candidate(prefix);
-                if (cfg.emit_route_alternatives) write_candidate(prefix+"."+id);
-                std::ofstream report(prefix+".candidates",wrote?std::ios::app:std::ios::trunc);
-                report.exceptions(std::ios::badbit|std::ios::failbit);
-                if (!wrote) report<<cell_width/pitch<<" primary "<<top<<" "<<vias.size()<<" "<<occupied.size()<<" "<<cross<<"\n";
-                report<<cell_width/pitch<<" "<<id<<" "<<top<<" "<<vias.size()<<" "<<occupied.size()<<" "<<cross<<"\n";
-                wrote=true;
-            };
-            auto id="native-"+std::to_string(trials)+"-"+std::to_string(variant);
-            auto direct=shape_pin_stems(g,cell_width,cfg.rows);
-            archive(direct,id+"-stem");
-            if (wrote && !cfg.emit_route_alternatives) break;
-            auto access=legalize_row_access(g,cell_width,cfg.rows,
-                    std::min(deadline,Clock::now()+std::chrono::seconds(3)),seed+variant);
-            if (access) archive(*access,id+"-access");
-            if (!access)
-                std::cout<<"access rejected: no verified landing at this placement / rail choice"<<std::endl;
+            wrote=accept(p,routes,nullptr,"native-"+std::to_string(trials)+"-"+std::to_string(variant),seed+variant,cross,occupied,wrote);
+            if (!wrote) remember(0);
             if (wrote && !cfg.emit_route_alternatives) break;
         }
         return wrote;
@@ -376,8 +467,34 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         std::cout<<"search-time placement_s="<<total-evaluation_seconds<<" route_s="<<route_seconds
                  <<" other_candidate_s="<<evaluation_seconds-route_seconds<<" total_s="<<total<<std::endl;
     };
-    try { place(cell,cfg,&feedback); }
-    catch (...) { report_time(); throw; }
+    try {
+        if (cfg.fixed_devices.empty()) place(cell,cfg,&feedback);
+        else if (!feedback.try_route(read_fixed_devices(cell,cfg)))
+            throw std::runtime_error("fixed device placement exhausted");
+    }
+    catch (const std::runtime_error& e) {
+        const std::string message=e.what();
+        if (shortlist.empty() || (message.find("exhausted")==std::string::npos &&
+            message.find("timeout")==std::string::npos && message.find("deadline")==std::string::npos)) {
+            report_time();throw;
+        }
+        bool accepted=false;
+        for (auto& item:shortlist) {
+            if (Clock::now()>=deadline) break;
+            std::cout<<"sat-attempt trial="<<item.trial<<" variant="<<item.variant<<" missing="<<std::get<0>(item.score)
+                     <<" common_gates="<<-std::get<1>(item.score)<<std::endl;
+            SatRoute result;auto before=Clock::now();
+            auto routes=route_whole(cell,item.p,cfg,seed+item.variant,
+                std::min(deadline,before+std::chrono::seconds(cfg.sat_seconds)),&result);
+            double elapsed=std::chrono::duration<double>(Clock::now()-before).count();
+            evaluation_seconds+=elapsed;route_seconds+=elapsed;
+            std::cout<<"sat-result status="<<int(result.status)<<" seconds="<<elapsed<<" "<<result.detail<<std::endl;
+            if (result.status==SatStatus::Sat &&
+                accept(item.p,routes,&result.rows,"sat-"+std::to_string(item.trial)+"-"+std::to_string(item.variant),
+                       seed+item.variant,item.cross,item.occupied,false)) {accepted=true;break;}
+        }
+        if (!accepted) {report_time();throw std::runtime_error("no top-K SAT candidate passed native gates");}
+    }
     report_time();
 }
 }

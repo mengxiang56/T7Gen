@@ -21,7 +21,8 @@ bool native_metal_edges_ok(const RowGeometry&,int width,int rows);
 RowGeometry shape_pin_stems(const RowGeometry&,int width,int rows);
 bool pin_windows(const RowGeometry&,const Cell&,int width,int rows,std::string& failure);
 std::optional<RowGeometry> legalize_row_access(const RowGeometry&,int width,int rows,std::chrono::steady_clock::time_point deadline,unsigned seed);
-std::vector<NetRoute> route_whole(const Cell&,const Placement&,const Config&,unsigned seed,std::chrono::steady_clock::time_point deadline);
+struct SatRoute;
+std::vector<NetRoute> route_whole(const Cell&,const Placement&,const Config&,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback=nullptr,bool* exhausted=nullptr);
 void generate_native_rows(const Cell&,const Config&);
 void write_rows(const std::filesystem::path&,const Cell&,const RowGeometry&);
 

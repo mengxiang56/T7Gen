@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <csignal>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <cerrno>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -56,6 +58,21 @@ stdgen::Config load_config(const char* path) {
         if (router!="pathfinder" && router!="population") throw std::runtime_error("unknown H240_ROUTER: "+router);
         if (legacy_policy && router=="pathfinder") throw std::runtime_error("static M0 protection is a population-router policy");
         c.negotiated_routing=router=="pathfinder";
+        c.h240_lef_kit=field(root,"paths","h240LefKit",std::string{});
+        c.fixed_devices=field(root,"paths","h240FixedDevices",std::string{});
+        c.fixed_cpo=field(root,"paths","h240FixedCpo",std::string{});
+        if (!c.fixed_cpo.empty() && c.fixed_devices.empty())
+            throw std::runtime_error("fixed CPO requires explicit fixed devices");
+        c.sat_fallback=field(root,"para","H240_SAT_FALLBACK",false);
+        auto bounded=[&](const char* key,int initial,int limit) {
+            auto v=field(root,"para",key,nlohmann::json(initial));
+            if (!v.is_number_integer() || v<1 || v>limit) throw std::runtime_error(std::string("invalid ")+key);
+            return v.get<int>();
+        };
+        c.sat_seconds=bounded("H240_SAT_SECONDS",180,c.max_generation_seconds);
+        c.sat_top_k=bounded("H240_SAT_TOP_K",3,32);
+        if (c.sat_fallback && (c.negotiated_routing || c.max_metal_layer!=2))
+            throw std::runtime_error("H240 SAT fallback requires population with M2 cap");
         if (root.at("para").contains("H240_FIXED_WIDTH_NM")) {
             const auto& width=root.at("para").at("H240_FIXED_WIDTH_NM");
             if (!width.is_number_integer() || width<114 || width>1000000 || width.get<int>()%57)
@@ -76,6 +93,24 @@ stdgen::Config load_config(const char* path) {
     if (216LL*c.rows + 27 + std::abs(static_cast<long long>(c.tfin)) > nm_limit)
         throw std::runtime_error("cell height exceeds 32-bit GDS database coordinates");
     return c;
+}
+
+void export_macro(const stdgen::Cell& cell,const stdgen::Config& cfg) {
+    namespace fs=std::filesystem;
+    const auto stem=fs::absolute(cfg.output)/cell.name;
+    auto dir=stem.string()+".abstract";
+    auto script=fs::read_symlink("/proc/self/exe").parent_path()/"h240_lef"/"prepare_routed_fixture.py";
+    auto gds=stem.string()+".gds2";
+    auto pid=fork();
+    if (pid<0) throw std::runtime_error("cannot launch LEF exporter");
+    if (!pid) {
+        execlp("python3","python3","-B",script.c_str(),cfg.h240_lef_kit.c_str(),gds.c_str(),dir.c_str(),"--abstract-only",static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    int status=0;
+    while (waitpid(pid,&status,0)<0) if (errno!=EINTR) throw std::runtime_error("LEF exporter wait failed");
+    if (!WIFEXITED(status) || WEXITSTATUS(status)!=0) throw std::runtime_error("H240 LEF export failed");
+    fs::copy_file(fs::path(dir)/"generated-macro.lef",stem.string()+".lef",fs::copy_options::overwrite_existing);
 }
 
 void print_layout(const stdgen::Placement& layout, const stdgen::Config& config) {
@@ -130,6 +165,7 @@ int main(int argc, char** argv) {
             stdgen::validate_n7(cell);
             if (cfg.rows>1) {
                 stdgen::n7::generate_native_rows(cell,cfg);
+                if (!cfg.h240_lef_kit.empty()) export_macro(cell,cfg);
                 return 0;
             }
         }

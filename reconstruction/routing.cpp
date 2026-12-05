@@ -2,6 +2,7 @@
 #include "tsmc7/channel.hpp"
 #include "tsmc7/physical_tracks.hpp"
 #include "tsmc7/native_contacts.hpp"
+#include "tsmc7/sat_router.hpp"
 #include <memory>
 #include "tsmc7/cuts.hpp"
 #include "tsmc7/islands.hpp"
@@ -1071,7 +1072,7 @@ public:
             Tracks::mark(grid.devices,grid.index({a.col,a.track,0}));
         std::iota(net_ids.begin(),net_ids.end(),0);
     }
-    std::vector<NetRoute> run(bool probe) {
+    std::vector<NetRoute> run(bool probe,bool* exhausted=nullptr) {
         if (jobs.empty()) return {};
         // main 0x415fe3, GARouter::run 0x46fa10. The original dispatches
         // population tasks to workers; serial evaluation makes a seed repeatable.
@@ -1113,7 +1114,10 @@ public:
             average/=population_size;
             const double best=population.front().fitness;
             if (!probe) std::cout<<"Best fitness: "<<best<<", Average fitness: "<<average<<'\n';
-            if (best>=2 || std::abs(best-average)<1e-6) break;
+            if (exhausted && generation==max_generations) *exhausted=true;
+            if ((!exhausted || std::all_of(population.front().genes.begin(),population.front().genes.end(),
+                                          [](auto id){return id!=0;})) &&
+                (best>=2 || std::abs(best-average)<1e-6)) break;
             mutation_probability=std::pow(10.0,2*(average/best-1));
         }
         if (grid.physical_rows) std::stable_sort(population.begin(),population.end(),[](const Candidate& a,const Candidate& b) {return a.fitness>b.fitness;});
@@ -1175,7 +1179,56 @@ std::vector<NetRoute> route(const Cell& cell,const Placement& placement,const Co
 }
 // Build all terminal sets before any signal is routed. Include a local
 // singleton when that net recurs elsewhere, even if it is not a cell pin.
-std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline) {
+static n7::SatGrid sat_grid(Tracks& grid,const std::vector<Job>& jobs,const Placement& p,bool library_neighbors) {
+    n7::SatGrid out{};
+    out.m2_mirror_setback=library_neighbors ? n7::m2_side_clearance : 0;
+    out.rows=grid.physical_rows;out.width=n7::width(p);out.last_column=grid.last;out.plan_contacts=p.plan_contacts;
+    std::set<Node> seen;
+    std::vector<Node> pending;
+    for (const Job& job:jobs) {
+        n7::SatGrid::Net net{job.name,job.external,{}};
+        for (const auto& group:job.contacts) {
+            net.groups.emplace_back();
+            for (Node a:group) {
+                a.z=0;
+                if (Tracks::has(grid.blocked,grid.index(a))) continue;
+                Tracks::mark(grid.devices,grid.index(a));
+                net.groups.back().push_back(grid.index(a));
+                if (seen.insert(a).second) pending.push_back(a);
+            }
+        }
+        out.nets.push_back(std::move(net));
+    }
+    std::set<std::pair<int,int>> edges;
+    auto edge=[&](Node a,Node b) {
+        int i=grid.index(a),j=grid.index(b);edges.emplace(std::min(i,j),std::max(i,j));
+    };
+    for (size_t i=0;i<pending.size();++i) {
+        auto a=pending[i];
+        for (Node b:grid.neighbors(a)) {
+            if (Tracks::has(grid.blocked,grid.index(b))) continue;
+            if (std::abs(a.z-b.z)==2) {
+                Node cut{a.col,a.track,(a.z+b.z)/2};
+                seen.insert(cut);edge(a,cut);edge(cut,b);
+            } else edge(a,b);
+            if (seen.insert(b).second) pending.push_back(b);
+        }
+    }
+    out.edges.assign(edges.begin(),edges.end());
+    for (auto a:seen) out.sites.emplace(grid.index(a),n7::SatGrid::Site{grid.physical(a),
+        n7::footprint(a.col,a.track,a.z,out.width,out.rows*n7::height)});
+    for (auto a:seen) {
+        int i=grid.index(a);
+        for (auto j:grid.halo(a,n7::NetRelation::Different)) {
+            if (int(j)<=i || !out.sites.count(j)) continue;
+            auto b=out.sites.at(j).point;
+            bool same=a.z==0 || ((a.z==2 || a.z==4) && grid.geometry_conflict(a,{b.col,b.y/18,b.z},n7::NetRelation::Same));
+            out.conflicts.push_back({i,int(j),1,int(same)});
+        }
+    }
+    return out;
+}
+std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted) {
     Config one=cfg;one.rows=1;
     Cell local=cell;
     std::set<std::string> pins(cell.pins.begin(),cell.pins.end());
@@ -1206,7 +1259,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
     for (int r=0;r<cfg.rows;++r) {
         RowGeometry local_geometry;
         draw(local_geometry,row_view(p,r),{});
-        append_device_row(devices,local_geometry,r,windows);
+        append_device_row(devices,local_geometry,r,windows,p.fixed_cpo);
     }
     for (auto& [name,groups]:all) {
         using Domain=std::tuple<int,int,int>;
@@ -1235,8 +1288,8 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
                     // CPO by 8 nm. The final printed contour is checked again.
                     int a=lo,b=hi;
                     int mid=t/12*height+height/2;
-                    if (a==mid+16) a-=16;
-                    if (b==mid-16) b+=16;
+                    if (p.fixed_cpo.empty() && a==mid+16) a-=16;
+                    if (p.fixed_cpo.empty() && b==mid-16) b+=16;
                     if (cy-a>=40 && b-cy>=40 && mp_clear(devices,x(col),cy))
                         expanded.push_back({col,t,1});
                 }
@@ -1309,6 +1362,11 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
     }
     const int w=n7::width(p), h=cfg.rows*n7::height;
     std::vector<NetRoute> result;
+    if (fallback) {
+        *fallback=solve_sat(sat_grid(grid,jobs,p,cfg.library_neighbors),deadline);
+        if (fallback->status==SatStatus::Sat) return std::move(fallback->tracks);
+        return {};
+    }
     if (cfg.negotiated_routing) {
         // Ordinary VIA0 must clear the two external boundaries even during negotiation.
         for (int t=0;t<=grid.top;t+=2) {
@@ -1319,7 +1377,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
         result=pathfinder(std::move(grid),jobs,seed);
     } else {
         Population population(std::move(grid),std::move(jobs),seed);
-        result=population.run(true);
+        result=population.run(true,exhausted);
     }
     for (const auto& [key,sample]:failures.edges) {
         const auto& [net,i,j,reason]=key;
