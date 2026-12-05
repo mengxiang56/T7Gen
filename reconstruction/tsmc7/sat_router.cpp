@@ -127,6 +127,8 @@ SatRoute decode(const SatGrid& g,const Json& response) {
     }
     for (int r=0;r<g.rows;++r) {
         auto& plan=out.rows[r];
+        if (exposed_b_edge(r,g.rows))
+            check(cm0b_plan_ok(plan,g.width),"overwide boundary CM0B group");
         for (auto& [lt,axis]:metal[r]) {
             for (auto i=axis.begin();i!=axis.end();++i) {
                 auto j=std::next(i);if (j==axis.end() || i->second==j->second) continue;

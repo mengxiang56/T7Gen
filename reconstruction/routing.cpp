@@ -999,7 +999,7 @@ class Population {
                 auto nets=n7::device_access(routes,r);
                 std::vector<const NetRoute*> owners;
                 for (const auto& net:nets) owners.push_back(&net);
-                landing_errors+=n7::native_cuts(owners,n7::width(row)).violations;
+                landing_errors+=n7::native_cuts(owners,n7::width(row),n7::exposed_b_edge(r,grid.physical_rows)).violations;
                 landing_errors+=!n7::contacts_clear(row,nets);
                 if (row.plan_contacts) landing_errors+=n7::contact_window(owners,n7::last_column(row),row.md_bridge).conflicts;
             }

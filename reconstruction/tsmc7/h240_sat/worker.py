@@ -181,6 +181,18 @@ def solve(q):
             bad.extend((a,d) for (a,b),(e,d) in zip(intervals,intervals[1:]) if e-b<240)
             for lo,hi in bad:
                 refine.append(z3.Or([selected(v)!=(assignment[v]!=0) for v in vs if box(v)[3]>=lo and box(v)[1]<=hi]))
+        # Refine the chosen long-B cuts, without perturbing a legal first
+        # solution. Include the fixed edge and the adjacent leaf's first cut.
+        for row in {0, rows-1}:
+            if row and row%2==0:continue
+            longs={x(c):flags[1] for c,flags in patterns[row,0].items()}
+            active={cx for cx,flag in longs.items() if true(flag)} | {-171,0,width,width+171}
+            for start in sorted(active):
+                triple=(start,start+171,start+342)
+                if all(cx in active for cx in triple):
+                    # A checked triple interleaved with the opposite site-shifted
+                    # triple spans 252 nm in the 60 nm CCP_9 seam band.
+                    refine.append(z3.Or([z3.Not(longs[cx]) for cx in triple if cx in longs]))
         if not refine:
             return dict(status='sat',detail=f'rooted, refinements={iteration}',nets=nets,cuts=[p for p,f in cuts.items() if true(f)])
         s.add(*refine);iteration+=1

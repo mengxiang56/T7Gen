@@ -47,6 +47,8 @@ stdgen::Config load_config(const char* path) {
         throw std::runtime_error("H240_SECONDS outside 1..1800");
     c.seconds=seconds.get<int>();
     c.technology = root.value("technology", std::string("asap7"));
+    if (c.technology=="tsmc7-h240-p57-svt")
+        c.h240_lef_kit=field(root,"paths","h240LefKit",std::string{});
     if (c.rows>1 && c.technology=="tsmc7-h240-p57-svt") {
         auto cap=root.at("para").value("max_metal_layer",nlohmann::json(2));
         if (!cap.is_number_integer() || cap<2 || cap>5)
@@ -58,7 +60,6 @@ stdgen::Config load_config(const char* path) {
         if (router!="pathfinder" && router!="population") throw std::runtime_error("unknown H240_ROUTER: "+router);
         if (legacy_policy && router=="pathfinder") throw std::runtime_error("static M0 protection is a population-router policy");
         c.negotiated_routing=router=="pathfinder";
-        c.h240_lef_kit=field(root,"paths","h240LefKit",std::string{});
         c.fixed_devices=field(root,"paths","h240FixedDevices",std::string{});
         c.fixed_cpo=field(root,"paths","h240FixedCpo",std::string{});
         if (!c.fixed_cpo.empty() && c.fixed_devices.empty())
@@ -97,14 +98,14 @@ stdgen::Config load_config(const char* path) {
 
 void export_macro(const stdgen::Cell& cell,const stdgen::Config& cfg) {
     namespace fs=std::filesystem;
-    const auto stem=fs::absolute(cfg.output)/cell.name;
+    const auto stem=fs::absolute(cfg.output.string()+cell.name);
     auto dir=stem.string()+".abstract";
     auto script=fs::read_symlink("/proc/self/exe").parent_path()/"h240_lef"/"prepare_routed_fixture.py";
     auto gds=stem.string()+".gds2";
     auto pid=fork();
     if (pid<0) throw std::runtime_error("cannot launch LEF exporter");
     if (!pid) {
-        execlp("python3","python3","-B",script.c_str(),cfg.h240_lef_kit.c_str(),gds.c_str(),dir.c_str(),"--abstract-only",static_cast<char*>(nullptr));
+        execlp("python3","python3","-B",script.c_str(),cfg.h240_lef_kit.c_str(),gds.c_str(),dir.c_str(),"--abstract-only","--cdl",cfg.cdl.c_str(),static_cast<char*>(nullptr));
         _exit(127);
     }
     int status=0;
@@ -275,6 +276,7 @@ int main(int argc, char** argv) {
                 for (const auto& step:width_steps) list<<step;
                 list.close();
             }
+            if (!cfg.h240_lef_kit.empty()) export_macro(cell,cfg);
             return 0;
         }
         stdgen::write_gds(output, cell, layout, cfg, routes, argc > 3 || failed);

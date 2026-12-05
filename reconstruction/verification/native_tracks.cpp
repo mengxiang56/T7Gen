@@ -163,6 +163,12 @@ void check_native_contacts() {
 }
 // Check the archive gate on actual rectangles (integer coordinates are 0.5 nm).
 void check_native_boundaries() {
+    // FA1D2 and LHSNQD2 on the same row origin: measured cut centres
+    // include the lateral cuts shared with FILL16/FILL32.
+    require(!cm0b_seam_ok({1368,1539,1710},{1482,1653,1824}),"252 nm CM0B seam");
+    require(cm0b_seam_ok({912,1083,1254},{1482,1653,1824}),"official separated groups");
+    require(!cm0b_boundary_ok({1368,1539},1710),"shared right edge completes group");
+    require(cm0b_boundary_ok({600,771},1710),"85.5 nm interior pair permitted");
     auto legal = [](const RowGeometry& g) { return native_metal_edges_ok(g,2280,2); };
     for (int rows:{2,3,4}) for (int mask:{255,256}) {
         RowGeometry exact;

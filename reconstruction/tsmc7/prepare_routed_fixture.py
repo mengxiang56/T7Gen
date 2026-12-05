@@ -40,9 +40,72 @@ def isolated_body_port_model(gds):
     return 'body'
 
 
-def prepare(kit, target, output, m2_spacing='default', abstract_only=False):
+def logical_interface(lib, name, cdl):
+    # CDL is authoritative for terminal membership; powered Verilog supplies direction.
+    spice = cdl or next(lib.glob('**/spice/*/*.spi'))
+    text = re.sub(r'\n\s*\+\s*', ' ', spice.read_text())
+    sub = re.search(r'^\.subckt\s+' + re.escape(name) + r'[ \t]+([^\n]+)', text, re.M | re.I)
+    verilog = next(lib.glob('**/verilog/*/*_pwr.v')).read_text()
+    module = re.search(r'^module\s+' + re.escape(name) + r'\s*\(.*?\);(.*?)^endmodule', verilog, re.M | re.S)
+    if not sub or not module:
+        raise ValueError(f'{name}: missing CDL or powered Verilog interface')
+    pins = sub[1].split()
+    directions = {}
+    for direction, names in re.findall(r'^\s*(input|output|inout)\s+([^;]+);', module[1], re.M):
+        for pin in names.split(','):
+            directions[pin.strip()] = direction.upper()
+    if set(pins) != directions.keys() or len(set(pins)) != len(pins):
+        raise ValueError(f'{name}: CDL and Verilog terminal sets differ')
+    return {pin: directions[pin] for pin in pins}
+
+
+def edge_types(layout, cell, bounds):
+    # A 24 nm long-B cut has 61.5 nm edge spacing at 85.5 nm pitch.
+    # A pair touching a lateral edge may be completed by the next leaf.
+    cuts = db.Region(cell.begin_shapes_rec(layout.layer(180, 110))).merged()
+    ccp = db.Region(cell.begin_shapes_rec(layout.layer(98, 1))).merged()
+    hints = []
+    for face, edge in [('TOP', bounds.top), ('BOTTOM', bounds.bottom)]:
+        centers = set()
+        for poly in cuts.each():
+            b = poly.bbox()
+            if not poly.is_box() or b.width() != 48 or b.height() != 320:
+                continue
+            tip = b.top if face == 'TOP' else b.bottom
+            if abs(tip-edge) != 40 or (ccp & db.Region(db.Box(b.left,tip-1,b.right,tip+1))).is_empty():
+                continue
+            centers.add(b.center().x)
+        for start in sorted(centers):
+            if start-171 in centers:
+                continue
+            end = start
+            while end+171 in centers:
+                end += 171
+            if end == start or (end-start == 171 and start != 0 and end != bounds.right):
+                continue
+            for x in range(start//114*114, min(bounds.right, ((end+113)//114)*114), 114):
+                # Group 2 is the site containing a half-site cut.
+                group = 2 if any(c%114 and x < c < x+114 for c in range(start,end+1,171)) else 1
+                hints.append(f'        EDGETYPE {face} CM0B_GROUP_{group} RANGE {x/2000:g} {(x+114)/2000:g} ;')
+    # A one-site setback from the normal 24.5 nm OD tip leaves 81.5 nm.
+    # Read the first/last OD in each device stripe, including dummy OD.
+    stripes = {}
+    for poly in db.Region(cell.begin_shapes_rec(layout.layer(6, 0))).merged().each():
+        for piece in db.Region(poly).decompose_trapezoids_to_region().each():
+            box = piece.bbox()
+            stripes.setdefault(box.center().y, []).append(box)
+    for face in ('LEFT', 'RIGHT'):
+        gaps = [min(b.left - bounds.left if face == 'LEFT' else bounds.right - b.right
+                    for b in boxes) for boxes in stripes.values()]
+        if any(gap > 163 for gap in gaps):
+            raise ValueError(f'{cell.name}: {face} OD setback exceeds the characterized H240 edge class')
+        if 163 in gaps:
+            hints.append(f'        EDGETYPE {face} {face[0]}_ODMAX_1D5OD ;')
+    return hints
+
+
+def prepare(kit, target, output, m2_spacing='default', abstract_only=False, cdl=None):
     lib=kit/'standard_cells'/LIB
-    lef=next(lib.glob('**/lef/*/lef/*svt.lef')).read_text()
     leaves=db.Layout()
     leaves.read(str(target))
     cell=leaves.top_cell()
@@ -53,9 +116,7 @@ def prepare(kit, target, output, m2_spacing='default', abstract_only=False):
     rows, residual = divmod(bounds.height(), 480)
     if remainder or residual or rows < 1 or bounds.left or bounds.bottom: raise ValueError('unexpected H240 footprint')
     pattern=rf'^MACRO {name}\n.*?^END {name}$'
-    macro=re.search(pattern,lef,re.M|re.S).group()
-    # Keep the source pin directions and antenna metadata for the routing fixture.
-    macro=re.sub(r'SIZE .*? ;',f'SIZE {sites*.057:.4f} BY {rows*.240:.4f} ;',macro,count=1)
+    directions=logical_interface(lib,name,cdl)
     # The fixture's H240 M2 track pattern is MASK 2 at 20 + 80k nm
     # and MASK 1 at 60 + 80k nm. An integral row translation preserves it.
     # Test both transformations against actual merged metal, including OBS.
@@ -65,17 +126,21 @@ def prepare(kit, target, output, m2_spacing='default', abstract_only=False):
         for box,dt in m2:
             lo,hi=box.bottom,box.top
             if reflect: lo,hi=bounds.height()-hi,bounds.height()-lo
-            origin=120 if dt==255 else 40
+            # The single-row jumper uses m2_track_mask(); native multirow
+            # tracks have the complementary mask origin (physical_tracks.hpp).
+            origin=120 if (dt==255)==(rows>1) else 40
             # Require room for a full 20 nm preferred-direction track.
             if lo+20+(origin-lo-20)%160>hi-20: return False
         return True
     if not phase_ok(False):
         raise ValueError(f'{name}: M2 mask does not admit N at H240 row origins')
-    if not phase_ok(True):
-        def restrict(match):
-            axes=[a for a in match[1].split() if a not in ('X','R90')]
-            return 'SYMMETRY '+' '.join(axes)+' ;' if axes else ''
-        macro=re.sub(r'SYMMETRY ([^;]+);',restrict,macro,count=1)
+    axes = 'X Y' if phase_ok(True) else 'Y'
+    lines = [f'MACRO {name}', '    FIXEDMASK ;', '    CLASS CORE ;', '    ORIGIN 0 0 ;',
+             f'    FOREIGN {name} 0 0 ;', f'    SIZE {sites*.057:.4f} BY {rows*.240:.4f} ;',
+             f'    SYMMETRY {axes} ;', '    SITE core ;']
+    hints=edge_types(leaves,cell,bounds)
+    if hints:
+        lines.extend(['    PROPERTY LEF58_EDGETYPE "', *hints, '    " ;'])
     pin_boxes={}
     for layer,number in [('M1',31),('M2',32)]:
         metal=[(dt,shape.box) for dt in (255,256) for shape in cell.shapes(leaves.layer(number,dt)).each()]
@@ -93,8 +158,7 @@ def prepare(kit, target, output, m2_spacing='default', abstract_only=False):
             if pin not in pin_boxes or pin_boxes[pin][0]!=layer: pin_boxes[pin]=(layer,[])
             boxes=pin_boxes[pin][1]
             if hits[0] not in boxes: boxes.append(hits[0])
-    # Actual height is an integral number of H240 core sites.
-    macro=re.sub(r'^    SITE \w+ ;$', '    SITE core ;', macro, count=1, flags=re.M)
+
     rails={}
     rail_shapes=[(dt,p.bbox()) for dt in (255,256) for p in
                  db.Region(cell.begin_shapes_rec(leaves.layer(180,dt))).merged().each() if p.is_box()]
@@ -105,12 +169,19 @@ def prepare(kit, target, output, m2_spacing='default', abstract_only=False):
         if len(hits)!=1: raise ValueError(f'ambiguous M0 power pin {label.text.string}')
         boxes=rails.setdefault(label.text.string,[])
         if hits[0] not in boxes: boxes.append(hits[0])
-    def port(m):
-        pin=m[1]; contents=m[0]
+    supplies={'VDD':'POWER','VPP':'POWER','VSS':'GROUND','VBB':'GROUND'}
+    if set(pin_boxes) != set(directions)-supplies.keys():
+        raise ValueError(f'{name}: signal labels differ from logical interface')
+    for pin in sorted(directions):
+        lines.append(f'    PIN {pin}')
+        lines.extend([f'        DIRECTION {directions[pin]} ;',
+                      f'        USE {supplies.get(pin,"SIGNAL")} ;'])
+        if pin in rails:
+            lines.append('        SHAPE ABUTMENT ;')
         groups=[]
         if pin in pin_boxes: layer,boxes=pin_boxes[pin]
         elif pin in rails: layer,boxes='M0',rails[pin]
-        elif rows>1 and pin in ('VBB','VPP'):
+        elif pin in ('VBB','VPP'):
             nw=db.Region(cell.begin_shapes_rec(leaves.layer(3,0))).merged()
             layer='NW' if pin=='VPP' else 'PW'
             region=(nw & db.Region(bounds)) if pin=='VPP' else (db.Region(bounds)-nw)
@@ -123,19 +194,12 @@ def prepare(kit, target, output, m2_spacing='default', abstract_only=False):
                     raise ValueError(f'{name}: nonrectilinear {pin} well')
                 groups.append([(None,poly.bbox()) for poly in shapes.each()])
             if not groups: raise ValueError(f'{name}: no {pin} well')
-        elif 'USE SIGNAL ;' in contents: raise ValueError(f'missing signal label {pin}')
-        else: return contents
-        # Replace the entire reference PORT, including an original M2 port
-        # or a second power rail inherited from a two-row master.
-        geom='\n'.join('        PORT\n        LAYER '+layer+' ;\n'+
-                       '\n'.join(rect(box,None if dt is None else dt-254) for dt,box in group)+'\n        END'
-                       for group in (groups or [boxes]))
-        ports=list(re.finditer(r'^        PORT\n.*?^        END$',contents,re.M|re.S))
-        if not ports: raise ValueError(f'missing PORT for {pin}')
-        for entry in reversed(ports[1:]):
-            contents=contents[:entry.start()]+contents[entry.end():]
-        return contents[:ports[0].start()]+geom+contents[ports[0].end():]
-    macro=re.sub(r'^    PIN (\w+)\n.*?^    END \1$',port,macro,flags=re.M|re.S)
+        else: raise ValueError(f'{name}: missing physical port for {pin}')
+        for group in groups or [boxes]:
+            lines.extend(['        PORT',f'        LAYER {layer} ;'])
+            lines.extend(rect(box,None if dt is None else dt-254) for dt,box in group)
+            lines.append('        END')
+        lines.append(f'    END {pin}')
     obs=[]
     via1_keepouts=[]
     for layer,items in [('M0',[(180,255),(180,256)]),('M1',[(31,255),(31,256)]),('VIA0',[(159,250)]),
@@ -149,13 +213,11 @@ def prepare(kit, target, output, m2_spacing='default', abstract_only=False):
             if layer=='M0':
                 mask=dt-254
                 region-=db.Region(cell.begin_shapes_rec(leaves.layer(180,109 if mask==1 else 110)))
-                # The two supply rails are already represented by LEF power pins.
-                if rows==1:
-                    region &= db.Region(db.Box(0,61,bounds.right,419))
-                else:
-                    for boxes in rails.values():
-                        for rail_dt,box in boxes:
-                            if rail_dt==dt: region-=db.Region(box)
+                # Expose the exact labelled rail rectangles once, as PG pins.
+                for boxes in rails.values():
+                    for rail_dt, box in boxes:
+                        if rail_dt == dt:
+                            region -= db.Region(box)
             if layer=='M3': mask=dt-314
             if layer in ('M1','M2'):
                 mask=dt-254
@@ -187,7 +249,8 @@ def prepare(kit, target, output, m2_spacing='default', abstract_only=False):
             obs.extend([f'        LAYER {layer}{spacing} ;',*shapes])
     if via1_keepouts and m2_spacing!='exact':
         obs.extend(['        LAYER VIA1 SPACING 0.000 ;',*via1_keepouts])
-    macro=re.sub(r'^    OBS\n.*?^    END$', '    OBS\n'+'\n'.join(obs)+'\n    END',macro,flags=re.S|re.M)
+    lines.extend(['    OBS', *obs, '    END', f'END {name}'])
+    macro='\n'.join(lines)
     if rows>=2 and isolated_body_port_model(target)=='library-supplies':
         from separate_power import entries, verify_abstract
         verify_abstract(macro,entries(leaves,cell))
@@ -197,6 +260,7 @@ def prepare(kit, target, output, m2_spacing='default', abstract_only=False):
     if abstract_only:
         (output/'generated-macro.lef').write_text(macro+'\n')
         return
+    lef=next(lib.glob('**/lef/*/lef/*svt.lef')).read_text()
     (output/'cell-library.lef').write_text(re.sub(pattern,lambda m:macro,lef,flags=re.M|re.S))
     (output/'generated-macro.lef').write_text(macro+'\n')
     ref=db.Layout()
@@ -252,6 +316,7 @@ if __name__=='__main__':
     for arg in ('kit','target','output'): parser.add_argument(arg,type=Path)
     parser.add_argument('--m2-spacing',choices=['default','exact','ends','0.060','0.140'],default='default',
                         help='default reserves space for external via pads; exact uses physical metal and via shapes')
+    parser.add_argument('--cdl',type=Path)
     parser.add_argument('--abstract-only',action='store_true')
     args=parser.parse_args()
-    prepare(args.kit,args.target,args.output,args.m2_spacing,args.abstract_only)
+    prepare(args.kit,args.target,args.output,args.m2_spacing,args.abstract_only,args.cdl)
