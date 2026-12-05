@@ -7,6 +7,7 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <z3++.h>
 
 namespace stdgen::n7 {
 namespace {
@@ -19,58 +20,6 @@ void reserve_access_sites(Placement& p,int rows) {
     for (auto band:{&p.n,&p.p})
         for (auto& d:*band) d.x+=4;
     p.width+=8;
-}
-
-// Use the 122 x 38 nm FILL3 diffusion geometry (two PODE ends).
-// Keep the centre gate floating on both halves of the device row.
-bool budget_od(RowGeometry& local,const Placement& row,std::string& failure) {
-    int w=width(row);
-    for (bool high:{false,true}) {
-        int base=high?340:64;
-        std::vector<std::pair<int,int>> islands;
-        for (auto b:local.boxes) if (b.layer==6 && b.bottom==base)
-            islands.emplace_back(b.left,b.right);
-        std::sort(islands.begin(),islands.end());
-        int left=0;
-        auto fill=[&](int stop,bool boundary) {
-            for (int gate=57;gate+2*pitch+8<=stop;gate+=pitch) {
-                int gap_limit=left && !boundary ? 554 : 49;
-                if (stop-left<=gap_limit) break;
-                int a=gate-8,b=gate+2*pitch+8;
-                if (a<left+(left?92:0) || (!boundary && b>stop-92)) continue;
-                // A metal/poly contact on either half of the central gate
-                // would turn a filler gate into an active circuit device.
-                const int mid=gate+pitch;
-                auto active=[&](const Placed& d){return x(d.x+1)==mid;};
-                if (std::any_of(row.p.begin(),row.p.end(),active) ||
-                    std::any_of(row.n.begin(),row.n.end(),active)) continue;
-                local.box(6,0,a,base,b,base+76);
-                for (int x0:{gate,gate+2*pitch}) local.box(206,28,x0-8,base,x0+8,base+76);
-                left=b;
-            }
-        };
-        for (auto [a,b]:islands) {fill(a,false);left=b;}
-        fill(w,true);
-        std::vector<std::pair<int,int>> printed;
-        for (const auto& b:local.boxes)
-            if (b.layer==6 && b.mask==0 && b.bottom==base) printed.emplace_back(b.left,b.right);
-        std::sort(printed.begin(),printed.end());
-        int end=0;
-        for (auto [lo,hi]:printed) {
-            if (lo-end>(end ? 554 : 49)) {
-                failure="OD band_y_nm="+std::to_string(base/2)+" gap_nm="+
-                    std::to_string((lo-end)/2.0)+" at_x_nm="+std::to_string(end/2.0);
-                return false;
-            }
-            end=std::max(end,hi);
-        }
-        if (printed.empty() || w-end>49) {
-            failure="OD right band_y_nm="+std::to_string(base/2)+" edge_x_nm="+
-                std::to_string(end/2.0)+" setback_nm="+std::to_string((w-end)/2.0);
-            return false;
-        }
-    }
-    return true;
 }
 
 std::vector<int> row_offsets(const Placement& p,int r,std::string& failure) {
@@ -103,6 +52,7 @@ std::vector<int> row_offsets(const Placement& p,int r,std::string& failure) {
 Placement read_fixed_devices(const Cell& cell,const Config& cfg) {
     if (!cfg.fixed_width_nm) throw std::runtime_error("fixed devices require a fixed width");
     Placement p{};p.width=2*(cfg.fixed_width_nm/57-2);
+    p.extend_pode=cfg.fixed_cpo.empty();
     std::map<std::string,Fet> remaining;
     for (const auto& f:cell.devices) remaining.emplace(f.name,f);
     std::set<std::tuple<int,int,bool>> used;
@@ -151,6 +101,64 @@ Placement read_fixed_devices(const Cell& cell,const Config& cfg) {
     return p;
 }
 
+// A square signal contact on either MD or MP can use VD or VG. Resolve
+// the two via families and their two masks on the actual selected landings.
+bool color_signal_contacts(const GateContext& ctx,GateSites sites,Placement& row) {
+    std::sort(sites.begin(),sites.end());
+    z3::context z;
+    z3::solver solver(z);
+    std::vector<z3::expr> colors;
+    std::vector<GateVia> shapes;
+    auto add=[&](GateVia shape,bool fixed_vg) {
+        auto color=z.bv_const(("family_mask_"+std::to_string(colors.size())).c_str(),2);
+        if (fixed_vg) solver.add(color.extract(1,1)==0);
+        for (size_t i=0;i<shapes.size();++i)
+            if (vg_edge(shape,shapes[i])) solver.add(color!=colors[i]);
+        colors.push_back(color);shapes.push_back(shape);
+    };
+    for (auto [col,t]:sites) add({x(col),y(t),16,16},false);
+    for (auto rail:ctx.rails) add(rail,true);
+    auto deadline=Clock::now()+std::chrono::milliseconds(500);
+    while (Clock::now()<deadline) {
+        auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-Clock::now()).count();
+        solver.set("timeout",unsigned(std::max<int64_t>(1,left)));
+        if (solver.check()!=z3::sat) return false;
+        auto model=solver.get_model();
+        GateSites vg,md_vg;
+        std::vector<int> gate_vd;
+        std::vector<GateVia> vd;
+        for (size_t i=0;i<sites.size();++i) {
+            auto [col,t]=sites[i];
+            if (model.eval(colors[i],true).get_numeral_uint()<2) {
+                vg.push_back(sites[i]);
+                if (!(col%2)) md_vg.push_back(sites[i]);
+            } else {
+                vd.push_back(shapes[i]);
+                if (col%2) gate_vd.push_back(col);
+            }
+        }
+        if (ctx.valid(vg) && vg_bipartite(vd)) {
+            row.gate_vd_columns=std::move(gate_vd);
+            row.diffusion_vg_sites=std::move(md_vg);
+            return true;
+        }
+        // With fixed rails, an uncolorable VG subset remains uncolorable
+        // when more signal VG contacts are added. Block that subset only.
+        for (size_t i=vg.size();i>0;--i) {
+            auto sub=vg;sub.erase(sub.begin()+i-1);
+            if (!ctx.valid(sub)) vg=std::move(sub);
+        }
+        if (vg.empty()) return false;
+        z3::expr_vector change(z);
+        for (auto site:vg) {
+            size_t i=std::lower_bound(sites.begin(),sites.end(),site)-sites.begin();
+            change.push_back(colors[i].extract(1,1)!=0);
+        }
+        solver.add(z3::mk_or(change));
+    }
+    return false;
+}
+
 bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,const std::vector<NetRoute>& routes,const std::vector<CutPlan>* solved=nullptr) {
     int w=width(p);
     const auto windows=gate_windows(p,cfg.rows);
@@ -175,7 +183,10 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
         GateContext context(row);
         auto families=assign_gates(context,gates,holes);
         if (families.valid) row.gate_vd_columns=std::move(families.vd);
-        else if (!try_md_family(context,gates,md,row)) return false;
+        else if (!try_md_family(context,gates,md,row)) {
+            gates.insert(gates.end(),md.begin(),md.end());
+            if (!solved || !p.extend_pode || !color_signal_contacts(context,gates,row)) return false;
+        }
         RowGeometry local;
         draw(local,row,nets,&cuts);
         std::string failure;
@@ -189,7 +200,7 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
             geometry.text(l.layer,l.name,l.x,row_y(r,l.y),l.type);
         }
     }
-    return terminal_geometry_ok(geometry,routes);
+    return gate_domains_ok(geometry,p,routes) && terminal_geometry_ok(geometry,routes);
 }
 // Audit the final physical rectangles, after any access legalization.
 bool separate_rails_ok(const RowGeometry& g,const Placement& placement,int rows,std::string& failure) {
@@ -373,6 +384,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         unsigned trial,variant;int cross;std::set<int> occupied;
     };
     std::vector<Retry> shortlist;
+    std::set<std::string> tried;
     const auto reserve=cfg.sat_fallback ? std::min<long long>(cfg.seconds/2,1LL*cfg.sat_seconds*cfg.sat_top_k) : 0;
     const auto population_deadline=deadline-std::chrono::seconds(reserve);
     PlacementFeedback feedback{population_deadline,[&](const Placement& model) {
@@ -393,6 +405,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         int cross=0;
         for (auto& entry:spans) cross+=entry.second.size()>1;
         auto p=model;
+        // Aligned seeds opt into extended PO; ordinary candidates keep their original contour.
         if (cfg.fixed_width_nm) p.width=2*(cfg.fixed_width_nm/57-2);
         else reserve_access_sites(p,cfg.rows);
         std::vector<std::vector<int>> offsets;
@@ -422,6 +435,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 for (auto band:{&p.n,&p.p}) for (auto& d:*band) if (d.row==r) d.x+=shift;
             }
             p.plan_contacts=(variant%2)!=0;
+            if (!cfg.sat_fallback && variant>=8) p.extend_pode=true;
             auto route_start=Clock::now();
             std::cout<<"route-begin trial="<<trials<<" variant="<<variant<<std::endl;
             bool exhausted=false;
@@ -432,9 +446,13 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 std::string signature;
                 for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band)
                     signature+=d.fet.name+"@"+std::to_string(d.x)+","+std::to_string(d.row)+","+std::to_string(d.flipped)+";";
-                auto seams=gate_windows(p,cfg.rows);
-                int common=0;for (const auto& cols:seams) common+=cols.size();
-                Retry entry{p,signature,{missed,-common,!p.plan_contacts},trials,variant,cross,occupied};
+                if (tried.count(signature)) return;
+                auto expanded=p; expanded.extend_pode=true;
+                auto seams=gate_windows(expanded,cfg.rows);
+                int common=0;for (const auto& cols:seams.seams) common+=cols.size();
+                if (std::any_of(seams.stops.begin(),seams.stops.end(),[](const auto& row){return !row.empty();}))
+                    expanded.plan_contacts=true;
+                Retry entry{std::move(expanded),signature,{missed,-common,!p.plan_contacts},trials,variant,cross,occupied};
                 auto prior=std::find_if(shortlist.begin(),shortlist.end(),[&](auto& item){return item.key==signature;});
                 if (prior!=shortlist.end()) {
                     if (prior->score<=entry.score) return;
@@ -462,6 +480,48 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         }
         return wrote;
     }};
+    auto try_best=[&](unsigned limit)->std::optional<Placement> {
+        for (auto& item:shortlist) {
+            if (!limit || tried.size()>=size_t(cfg.sat_top_k) || Clock::now()>=deadline) break;
+            if (!tried.insert(item.key).second) continue;
+            --limit;
+            std::cout<<"sat-attempt trial="<<item.trial<<" variant="<<item.variant<<" missing="<<std::get<0>(item.score)
+                     <<" common_gates="<<-std::get<1>(item.score)<<std::endl;
+            // First route the expanded PO domains natively, then try SAT on the
+            // same real graph if population still fails physical acceptance.
+            const auto windows=gate_windows(item.p,cfg.rows);
+            size_t stops=0;
+            for (const auto& row:windows.stops) stops+=row.size();
+            if (stops) {
+                auto before=Clock::now();
+                auto nets=route_whole(cell,item.p,cfg,seed+item.variant,
+                    std::min(deadline,before+std::chrono::seconds(5)));
+                double elapsed=std::chrono::duration<double>(Clock::now()-before).count();
+                evaluation_seconds+=elapsed;route_seconds+=elapsed;
+                auto misses=std::count_if(nets.begin(),nets.end(),[](const auto& n){return !n.connected;});
+                std::cout<<"pode-population stops="<<stops<<" nets="<<nets.size()<<" missing="<<misses<<std::endl;
+                if (!nets.empty() && !misses && accept(item.p,nets,nullptr,"pode-"+std::to_string(item.trial),
+                    seed+item.variant,item.cross,item.occupied,false)) return item.p;
+            }
+            SatRoute result;auto before=Clock::now();
+            auto routes=route_whole(cell,item.p,cfg,seed+item.variant,
+                std::min(deadline,before+std::chrono::seconds(cfg.sat_seconds)),&result);
+            double elapsed=std::chrono::duration<double>(Clock::now()-before).count();
+            evaluation_seconds+=elapsed;route_seconds+=elapsed;
+            std::cout<<"sat-result status="<<int(result.status)<<" seconds="<<elapsed<<" "<<result.detail<<std::endl;
+            if (result.status==SatStatus::Sat &&
+                accept(item.p,routes,&result.rows,"sat-"+std::to_string(item.trial)+"-"+std::to_string(item.variant),
+                       seed+item.variant,item.cross,item.occupied,false)) return item.p;
+        }
+        return std::nullopt;
+    };
+    feedback.finish_seed_batch=[&] {
+        // Reserve at least half the slots for the original placement search.
+        auto result=try_best(cfg.sat_top_k/2);
+        shortlist.erase(std::remove_if(shortlist.begin(),shortlist.end(),
+                    [&](const Retry& item){return tried.count(item.key);}),shortlist.end());
+        return result;
+    };
     auto report_time=[&] {
         const double total=std::chrono::duration<double>(Clock::now()-start).count();
         std::cout<<"search-time placement_s="<<total-evaluation_seconds<<" route_s="<<route_seconds
@@ -478,22 +538,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             message.find("timeout")==std::string::npos && message.find("deadline")==std::string::npos)) {
             report_time();throw;
         }
-        bool accepted=false;
-        for (auto& item:shortlist) {
-            if (Clock::now()>=deadline) break;
-            std::cout<<"sat-attempt trial="<<item.trial<<" variant="<<item.variant<<" missing="<<std::get<0>(item.score)
-                     <<" common_gates="<<-std::get<1>(item.score)<<std::endl;
-            SatRoute result;auto before=Clock::now();
-            auto routes=route_whole(cell,item.p,cfg,seed+item.variant,
-                std::min(deadline,before+std::chrono::seconds(cfg.sat_seconds)),&result);
-            double elapsed=std::chrono::duration<double>(Clock::now()-before).count();
-            evaluation_seconds+=elapsed;route_seconds+=elapsed;
-            std::cout<<"sat-result status="<<int(result.status)<<" seconds="<<elapsed<<" "<<result.detail<<std::endl;
-            if (result.status==SatStatus::Sat &&
-                accept(item.p,routes,&result.rows,"sat-"+std::to_string(item.trial)+"-"+std::to_string(item.variant),
-                       seed+item.variant,item.cross,item.occupied,false)) {accepted=true;break;}
-        }
-        if (!accepted) {report_time();throw std::runtime_error("no top-K SAT candidate passed native gates");}
+        if (!try_best(cfg.sat_top_k)) {report_time();throw std::runtime_error("no top-K SAT candidate passed native gates");}
     }
     report_time();
 }

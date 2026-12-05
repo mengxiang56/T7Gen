@@ -3,6 +3,7 @@
 #include <array>
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -76,6 +77,7 @@ struct Placement {
     bool gate_strap_access = false;
     int md_bridge = -1;
     int bridge_source_n = -1, bridge_source_p = -1; // MP straps from OD ends to an unused MD column
+    bool extend_pode = false; // permit a unilateral gate to use the opposite PODE column
     std::vector<int> cmd_sites{};
     std::vector<std::array<int,4>> fixed_cpo{}; // optional fixed FEOL in half-nm
     std::pair<int,int> diffusion_vg_site{-1,-1};
@@ -101,6 +103,7 @@ std::vector<Cell> read_cdl(const std::filesystem::path&,bool local_shorts=false)
 struct PlacementFeedback {
     std::chrono::steady_clock::time_point deadline;
     std::function<bool(const Placement&)> try_route;
+    std::function<std::optional<Placement>()> finish_seed_batch{};
 };
 Placement place(const Cell&, const Config&, const PlacementFeedback* = nullptr);
 std::vector<NetRoute> route(const Cell&, const Placement&, const Config&);

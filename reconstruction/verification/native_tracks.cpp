@@ -60,6 +60,37 @@ void check_grid() {
     b.mask=256;
     require(!track_conflict(a,b),"independent mask phase");
 }
+void check_pode_opening() {
+    Placement p{{},{},6};
+    Fet n{"n","a","D","b","VSS",false,2};
+    Fet f{"p","c","D","d","VDD",true,2};
+    for (int receiver:{0,1}) {
+        p.n={{n,2,false,1-receiver},{n,0,false,receiver}};
+        p.p={{f,0,false,receiver}};
+        p.extend_pode=true;
+        auto cuts=gate_windows(p,2);
+        int axis=x(3),stop=height+(receiver ? 256:-256);
+        require(cuts.stops[receiver].at(axis)==stop,"double PODE has a local cutoff");
+        require(cuts[0].empty() && cuts[2].empty(),"keep both exterior CPO rails");
+        RowGeometry g;
+        for (int r=0;r<2;++r) {
+            RowGeometry local;draw(local,row_view(p,r),{});
+            append_device_row(g,local,r,cuts);
+        }
+        auto spans=conducting_spans(g,17,axis);
+        require(spans==std::vector<Span>{{16,stop-16},{stop+16,944}},
+                "cutoff terminates the extended PO inside the receiving row");
+        NetRoute gate{"D",{{0,(receiver ? 16:6)*18,0,3}},{},{0,0,-1}};
+        require(gate_domains_ok(g,p,{gate}),"extended MP has one functional owner");
+        gate.name="wrong";
+        require(!gate_domains_ok(g,p,{gate}),"a contact may not borrow another gate");
+        gate.name="D";
+        gate.terminals.front().y=(receiver ? 18:4)*18;
+        require(!gate_domains_ok(g,p,{gate}),"reject MP beyond cutoff");
+        p.p.clear();
+        require(!gate_windows(p,2).stops[receiver].count(axis),"one marked PODE band is insufficient");
+    }
+}
 void check_native_contacts() {
     Placement placed{{},{},6};
     Fet f{"n","a","D","b","VSS",false,2};
@@ -272,4 +303,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_pode_opening();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

@@ -1,5 +1,6 @@
 #include "model_pool.hpp"
 #include "tsmc7/block_order.hpp"
+#include "tsmc7/paired_rows.hpp"
 #include "placement_internal.hpp"
 #include "single_block.hpp"
 
@@ -782,6 +783,16 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     }
     const int usable = std::min(static_cast<int>(blocks.size()), config.rows);
     std::optional<Placement> result;
+    if (feedback && config.sat_fallback && config.rows==2 && usable==2 && config.fixed_width_nm) {
+        auto seeds=n7::aligned_row_seeds(blocks,2*(config.fixed_width_nm/57-2));
+        if (!seeds.empty()) std::cout<<"netlist-aligned placements="<<seeds.size()<<std::endl;
+        for (const auto& p:seeds) {
+            if (std::chrono::steady_clock::now()>=feedback->deadline) break;
+            if (feedback->try_route(p)) return p;
+        }
+        if (!seeds.empty() && feedback->finish_seed_batch)
+            if (auto accepted=feedback->finish_seed_batch()) return *accepted;
+    }
     assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search) {
         std::cout << "RowAssignmentCluster : " << cell.name << " : " << usable << '\n';
         for (size_t i=0;i<rows.size();++i) std::cout << "cluster_" << i << " : " << rows[i] << '\n';

@@ -1,32 +1,70 @@
 #pragma once
-#include "layout.hpp"
+#include "od_budget.hpp"
 #include "physical_tracks.hpp"
 
 namespace stdgen::n7 {
 inline int row_coordinate(int r,int v) {return r*height+(r%2 ? height-v:v);}
 
-// Open only the facing transistor gates. For a vacant facing band its PO
-// inherits the opposite band's gate unless an actual CPO separates them.
-inline std::vector<std::vector<int>> gate_windows(const Placement& p,int rows) {
-    std::vector<std::vector<int>> windows(rows+1);
-    for (int r=1;r<rows;++r) {
-        std::map<int,std::string> ends[2];
-        for (int i=0;i<2;++i) {
-            auto row=row_view(p,r-1+i);
-            auto& face=r%2 ? row.p : row.n;
-            auto& far=r%2 ? row.n : row.p;
-            for (const auto* band:{&far,&face}) for (const auto& d:*band)
-                ends[i][d.x+1]=d.fet.gate;
-        }
-        for (const auto& [col,net]:ends[0])
-            if (ends[1].count(col) && ends[1].at(col)==net) windows[r].push_back(x(col));
+struct GateCuts {
+    std::vector<std::vector<int>> seams;
+    std::vector<std::map<int,int>> stops; // row -> PO axis -> absolute cutoff centre
+    const auto& operator[](int edge) const {return seams.at(edge);}
+};
+
+inline GateCuts gate_windows(const Placement& p,int rows) {
+    GateCuts plan;
+    plan.seams.resize(rows+1);
+    plan.stops.resize(rows);
+    std::vector<std::set<int>> double_pode(rows);
+    std::vector<Placement> bands;
+    for (int r=0;r<rows;++r) {
+        auto row=row_view(p,r);
+        if (!p.extend_pode) {bands.push_back(std::move(row));continue;}
+        RowGeometry local;
+        draw(local,row,{});
+        std::string reason;
+        budget_od(local,row,reason);
+        std::map<int,int> marked;
+        for (auto b:local.boxes) if (b.layer==206 && b.mask==28)
+            marked[(b.left+b.right)/2]|=b.bottom==64 ? 1:2;
+        for (auto [axis,both]:marked) if (both==3) double_pode[r].insert(axis);
+        bands.push_back(std::move(row));
     }
-    return windows;
+    for (int edge=1;edge<rows;++edge) {
+        std::map<int,std::string> ends[2];
+        std::set<int> axes;
+        for (int side:{0,1}) {
+            const auto& row=bands[edge-1+side];
+            const auto& near=edge%2 ? row.p:row.n;
+            const auto& far=edge%2 ? row.n:row.p;
+            for (auto band:{&far,&near}) for (const auto& d:*band) {
+                int axis=x(d.x+1);
+                ends[side][axis]=d.fet.gate;
+                axes.insert(axis);
+            }
+        }
+        for (int axis:axes) {
+            auto lo=ends[0].find(axis),hi=ends[1].find(axis);
+            if (lo!=ends[0].end() && hi!=ends[1].end()) {
+                if (lo->second==hi->second) plan.seams[edge].push_back(axis);
+                continue;
+            }
+            int vacant=lo==ends[0].end() ? edge-1:edge;
+            if (!double_pode[vacant].count(axis) || plan.stops[vacant].count(axis)) continue;
+            // One owner per dummy column; stop past the receiving inner M0
+            // track, leaving 10 nm from the edge of its 20 nm MP square.
+            plan.stops[vacant][axis]=edge*height+(vacant==edge ? 256:-256);
+            plan.seams[edge].push_back(axis);
+        }
+    }
+    return plan;
 }
 
 inline void append_device_row(RowGeometry& out,const RowGeometry& local,int r,
-                              const std::vector<std::vector<int>>& windows,
+                              const GateCuts& windows,
                               const std::vector<std::array<int,4>>& fixed={}) {
+    if (fixed.empty()) for (auto [axis,cy]:windows.stops.at(r))
+        out.box(17,11,axis-57,cy-16,axis+57,cy+16);
     if (r==0) for (auto b:fixed) out.box(17,11,b[0],b[1],b[2],b[3]);
     for (const auto& b:local.boxes) {
         if (b.layer==108 || (!fixed.empty() && b.layer==17 && b.mask==11)) continue;
@@ -75,6 +113,27 @@ inline bool mp_clear(const RowGeometry& g,int cx,int cy) {
         const int gx=std::abs(dx)-24-20;
         const int gy=std::max(cy-20-hi,lo-cy-20);
         if ((gx<84 && gy<36) || gx*gx+std::max(0,gy)*std::max(0,gy)<36*36) return false;
+    }
+    return true;
+}
+// Recheck the printed, cut PO against every functional gate and selected MP.
+inline bool gate_domains_ok(const RowGeometry& g,const Placement& p,const std::vector<NetRoute>& routes) {
+    std::map<std::pair<int,Span>,std::string> owners;
+    for (auto band:{&p.n,&p.p}) for (const auto& d:*band) {
+        int axis=x(d.x+1),cy=row_coordinate(d.row,d.fet.pmos?378:102);
+        auto spans=conducting_spans(g,17,axis);
+        auto it=std::find_if(spans.begin(),spans.end(),[&](Span s){return s.first<=cy-38 && cy+38<=s.second;});
+        if (it==spans.end()) return false;
+        auto [prior,inserted]=owners.emplace(std::make_pair(axis,*it),d.fet.gate);
+        if (!inserted && prior->second!=d.fet.gate) return false;
+    }
+    for (const auto& net:routes) for (auto pt:net.terminals) if (pt.col%2) {
+        int axis=x(pt.col),cy=y(pt.y/18);
+        auto spans=conducting_spans(g,17,axis);
+        auto it=std::find_if(spans.begin(),spans.end(),[&](Span s){return s.first+40<=cy && cy+40<=s.second;});
+        if (it==spans.end()) return false;
+        auto owner=owners.find({axis,*it});
+        if (owner==owners.end() || owner->second!=net.name.substr(0,net.name.find('@'))) return false;
     }
     return true;
 }
