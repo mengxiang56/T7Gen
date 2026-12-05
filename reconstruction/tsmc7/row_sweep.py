@@ -43,12 +43,15 @@ def run_count(rows, config, args, root, name):
         if args.max_metal_layer is not None:
             config['para']['max_metal_layer']=args.max_metal_layer
     (directory / 'config.json').write_text(json.dumps(config, indent=2)+'\n')
+    # Multirow MGen enforces the main and SAT clocks and an outer watchdog.
+    # An additional main-only timeout here would kill the fallback.
+    timeout = None if rows > 1 and config['para'].get('H240_SAT_FALLBACK') else args.seconds
     start = time.monotonic()
     with (directory / 'generation.log').open('w') as log:
         try:
             proc = subprocess.run([args.generator, 'config.json', str(args.index)], cwd=directory,
                                   env={**os.environ, 'STDGEN_SEED': str(args.seed)},
-                                  stdout=log, stderr=subprocess.STDOUT, timeout=args.seconds)
+                                  stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
             status = 'finished' if proc.returncode == 0 else ('timeout' if proc.returncode == 124 else 'failed')
             rc = proc.returncode
         except subprocess.TimeoutExpired:

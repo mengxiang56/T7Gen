@@ -289,7 +289,9 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     if (cfg.rows>(std::numeric_limits<int>::max()-height)/height)
         throw std::runtime_error("requested routing grid exceeds supported cell size");
     const auto start=Clock::now();
-    const auto deadline=start+std::chrono::seconds(cfg.seconds);
+    PlacementFeedback feedback{start+std::chrono::seconds(cfg.seconds),{}};
+    auto& deadline=feedback.deadline;
+    Clock::duration sat_time{};
     std::cout<<"cell-budget seconds="<<cfg.seconds<<" rows="<<cfg.rows
              <<" router="<<(cfg.negotiated_routing ? "pathfinder" : "population")<<std::endl;
     double evaluation_seconds=0,route_seconds=0;
@@ -386,9 +388,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     };
     std::vector<Retry> shortlist;
     std::set<std::string> tried;
-    const auto reserve=cfg.sat_fallback ? std::min<long long>(cfg.seconds/2,1LL*cfg.sat_seconds*cfg.sat_top_k) : 0;
-    const auto population_deadline=deadline-std::chrono::seconds(reserve);
-    PlacementFeedback feedback{population_deadline,[&](const Placement& model) {
+    feedback.try_route=[&](const Placement& model) {
         Timer evaluate{evaluation_seconds};
         decltype(seen)::key_type key;
         std::map<std::string,std::set<int>> spans;
@@ -425,7 +425,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                  <<" occupied_rows="<<occupied.size()<<" cross_row_signals="<<cross<<" cap=M"<<cfg.max_metal_layer<<std::endl;
         bool wrote=false;
         auto base=p;
-        for (unsigned variant=0;variant<16 && Clock::now()<population_deadline;++variant) {
+        for (unsigned variant=0;variant<16 && Clock::now()<deadline;++variant) {
             p=base;
             unsigned choice=trials+variant/2;
             for (int r=0;r<cfg.rows;++r) {
@@ -440,7 +440,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             auto route_start=Clock::now();
             std::cout<<"route-begin trial="<<trials<<" variant="<<variant<<std::endl;
             bool exhausted=false;
-            auto routes=route_whole(cell,p,cfg,seed+variant,std::min(population_deadline,Clock::now()+std::chrono::seconds(5)),
+            auto routes=route_whole(cell,p,cfg,seed+variant,std::min(deadline,Clock::now()+std::chrono::seconds(5)),
                                     nullptr,cfg.sat_fallback?&exhausted:nullptr);
             auto remember=[&](int missed) {
                 if (!cfg.sat_fallback || routes.empty()) return;
@@ -482,10 +482,11 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             if (wrote && !cfg.emit_route_alternatives) break;
         }
         return wrote;
-    }};
+    };
     auto try_best=[&](unsigned limit)->std::optional<Placement> {
+        Timer evaluate{evaluation_seconds};
         for (auto& item:shortlist) {
-            if (!limit || tried.size()>=size_t(cfg.sat_top_k) || Clock::now()>=deadline) break;
+            if (!limit || tried.size()>=size_t(cfg.sat_top_k)) break;
             if (!tried.insert(item.key).second) continue;
             --limit;
             std::cout<<"sat-attempt trial="<<item.trial<<" variant="<<item.variant<<" missing="<<std::get<0>(item.score)
@@ -495,12 +496,12 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             const auto windows=gate_windows(item.p,cfg.rows);
             size_t stops=0;
             for (const auto& row:windows.stops) stops+=row.size();
-            if (stops) {
+            if (stops && Clock::now()<deadline) {
                 auto before=Clock::now();
                 auto nets=route_whole(cell,item.p,cfg,seed+item.variant,
                     std::min(deadline,before+std::chrono::seconds(5)));
                 double elapsed=std::chrono::duration<double>(Clock::now()-before).count();
-                evaluation_seconds+=elapsed;route_seconds+=elapsed;
+                route_seconds+=elapsed;
                 auto misses=std::count_if(nets.begin(),nets.end(),[](const auto& n){return !n.connected;});
                 std::cout<<"pode-population stops="<<stops<<" nets="<<nets.size()<<" missing="<<misses<<std::endl;
                 if (!nets.empty() && !misses && accept(item.p,nets,nullptr,"pode-"+std::to_string(item.trial),
@@ -508,9 +509,17 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             }
             SatRoute result;auto before=Clock::now();
             auto routes=route_whole(cell,item.p,cfg,seed+item.variant,
-                std::min(deadline,before+std::chrono::seconds(cfg.sat_seconds)),&result);
-            double elapsed=std::chrono::duration<double>(Clock::now()-before).count();
-            evaluation_seconds+=elapsed;route_seconds+=elapsed;
+                before+std::chrono::seconds(cfg.sat_seconds),&result);
+            const auto spent=Clock::now()-before;
+            // Early seed batches can return to placement. Its solvers and
+            // population must see the same adjusted deadline.
+            deadline+=spent;
+            sat_time+=spent;
+            if (result.status==SatStatus::Sat && spent>std::chrono::seconds(cfg.sat_seconds)) {
+                result.status=SatStatus::Timeout;
+                result.detail="SAT result arrived after the attempt deadline";
+            }
+            const double elapsed=std::chrono::duration<double>(spent).count();
             std::cout<<"sat-result status="<<int(result.status)<<" seconds="<<elapsed<<" "<<result.detail<<std::endl;
             if (result.status==SatStatus::Sat &&
                 accept(item.p,routes,&result.rows,"sat-"+std::to_string(item.trial)+"-"+std::to_string(item.variant),
@@ -527,8 +536,11 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     };
     auto report_time=[&] {
         const double total=std::chrono::duration<double>(Clock::now()-start).count();
+        const double sat=std::chrono::duration<double>(sat_time).count();
+        const double primary=total-sat;
         std::cout<<"search-time placement_s="<<total-evaluation_seconds<<" route_s="<<route_seconds
-                 <<" other_candidate_s="<<evaluation_seconds-route_seconds<<" total_s="<<total<<std::endl;
+                 <<" other_candidate_s="<<evaluation_seconds-route_seconds-sat<<" total_s="<<total
+                 <<" main_s="<<primary<<" sat_s="<<sat<<std::endl;
     };
     try {
         if (cfg.fixed_devices.empty()) place(cell,cfg,&feedback);

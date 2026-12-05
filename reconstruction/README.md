@@ -4,7 +4,7 @@ MGen 是 StdGen 的独立 C++ 重构，在 Linux x86-64 上独立生成标准单
 
 ## 运行
 
-每次 MGen 单颗生成默认使用 1,800 秒墙钟预算。ASAP7 和 H240 的单行、多行共用这个上限。显式设置整数 `para.H240_SECONDS`（1–1,800）可指定更短的试验预算。外部 LVS、填充与 DRC 单独计时。
+MGen 单颗主路径默认使用 1,800 秒预算。在 H240 多行配置中，布局与 population 共用完整主预算，启用的 SAT 兜底单独计时。显式设置整数 `para.H240_SECONDS`（1–1,800）可指定更短的试验预算。外部 LVS、填充与 DRC 单独计时。
 
 H240 单行后端对超过 24 管的网表先尝试双排共享扩散与按网络布线。原库最大单元 DCCKBD24（124 管）在 600 秒预算内达到单行宽度下界并通过 LVS、布线和填充后 DRC。报告提供逐颗实测、失败结果、默认 GDS 和可复现的运行方式。[600 秒容量和宽度报告](results/tsmc7-scale600/report.md)
 
@@ -42,7 +42,7 @@ bash reconstruction/tsmc7/run_h240_fixture.sh --integrate-library "$N7_ROOT" "$Q
 
 双行反馈搜索沿截线拥塞排名，每批取 20 类行分配。首轮每类试 2 种去镜像块序，次轮复用已测记录，加深至累计 10 种。各类行分配共用单颗预算。[CMPE42D1 分轮实测与覆盖表](results/tsmc7-native-multirow/cmpe42d1-round-quota-dec04/README.md)
 
-H240/P57 两鳍 SVT 使用同一个 `bin/MGen`。设置 `para.NUM_ROWS` 生成指定行数，设置 `para.H240_ROUTE_ALTERNATIVES=1` 同时输出此次搜索找到的候选。下面的批处理入口默认尝试原库的 1、2、3、4 行，每次单颗生成默认限 1,800 秒，包含布局和布线。可显式指定更短预算。需要新建输出目录，每行分别保存 GDS、输入配置和日志。示例从本次归档读取真实 CMPE42D4 的配置和网表。
+H240/P57 两鳍 SVT 使用同一个 `bin/MGen`。设置 `para.NUM_ROWS` 生成指定行数，设置 `para.H240_ROUTE_ALTERNATIVES=1` 同时输出此次搜索找到的候选。下面的批处理入口默认尝试原库的 1、2、3、4 行，每次单颗的布局与主路径布线默认合计限 1,800 秒。可显式指定更短预算。需要新建输出目录，每行分别保存 GDS、输入配置和日志。示例从本次归档读取真实 CMPE42D4 的配置和网表。
 
 ```bash
 python3 reconstruction/tsmc7/row_sweep.py \
@@ -75,7 +75,7 @@ ls "$work"/*.gds2
 
 ### H240 多行限时 SAT 兜底
 
-在双行及以上、最高 M2 的 `population` 配置中，将 `para.H240_SAT_FALLBACK` 设为 `true` 可启用兜底。默认关闭。`H240_SAT_SECONDS` 是单次求解的墙钟上限（默认 180 秒），`H240_SAT_TOP_K` 是不同摆位数上限（默认 3）。整颗单元沿用 `H240_SECONDS` 总预算。启用后，先尝试原生布线与出图门禁，再将候选按剩余断网数、共栅列数和接点模式排序。SAT 运行需要可在 PATH 中调用的 Python 3.9+ 及 `z3-solver`。启用 `H240_LIBRARY_NEIGHBORS` 时，SAT 同时保护左右镜像的 M2 端距。
+在双行及以上、最高 M2 的 `population` 配置中，将 `para.H240_SAT_FALLBACK` 设为 `true` 可启用兜底。默认关闭。`H240_SAT_SECONDS` 是单次求解的墙钟上限（默认 180 秒），`H240_SAT_TOP_K` 是不同摆位数上限（默认 3）。主路径使用完整的 `H240_SECONDS`。每次候选调用从触发时起获得自己的 `H240_SAT_SECONDS`。种子批次提前调用 SAT 后，布局和 population 继续使用原有剩余主预算。主预算用尽时，已有候选仍可进入剩余的 Top-K 名额。日志的 `route_s` 记录主路径布线，`sat_s` 单列兜底耗时，`main_s` 与 `sat_s` 之和为搜索墙钟时间 `total_s`。启用后，先尝试原生布线与出图门禁，再将候选按剩余断网数、共栅列数和接点模式排序。SAT 运行需要可在 PATH 中调用的 Python 3.9+ 及 `z3-solver`。启用 `H240_LIBRARY_NEIGHBORS` 时，SAT 同时保护左右镜像的 M2 端距。
 
 可选的 `paths.h240LefKit` 指向 T7 工艺根目录，MGen 在归档 GDS 后使用原有导出器生成同名前缀的 LEF。固定底图复测可提供 `paths.h240FixedDevices`（每行依次为器件名、行号、左扩散列、左网、栅网、右网）及 `paths.h240FixedCpo`（每行一个半纳米整数矩形，依次为左、下、右、上）。输入须与 CDL 及固定宽度匹配，信号接点与布线由程序重新生成。[CMPE42D1 实测、命令和签核范围](results/h240-sat-bridge/stage3/README.md)
 

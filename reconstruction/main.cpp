@@ -141,8 +141,7 @@ int main(int argc, char** argv) {
         const long index = std::strtol(argv[2], nullptr, 10);
         std::cout << "Config address: " << argv[1] << '\n';
         auto cfg = load_config(argv[1]);
-        // One wall clock covers input, placement, routing and output even for
-        // backends without a cooperative solver deadline.
+        // Retain the process watchdog for input and for non-cooperative backends.
         std::signal(SIGALRM,[](int) {
             constexpr char message[]="MGen: cell generation wall-clock budget expired\n";
             (void)!write(STDERR_FILENO,message,sizeof(message)-1);
@@ -165,6 +164,10 @@ int main(int argc, char** argv) {
             cfg.nppn=1;
             stdgen::validate_n7(cell);
             if (cfg.rows>1) {
+                // Placement has its own deadline. Allow all independent SAT
+                // attempts in the outer fail-safe, including timeout handoff.
+                if (cfg.sat_fallback)
+                    alarm(cfg.seconds + cfg.sat_top_k * (cfg.sat_seconds + 1) + 1);
                 stdgen::n7::generate_native_rows(cell,cfg);
                 if (!cfg.h240_lef_kit.empty()) export_macro(cell,cfg);
                 return 0;
