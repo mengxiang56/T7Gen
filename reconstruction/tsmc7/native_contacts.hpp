@@ -22,8 +22,9 @@ inline GateCuts gate_windows(const Placement& p,int rows) {
         if (!p.extend_pode) {bands.push_back(std::move(row));continue;}
         RowGeometry local;
         draw(local,row,{});
-        std::string reason;
-        budget_od(local,row,reason);
+        // Only device-island ends may receive a signal gate extension.
+        // Opening the PODE of subsequently inserted FILL3-style dummy OD
+        // can make Calibre extract its centre PO as an extra transistor.
         std::map<int,int> marked;
         for (auto b:local.boxes) if (b.layer==206 && b.mask==28)
             marked[(b.left+b.right)/2]|=b.bottom==64 ? 1:2;

@@ -6,7 +6,6 @@ namespace stdgen::n7 {
 // Physical units are half nanometres. Node identities belong to this grid only.
 struct SatGrid {
     int rows, width, last_column;
-    int m2_mirror_setback=0;
     bool plan_contacts;
     struct Site { Point point; Rectangle box; };
     struct Net { std::string name; bool port; std::vector<std::vector<int>> groups; };

@@ -27,7 +27,7 @@ void check(bool ok,const char* reason) { if (!ok) throw std::runtime_error(reaso
 
 Json request(const SatGrid& g) {
     Json q={{"version",1},{"width",g.width},{"rows",g.rows},{"last",g.last_column},
-            {"m2_mirror_setback",g.m2_mirror_setback},{"planned",g.plan_contacts},{"edges",g.edges},{"conflicts",g.conflicts}};
+            {"m2_mirror_setback",m2_side_clearance},{"planned",g.plan_contacts},{"edges",g.edges},{"conflicts",g.conflicts}};
     for (auto& [i,s]:g.sites) {
         auto b=s.box;auto p=s.point;
         q["sites"].push_back({i,p.col,p.y/18,p.z,b.layer,b.mask,b.left,b.bottom,b.right,b.top});
@@ -75,7 +75,7 @@ SatRoute decode(const SatGrid& g,const Json& response) {
             int t=p.y/18,r=t/12,local=local_track(t);
             if (p.z==5) {
                 const auto& b=g.sites.at(v).box;
-                check(std::min(b.left,g.width-b.right)>=g.m2_mirror_setback,"mirrored M2 end spacing");
+                check(m2_inside_sides(b,g.width),"mirrored M2 end spacing");
             }
             if (p.z==0) {
                 check(contacts.count(v),"foreign device contact");net.terminals.push_back(p);

@@ -339,7 +339,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 return;
             }
             if (!legal_m1_stripes(geometry) || !native_metal_edges_ok(geometry,cell_width,cfg.rows)) {
-                std::cout<<"route rejected by merged M1 length check"<<std::endl;
+                std::cout<<"route rejected by native metal length, enclosure or boundary check"<<std::endl;
                 return;
             }
             std::cout<<"access accepted "<<id<<failure<<std::endl;
@@ -380,7 +380,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     };
     struct Retry {
         Placement p;std::string key;
-        std::tuple<int,int,int> score;
+        std::tuple<int,int,int,int> score;
         unsigned trial,variant;int cross;std::set<int> occupied;
     };
     std::vector<Retry> shortlist;
@@ -452,7 +452,9 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 int common=0;for (const auto& cols:seams.seams) common+=cols.size();
                 if (std::any_of(seams.stops.begin(),seams.stops.end(),[](const auto& row){return !row.empty();}))
                     expanded.plan_contacts=true;
-                Retry entry{std::move(expanded),signature,{missed,-common,!p.plan_contacts},trials,variant,cross,occupied};
+                // Prefer the more compact fully routed trial before counting optional
+                // PO openings. Under a fixed width this preserves the prior ranking.
+                Retry entry{std::move(expanded),signature,{missed,cell_width,-common,!p.plan_contacts},trials,variant,cross,occupied};
                 auto prior=std::find_if(shortlist.begin(),shortlist.end(),[&](auto& item){return item.key==signature;});
                 if (prior!=shortlist.end()) {
                     if (prior->score<=entry.score) return;
@@ -486,7 +488,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             if (!tried.insert(item.key).second) continue;
             --limit;
             std::cout<<"sat-attempt trial="<<item.trial<<" variant="<<item.variant<<" missing="<<std::get<0>(item.score)
-                     <<" common_gates="<<-std::get<1>(item.score)<<std::endl;
+                     <<" common_gates="<<-std::get<2>(item.score)<<std::endl;
             // First route the expanded PO domains natively, then try SAT on the
             // same real graph if population still fails physical acceptance.
             const auto windows=gate_windows(item.p,cfg.rows);

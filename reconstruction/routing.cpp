@@ -1179,9 +1179,8 @@ std::vector<NetRoute> route(const Cell& cell,const Placement& placement,const Co
 }
 // Build all terminal sets before any signal is routed. Include a local
 // singleton when that net recurs elsewhere, even if it is not a cell pin.
-static n7::SatGrid sat_grid(Tracks& grid,const std::vector<Job>& jobs,const Placement& p,bool library_neighbors) {
+static n7::SatGrid sat_grid(Tracks& grid,const std::vector<Job>& jobs,const Placement& p) {
     n7::SatGrid out{};
-    out.m2_mirror_setback=library_neighbors ? n7::m2_side_clearance : 0;
     out.rows=grid.physical_rows;out.width=n7::width(p);out.last_column=grid.last;out.plan_contacts=p.plan_contacts;
     std::set<Node> seen;
     std::vector<Node> pending;
@@ -1322,7 +1321,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
     grid.devices_layout=&p;
     // Protect both M2 ends at a mirrored boundary. A usable VIA1/VIA2
     // landing needs 40 nm from its centre to the M2 end.
-    if (cfg.rows>=3) for (int z:{4,6}) {
+    for (int z:{4,6}) {
         if (z>=grid.levels) continue;
         for (int c=0;c<=grid.last;c+=2) {
             auto cut=n7::footprint(c,0,z,n7::width(p),cfg.rows*n7::height);
@@ -1331,6 +1330,11 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
                 std::min(center,n7::width(p)-center)>=n7::m2_side_clearance+80) continue;
             for (int t=0;t<=grid.top;t+=2) Tracks::mark(grid.blocked,grid.index({c,t,z}));
         }
+    }
+    if (grid.levels>5) for (int c=0;c<=grid.last;++c) {
+        const auto pad=n7::footprint(c,0,5,n7::width(p),cfg.rows*n7::height);
+        if (!n7::m2_inside_sides(pad,n7::width(p)))
+            for (int t=0;t<=grid.top;++t) Tracks::mark(grid.blocked,grid.index({c,t,5}));
     }
     for (int t=0;t<=grid.top;++t) {
         int cy=n7::y(t),h=cfg.rows*n7::height;
@@ -1363,7 +1367,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
     const int w=n7::width(p), h=cfg.rows*n7::height;
     std::vector<NetRoute> result;
     if (fallback) {
-        *fallback=solve_sat(sat_grid(grid,jobs,p,cfg.library_neighbors),deadline);
+        *fallback=solve_sat(sat_grid(grid,jobs,p),deadline);
         if (fallback->status==SatStatus::Sat) return std::move(fallback->tracks);
         return {};
     }

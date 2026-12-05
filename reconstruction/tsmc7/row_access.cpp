@@ -176,7 +176,10 @@ std::vector<int> access_sites(const RowGeometry& g,Box b,int w,int h) {
 bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
     const int h=height*rows;
     std::vector<Box> stripes;
-    for (auto b:g.boxes) if (b.layer==31) stripes.push_back(b);
+    for (const auto& b:g.boxes) {
+        if (b.layer==32 && !m2_inside_sides(b,w)) return false;
+        if (b.layer==31) stripes.push_back(b);
+    }
     // The raw router can contribute several overlapping 140 nm pads.
     std::sort(stripes.begin(),stripes.end(),[](Box a,Box b){
         return std::tie(a.left,a.right,a.mask,a.bottom)<std::tie(b.left,b.right,b.mask,b.bottom);
@@ -374,7 +377,7 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
     for (auto& [j,ids]:trunks) {
         auto k=integer("y",j),left=integer("l",j),right=integer("r",j);
         sat.add(k>=1 && k<h/80-1);
-        sat.add(left>=116 && right<=w-116 && right-left>=368);
+        sat.add(left>=m2_side_clearance && right<=w-m2_side_clearance && right-left>=368);
         auto y=40+80*k;
         if (Clock::now()>=deadline) return {};
         for (int id:ids) {

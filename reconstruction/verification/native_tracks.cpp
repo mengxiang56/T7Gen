@@ -91,6 +91,24 @@ void check_pode_opening() {
         require(!gate_windows(p,2).stops[receiver].count(axis),"one marked PODE band is insufficient");
     }
 }
+void check_dummy_pode() {
+    Placement p{{},{},20};
+    Fet n{"n","a","D","b","VSS",false,2};
+    Fet f{"p","c","D","d","VDD",true,2};
+    p.n={{n,0,false,0},{n,4,false,1}};
+    p.p={{f,0,false,0}};
+    p.extend_pode=true;
+    auto row=row_view(p,0);
+    RowGeometry local;
+    draw(local,row,{});
+    std::string reason;
+    budget_od(local,row,reason);
+    const int axis=x(5);
+    require(std::count_if(local.boxes.begin(),local.boxes.end(),[&](Rectangle b){
+        return b.layer==206 && b.mask==28 && (b.left+b.right)/2==axis;
+    })==2,"both dummy OD bands have PODE at the receiving axis");
+    require(!gate_windows(p,2).stops[0].count(axis),"dummy fill PODE must stay isolated");
+}
 void check_native_contacts() {
     Placement placed{{},{},6};
     Fet f{"n","a","D","b","VSS",false,2};
@@ -146,6 +164,18 @@ void check_native_contacts() {
 // Check the archive gate on actual rectangles (integer coordinates are 0.5 nm).
 void check_native_boundaries() {
     auto legal = [](const RowGeometry& g) { return native_metal_edges_ok(g,2280,2); };
+    for (int rows:{2,3,4}) for (int mask:{255,256}) {
+        RowGeometry exact;
+        exact.box(32,mask,116,240,2280-116,280);
+        require(native_metal_edges_ok(exact,2280,rows),"58 nm clearance on both M2 ends");
+        for (bool left:{true,false}) {
+            auto bad=exact;
+            if (left) --bad.boxes[0].left; else ++bad.boxes[0].right;
+            require(!native_metal_edges_ok(bad,2280,rows),"57.5 nm M2 side clearance");
+        }
+        for (int c:{0,36})
+            require(m2_inside_sides(footprint(c,2,5,2280,rows*height),2280),"inset grid M2");
+    }
     auto stem = [](RowGeometry& g,int x,int bottom) {
         g.box(31,256,x-37,bottom,x+37,bottom+280);
     };
@@ -303,4 +333,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_pode_opening();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
