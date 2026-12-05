@@ -52,7 +52,7 @@ stdgen::Config load_config(const char* path) {
         c.max_metal_layer=cap.get<int>();
         c.static_m0_protection=field(root,"para","H240_STATIC_M0_PROTECTION",true);
         const bool legacy_policy=root.at("para").contains("H240_STATIC_M0_PROTECTION");
-        const auto router=field(root,"para","H240_ROUTER",std::string(legacy_policy ? "population" : "pathfinder"));
+        const auto router=field(root,"para","H240_ROUTER",std::string("population"));
         if (router!="pathfinder" && router!="population") throw std::runtime_error("unknown H240_ROUTER: "+router);
         if (legacy_policy && router=="pathfinder") throw std::runtime_error("static M0 protection is a population-router policy");
         c.negotiated_routing=router=="pathfinder";
