@@ -60,6 +60,88 @@ void check_grid() {
     b.mask=256;
     require(!track_conflict(a,b),"independent mask phase");
 }
+void check_native_contacts() {
+    Placement placed{{},{},6};
+    Fet f{"n","a","D","b","VSS",false,2};
+    placed.n={{f,0,false,0},{f,0,false,1}};
+    auto windows=gate_windows(placed,2);
+    require(windows[1]==std::vector<int>{x(1)},"open only common gate column");
+    RowGeometry whole;
+    for (int r=0;r<2;++r) {
+        RowGeometry local;draw(local,row_view(placed,r),{});
+        append_device_row(whole,local,r,windows);
+    }
+    auto po=conducting_spans(whole,17,x(1));
+    require(po.size()==1 && po[0]==Span{16,944},"common PO crosses only internal CPO");
+    require(conducting_spans(whole,17,x(3)).size()==2,"adjacent column remains cut");
+    auto tied=placed;
+    for (auto& device:tied.n) device.fet.source=device.fet.drain="VSS";
+    Cell input{"two_row_gate",{"D"},{}};
+    Config cfg{};
+    cfg.technology="tsmc7-h240-p57-svt";cfg.rows=2;cfg.cpp=57;cfg.negotiated_routing=false;
+    auto routes=route_whole(input,tied,cfg,1,std::chrono::steady_clock::now()+std::chrono::seconds(5));
+    auto gate=std::find_if(routes.begin(),routes.end(),[](const NetRoute& n){return n.name=="D";});
+    require(gate!=routes.end() && gate->connected && gate->terminals.size()==1,
+            "population routes a continuous two-row gate through one physical contact");
+    placed.n[1].fet.gate="B";
+    require(gate_windows(placed,2)[1].empty(),"different gates must stay isolated");
+    require(mp_clear(whole,x(1),200) && !mp_clear(whole,x(1),120),"gate landing alongside effective MD");
+    NetRoute md{"a",{{0,4*18,0,0}},{},{0,0,-1}};
+    require(!terminal_geometry_ok(whole,{md}),"CMD removed nominal inner MD (net014)");
+    md.terminals[0].y=2*18;
+    require(terminal_geometry_ok(whole,{md}),"outer MD connects to active device");
+    NetRoute l{"a",{},{},{0,0,-1}},r{"b",{},{},{0,0,-1}};
+    for (int t:{2,6}) for (auto item:{std::make_pair(&l,14),std::make_pair(&r,16)}) {
+        Point a{0,t*18,1,item.second},b=a;b.z=2;item.first->edges.emplace_back(a,b);
+    }
+    auto plan=native_cuts({&l,&r},2280);
+    require(!plan.violations && plan.cuts.size()==2 && plan.cuts[0].center==plan.cuts[1].center,
+            "two tracks share a 160 nm CM0");
+    require(plan.via_shift(14,2)==-5 && plan.via_shift(16,2)==5,"outward 2.5 nm VIA0 offsets");
+    int center=plan.cuts[0].center;
+    require(center-(x(14)-5)==62 && (x(16)+5)-center==62,"31 nm cut to real via center");
+    auto pad=footprint(4,2,3,2280,960);
+    require(pad.bottom==40 && pad.top==320,"inward 140 nm bottom M1 pad");
+    require(contact_conflict(20,73) && !contact_conflict(20,74),"37 nm contact clearance boundary");
+}
+// Check the archive gate on actual rectangles (integer coordinates are 0.5 nm).
+void check_native_boundaries() {
+    auto legal = [](const RowGeometry& g) { return native_metal_edges_ok(g,2280,2); };
+    auto stem = [](RowGeometry& g,int x,int bottom) {
+        g.box(31,256,x-37,bottom,x+37,bottom+280);
+    };
+    RowGeometry low;
+    stem(low,114,40);
+    for (int layer:{51,159}) {
+        auto via=low;
+        via.box(layer,250,94,100,134,140);
+        require(legal(via),"30 nm M1 end enclosure");
+        --via.boxes.back().bottom;
+        require(!legal(via),"29.5 nm M1 end enclosure");
+        via.boxes.back()={layer,250,94,20,134,60};
+        require(!legal(via),"via on outer track");
+    }
+    auto outside=low;
+    --outside.boxes.front().bottom;
+    require(!legal(outside),"19.5 nm to boundary");
+    for (int col:{114,2280-114}) {
+        auto seam=low;
+        stem(seam,col,960);
+        require(native_metal_edges_ok(seam,2280,3),"120 nm same-column or mirrored top-to-bottom seam");
+        ++seam.boxes.back().bottom; ++seam.boxes.back().top;
+        require(!native_metal_edges_ok(seam,2280,3),"119.5 nm mirrored seam");
+    }
+    auto cuts = [](std::vector<int> tracks) {
+        NetRoute a{"A",{},{},{0,0,-1}},b{"B",{},{},{0,0,-1}};
+        // Two forced cuts 85.5 nm apart: columns 4/6 and 7/9.
+        for (int t:tracks) for (auto [col,net]:std::vector<std::pair<int,NetRoute*>>{{4,&a},{6,&b},{7,&b},{9,&a}}) {
+            Point site{0,t*18,1,col};net->edges.emplace_back(site,site);
+        }
+        return native_cuts({&a,&b},2280);
+    };
+    require(!cuts({2,6}).violations,"paired long B cuts at 85.5 nm");
+    require(cuts({2}).violations && cuts({4,8}).violations,"85.5 nm forbidden for short B and long A");
+}
 void check_cut_spacing() {
     const Rectangle a{159,250,0,0,40,40},v{159,250,0,80,40,120};
     const Rectangle m1{31,255,-17,-40,57,180}, wide{31,255,-21,-40,61,180};
@@ -182,4 +264,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

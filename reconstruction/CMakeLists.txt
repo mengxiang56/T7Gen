@@ -46,6 +46,6 @@ target_compile_options(gate-coloring-check PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(h240-metal-access-check EXCLUDE_FROM_ALL verification/h240_metal_access.cpp)
 target_compile_options(h240-metal-access-check PRIVATE -Wall -Wextra -Wpedantic)
 
-add_executable(h240-native-tracks-check EXCLUDE_FROM_ALL verification/native_tracks.cpp)
+add_executable(h240-native-tracks-check EXCLUDE_FROM_ALL verification/native_tracks.cpp tsmc7/row_access.cpp)
 target_include_directories(h240-native-tracks-check PRIVATE ${Z3_INCLUDE_DIR})
 target_link_libraries(h240-native-tracks-check PRIVATE ${Z3_LIBRARY})

@@ -1,5 +1,5 @@
 #pragma once
-#include "grid.hpp"
+#include "physical_tracks.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <map>
@@ -15,7 +15,9 @@ struct Cut { int track, center; };
 struct CutPlan {
     std::vector<Cut> cuts;
     int violations = 0;
+    std::map<std::pair<int,int>,int> via_offsets{};
     int via_shift(int column,int track) const {
+        if (!via_offsets.empty()) return via_offsets.at({column,track});
         int offset=0;
         for (auto cut:cuts) if (cut.track==track) {
             int gap=x(column)-cut.center;
@@ -122,4 +124,86 @@ inline CutPlan plan_cuts(const std::vector<const NetRoute*>& routes, int width,b
     }
     return plan;
 }
+// Resolve the cut and VIA0 coordinates together on one native device row.
+// The two like-coloured signal tracks are 80 nm apart; aligned 80 nm cuts
+// form a single 160 nm rectangle (including its BCM companion in draw()).
+inline CutPlan native_cuts(const std::vector<const NetRoute*>& routes,int width) {
+    using Site=std::pair<int,int>; // column, local track
+    std::map<int,std::map<int,std::string>> owners;
+    std::map<Site,std::string> vias;
+    CutPlan plan;
+    for (const auto* net:routes) for (auto [a,b]:net->edges) for (auto p:{a,b}) {
+        if (p.z!=1 && p.z!=2) continue;
+        int t=p.y/18;
+        auto& owner=owners[t][p.col];
+        if (!owner.empty() && owner!=net->name) {plan.violations=1;return plan;}
+        owner=net->name;
+        if (p.z==2) vias[{p.col,t}]=owner;
+    }
+    struct Gap {int t;std::vector<int> choices;};
+    std::vector<Gap> gaps;
+    for (auto& [t,axis]:owners) for (auto it=std::next(axis.begin());it!=axis.end();++it) {
+        auto prev=std::prev(it);
+        if (prev->second==it->second) continue;
+        int a=x(prev->first),b=x(it->first);
+        Gap gap{t,{}};
+        for (int c=a+57;c<b;c+=57)
+            if (std::min(c,width-c)>=228 || (m0_mask(t)==256 && std::min(c,width-c)==171))
+                gap.choices.push_back(c);
+        std::stable_sort(gap.choices.begin(),gap.choices.end(),[&](int l,int r){return std::abs(2*l-a-b)<std::abs(2*r-a-b);});
+        gaps.push_back(std::move(gap));
+    }
+    std::stable_sort(gaps.begin(),gaps.end(),[](const Gap& a,const Gap& b){return a.choices.size()<b.choices.size();});
+    unsigned attempts=0;
+    auto offsets=[&](auto&& self,auto it)->bool {
+        if (++attempts>16384) return false;
+        if (it==vias.end()) return true;
+        auto [col,t]=it->first;
+        for (int shift:{0,-5,5}) {
+            int cx=x(col)+shift;
+            if (std::any_of(plan.cuts.begin(),plan.cuts.end(),[&](Cut cut){return cut.track==t && std::abs(cx-cut.center)<62;})) continue;
+            bool clear=true;
+            for (auto [site,delta]:plan.via_offsets) {
+                auto square=[](int x,int t){return Rectangle{159,250,x-20,y(t)-20,x+20,y(t)+20};};
+                auto pad=[](int col,int t){return Rectangle{31,m1_mask(col),x(col)-37,y(t)-140,x(col)+37,y(t)+140};};
+                const auto first=pad(col,t),second=pad(site.first,site.second);
+                const auto relation=it->second==vias.at(site) ? NetRelation::Same : NetRelation::Different;
+                if (track_conflict(square(cx,t),square(x(site.first)+delta,site.second),relation,&first,&second)) {
+                    clear=false;break;
+                }
+            }
+            if (!clear) continue;
+            plan.via_offsets[it->first]=shift;
+            if (self(self,std::next(it))) return true;
+            plan.via_offsets.erase(it->first);
+        }
+        return false;
+    };
+    auto place=[&](auto&& self,size_t k)->bool {
+        if (++attempts>16384) return false;
+        if (k==gaps.size()) {
+            std::map<std::pair<int,int>,int> patterns;
+            for (auto c:plan.cuts) ++patterns[{m0_mask(c.track),c.center}];
+            for (auto [key,n]:patterns) {
+                auto [mask,c]=key;bool long_b=mask==256 && n==2;
+                int edge=std::min(c,width-c);
+                if (edge<228 && !(long_b && edge==171)) return false;
+                for (auto [other,count]:patterns) if (other.first==mask && other.second<c) {
+                    int gap=c-other.second;
+                    if (gap<228 && !(long_b && count==2 && gap==171)) return false;
+                }
+            }
+            return offsets(offsets,vias.begin());
+        }
+        for (int center:gaps[k].choices) {
+            plan.cuts.push_back({gaps[k].t,center});
+            if (self(self,k+1)) return true;
+            plan.cuts.pop_back();
+        }
+        return false;
+    };
+    plan.violations=!place(place,0);
+    return plan;
+}
+
 }

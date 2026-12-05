@@ -133,9 +133,7 @@ inline bool contacts_clear(const Placement& p,const std::vector<NetRoute>& route
             auto [bx,by,br]=*j;
             if (bx-ax-ar-20>=74) break; // Remaining centers are farther right.
             int dx=bx-ax-ar-br,dy=std::abs(ay-by)-ar-br;
-            if (dx>=74 || dy>=74) continue;
-            if (std::min(dx,dy)<21) return false;
-            if (dx*dx+dy*dy<52*52) return false;
+            if (contact_conflict(dx,dy)) return false;
         }
     }
     return true;

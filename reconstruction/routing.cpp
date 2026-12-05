@@ -1,7 +1,7 @@
 #include "core.hpp"
 #include "tsmc7/channel.hpp"
 #include "tsmc7/physical_tracks.hpp"
-#include "tsmc7/layout.hpp"
+#include "tsmc7/native_contacts.hpp"
 #include <memory>
 #include "tsmc7/cuts.hpp"
 #include "tsmc7/islands.hpp"
@@ -321,6 +321,7 @@ public:
     const std::vector<int>* landing_cost=nullptr;
     const NegotiationCosts* negotiation=nullptr;
     bool static_m0_protection=true;
+    bool variable_via0=false;
     BranchFailures* failures=nullptr;
     bool m2_jumps = false;
     int jump_track=0;
@@ -346,9 +347,14 @@ public:
         int w=n7::x(last)+n7::pitch,h=physical_rows*n7::height;
         auto box=[&](Node n,int z){return n7::footprint(n.col,n.track,z,w,h);};
         auto ca=box(a,a.z),cb=box(b,b.z);
-        if (a.z==2 && relation==n7::NetRelation::Same) {
+        if (a.z==2) {
             auto ma=box(a,3),mb=box(b,3);
-            return n7::track_conflict(ca,cb,relation,&ma,&mb);
+            if (!variable_via0) return n7::track_conflict(ca,cb,relation,&ma,&mb);
+            for (int da:{0,-5,5}) for (int db:{0,-5,5}) {
+                auto va=ca,vb=cb;va.left+=da;va.right+=da;vb.left+=db;vb.right+=db;
+                if (!n7::track_conflict(va,vb,relation,&ma,&mb)) return false;
+            }
+            return true;
         }
         return n7::track_conflict(ca,cb,relation);
     }
@@ -574,6 +580,22 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
                 Tracks trial=*own_cuts;
                 for (auto n:exclusions[i]) Tracks::mark(trial.blocked,trial.index(n));
                 path=shortest(trial,source.sites,goal,estimate,in_use);
+                if (!path) continue;
+                std::vector<Node> candidate_contacts;
+                for (auto n:*path) if (n.z==0 && !terminals.count(n)) {
+                    auto collides=[&](Node prior){return !(prior==n) && tracks.geometry_conflict(prior,n,n7::NetRelation::Same);};
+                    auto other=std::find_if(candidate_contacts.begin(),candidate_contacts.end(),collides);
+                    if (other!=candidate_contacts.end() || std::any_of(terminals.begin(),terminals.end(),collides)) {
+                        auto next=exclusions[i];next.insert(n);
+                        if (visited.insert(next).second) exclusions.push_back(std::move(next));
+                        if (other!=candidate_contacts.end()) {
+                            next=exclusions[i];next.insert(*other);
+                            if (visited.insert(next).second) exclusions.push_back(std::move(next));
+                        }
+                        path.reset();break;
+                    }
+                    candidate_contacts.push_back(n);
+                }
                 if (!path) continue;
                 std::vector<Node> new_cuts;
                 for (size_t k=1;k<path->size();++k) {
@@ -976,7 +998,7 @@ class Population {
                 auto nets=n7::device_access(routes,r);
                 std::vector<const NetRoute*> owners;
                 for (const auto& net:nets) owners.push_back(&net);
-                landing_errors+=n7::plan_cuts(owners,n7::width(row)).violations;
+                landing_errors+=n7::native_cuts(owners,n7::width(row)).violations;
                 landing_errors+=!n7::contacts_clear(row,nets);
                 if (row.plan_contacts) landing_errors+=n7::contact_window(owners,n7::last_column(row),row.md_bridge).conflicts;
             }
@@ -1178,6 +1200,61 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
             }
         }
     }
+    // Build PO components on the same row transforms and cut windows as GDS.
+    RowGeometry devices;
+    auto windows=gate_windows(p,cfg.rows);
+    for (int r=0;r<cfg.rows;++r) {
+        RowGeometry local_geometry;
+        draw(local_geometry,row_view(p,r),{});
+        append_device_row(devices,local_geometry,r,windows);
+    }
+    for (auto& [name,groups]:all) {
+        using Domain=std::tuple<int,int,int>;
+        std::map<Domain,size_t> first;
+        std::vector<size_t> parents(groups.size());
+        std::iota(parents.begin(),parents.end(),0);
+        auto root=[&](size_t i){while (parents[i]!=i) i=parents[i];return i;};
+        for (size_t i=0;i<groups.size();++i) {
+            std::set<Domain> domains;
+            for (auto n:groups[i]) if (n.col%2) {
+                for (auto [lo,hi]:conducting_spans(devices,17,x(n.col)))
+                    if (lo<y(n.track) && y(n.track)<hi) domains.emplace(n.col,lo,hi);
+            }
+            Access expanded;
+            for (auto n:groups[i]) if (!(n.col%2)) expanded.push_back(n);
+            for (auto domain:domains) {
+                auto [col,lo,hi]=domain;
+                // PO.L.4 limits continuous active poly to 10,000 nm.
+                if (hi-lo>20000) return {};
+                auto [it,fresh]=first.emplace(domain,i);
+                if (!fresh) parents[root(i)]=root(it->second);
+                for (int t=2;t<12*cfg.rows;t+=2) {
+                    int cy=y(t);
+                    if (!signal_track(t) || cy<=lo || cy>=hi) continue;
+                    // A selected split-row contact displaces its local mid-row
+                    // CPO by 8 nm. The final printed contour is checked again.
+                    int a=lo,b=hi;
+                    int mid=t/12*height+height/2;
+                    if (a==mid+16) a-=16;
+                    if (b==mid-16) b+=16;
+                    if (cy-a>=40 && b-cy>=40 && mp_clear(devices,x(col),cy))
+                        expanded.push_back({col,t,1});
+                }
+            }
+            groups[i]=std::move(expanded);
+        }
+        std::map<size_t,Access> merged;
+        for (size_t i=0;i<groups.size();++i) {
+            auto& g=merged[root(i)];g.insert(g.end(),groups[i].begin(),groups[i].end());
+        }
+        groups.clear();
+        for (auto& [_,sites]:merged) {
+            std::sort(sites.begin(),sites.end());
+            sites.erase(std::unique(sites.begin(),sites.end()),sites.end());
+            if (sites.empty()) return {};
+            groups.push_back(std::move(sites));
+        }
+    }
     std::vector<Job> jobs;
     for (auto& [name,groups]:all) if (groups.size()>1 || pins.count(name)) {
         jobs.push_back({name,std::move(groups),bool(pins.count(name)),{}});
@@ -1187,6 +1264,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
         if (!n7::rail(name) && name!="VBB" && name!="VPP" && !all.count(name)) return {};
     Tracks grid(n7::last_column(p),cfg.cpp/2,cfg.rows,true,cfg.max_metal_layer);
     grid.static_m0_protection=cfg.static_m0_protection;
+    grid.variable_via0=!cfg.negotiated_routing;
     grid.deadline=deadline;
     grid.devices_layout=&p;
     // Protect both M2 ends at a mirrored boundary. A usable VIA1/VIA2
@@ -1200,6 +1278,20 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
                 std::min(center,n7::width(p)-center)>=n7::m2_side_clearance+80) continue;
             for (int t=0;t<=grid.top;t+=2) Tracks::mark(grid.blocked,grid.index({c,t,z}));
         }
+    }
+    for (int t=0;t<=grid.top;++t) {
+        int cy=n7::y(t),h=cfg.rows*n7::height;
+        for (int c=0;c<=grid.last;c+=2) {
+            if (cy<120 || cy>h-120) {
+                Tracks::mark(grid.blocked,grid.index({c,t,2}));
+                if (grid.levels>4) Tracks::mark(grid.blocked,grid.index({c,t,4}));
+            }
+        }
+    }
+    for (auto& job:jobs) for (auto& group:job.contacts) for (Node n:group) {
+        auto contact=n7::footprint(n.col,n.track,0,n7::width(p),cfg.rows*n7::height);
+        for (auto fixed:devices.boxes) if (fixed.layer==179 && fixed.mask==270 &&
+            n7::track_conflict(contact,fixed)) Tracks::mark(grid.blocked,grid.index({n.col,n.track,0}));
     }
     BranchFailures failures;
     if (std::getenv("STDGEN_TRACE_BRANCH_FAILURES")) grid.failures=&failures;

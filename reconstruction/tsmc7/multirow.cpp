@@ -1,5 +1,5 @@
 #include "physical_tracks.hpp"
-#include "layout.hpp"
+#include "native_contacts.hpp"
 #include "gate_coloring.hpp"
 #include <fstream>
 #include <iostream>
@@ -7,13 +7,6 @@
 #include <set>
 
 namespace stdgen::n7 {
-void RowGeometry::box(int l,int m,int a,int b,int c,int d) {
-    boxes.push_back({l,m,std::min(a,c),std::min(b,d),std::max(a,c),std::max(b,d)});
-}
-void RowGeometry::text(int l,const std::string& name,int x,int y,int t) {
-    labels.push_back({l,t,x,y,name});
-}
-
 namespace {
 using Clock=std::chrono::steady_clock;
 int row_y(int r,int local) {return r*height+(r%2 ? height-local:local);}
@@ -105,6 +98,7 @@ std::vector<int> row_offsets(const Placement& p,int r,std::string& failure) {
 
 bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,const std::vector<NetRoute>& routes) {
     int w=width(p);
+    const auto windows=gate_windows(p,cfg.rows);
     geometry.box(108,0,0,0,w,cfg.rows*height);
     for (int r=0;r<cfg.rows;++r) {
         auto row=row_view(p,r);
@@ -119,7 +113,8 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
                 holes.push_back({x(pt.col),y(pt.y/18),16,16});
             }
         }
-        if (plan_cuts(owners,w,false).violations || !contacts_clear(row,nets) ||
+        const auto cuts=native_cuts(owners,w);
+        if (cuts.violations || !contacts_clear(row,nets) ||
             (row.plan_contacts && contact_window(owners,last_column(row),row.md_bridge).conflicts)) return false;
         auto gates=routed_gates(nets);
         GateContext context(row);
@@ -127,22 +122,19 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
         if (families.valid) row.gate_vd_columns=std::move(families.vd);
         else if (!try_md_family(context,gates,md,row)) return false;
         RowGeometry local;
-        draw(local,row,nets);
+        draw(local,row,nets,&cuts);
         std::string failure;
         if (!budget_od(local,row,failure)) {
             std::cout<<"row="<<r<<" "<<failure<<std::endl;
             return false;
         }
-        for (auto b:local.boxes) {
-            if (b.layer==108) continue;
-            geometry.box(b.layer,b.mask,b.left,row_y(r,b.bottom),b.right,row_y(r,b.top));
-        }
+        append_device_row(geometry,local,r,windows);
         for (auto l:local.labels) {
             if (r && row_y(r,l.y)==r*height) continue;
             geometry.text(l.layer,l.name,l.x,row_y(r,l.y),l.type);
         }
     }
-    return true;
+    return terminal_geometry_ok(geometry,routes);
 }
 // Audit the final physical rectangles, after any access legalization.
 bool separate_rails_ok(const RowGeometry& g,const Placement& placement,int rows,std::string& failure) {
@@ -337,7 +329,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                     std::cout<<"access rejected "<<id<<" "<<failure<<std::endl;
                     return;
                 }
-                if (!legal_m1_stripes(geometry)) {
+                if (!legal_m1_stripes(geometry) || !native_metal_edges_ok(geometry,cell_width,cfg.rows)) {
                     std::cout<<"route rejected by merged M1 length check"<<std::endl;
                     return;
                 }

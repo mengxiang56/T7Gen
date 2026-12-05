@@ -173,6 +173,45 @@ std::vector<int> access_sites(const RowGeometry& g,Box b,int w,int h) {
     return sites;
 }
 
+bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
+    const int h=height*rows;
+    std::vector<Box> stripes;
+    for (auto b:g.boxes) if (b.layer==31) stripes.push_back(b);
+    // The raw router can contribute several overlapping 140 nm pads.
+    std::sort(stripes.begin(),stripes.end(),[](Box a,Box b){
+        return std::tie(a.left,a.right,a.mask,a.bottom)<std::tie(b.left,b.right,b.mask,b.bottom);
+    });
+    std::vector<Box> merged;
+    for (auto b:stripes) {
+        if (b.bottom<40 || b.top>h-40) return false;
+        if (!merged.empty() && merged.back().left==b.left && merged.back().mask==b.mask &&
+            merged.back().right==b.right && merged.back().top>=b.bottom)
+            merged.back().top=std::max(b.top,merged.back().top);
+        else merged.push_back(b);
+    }
+    for (auto a:merged) {
+        if (a.top-a.bottom<280 || !legal_m1_length(a.top-a.bottom)) return false;
+        for (auto b:merged) {
+            if (a.left==b.left && a.top<b.bottom && b.bottom-a.top<240) return false;
+            if ((a.left==b.left || a.left==w-b.right) && h-a.top+b.bottom<240) return false;
+        }
+    }
+    for (auto cut:g.boxes) if ((cut.layer==159 || cut.layer==51) && cut.mask==250) {
+        if (std::none_of(merged.begin(),merged.end(),[&](Box b){
+            return b.left<=cut.left && cut.right<=b.right && b.bottom+60<=cut.bottom && cut.top+60<=b.top;
+        })) return false;
+        if (cut.layer==159) {
+            int delta=std::abs(cx(cut)-pitch*((cx(cut)+pitch/2)/pitch));
+            if (delta!=0 && delta!=5) return false;
+            for (auto c:g.boxes) if (c.layer==180 && (c.mask==109 || c.mask==110) &&
+                c.bottom<cy(cut) && cy(cut)<c.top) {
+                int t=local_track((cy(cut)-40)/40);
+                if (c.mask==m0_mask(t)-146 && std::abs(cx(cut)-cx(c))<62) return false;
+            }
+        }
+    }
+    return true;
+}
 RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
     RowGeometry g=original;
     std::map<XY,std::vector<XY>> axes;
@@ -202,9 +241,15 @@ RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
         if (!pin && stem.bottom>=60 && stem.top<=h-60) continue;
         int best=std::numeric_limits<int>::max();
         Box replacement=stem;
-        for (int lo=40;lo<=required_lo;lo+=20) for (int hi=std::max(lo+120,((required_hi+19)/20)*20);hi<=h-40;hi+=20) {
+        for (int lo=40;lo<=required_lo;lo+=20) for (int hi=std::max(lo+280,((required_hi+19)/20)*20);hi<=h-40;hi+=20) {
             if (!legal_m1_length(hi-lo)) continue;
             Box option{31,stem.mask,stem.left,lo,stem.right,hi};
+            bool seam=false;
+            for (const auto& other:stems) if (other.left==stem.left || other.left==w-stem.right) {
+                auto b=&other==&stem ? option:other;
+                if (h-hi+b.bottom<240 || h-b.top+lo<240) seam=true;
+            }
+            if (seam) continue;
             int cost=std::abs(stem.bottom-lo)+std::abs(stem.top-hi)+(lo<60 || hi>h-60 ? h : 0);
             if (cost>=best || (pin && access_sites(g,option,w,h).size()<2)) continue;
             if (std::any_of(stems.begin(),stems.end(),[&](const Box& s){return &s!=&stem && track_conflict(option,s);})) continue;
@@ -306,21 +351,23 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
             z3::expr_vector bottoms(ctx),tops(ctx);
             for (int row=0;row<rows;++row) {
                 bottoms.push_back(lo==row*height+60);
+                if (!row) bottoms.push_back(lo==40);
                 tops.push_back(hi==(row+1)*height-60);
+                if (row+1==rows) tops.push_back(hi==h-40);
             }
             sat.add(z3::mk_or(bottoms));
             sat.add(z3::mk_or(tops));
-            sat.add(hi-lo>=200);
+            sat.add(hi-lo==280 || hi-lo>=360);
             // Square VIA0 has 10 nm half-size and requires another
             // 30 nm on both M1 ends (H240.M1.EN.1).
             for (int a:landings) {sat.add(lo<=cy(b[a])-80);sat.add(hi>=cy(b[a])+80);}
         }
         for (const auto& [id,other]:stems) {
-            if (std::none_of(sites.begin(),sites.end(),[&](int site){return other.sites.count(site);})) continue;
-            sat.add(x!=other.x || hi+120<=other.bottom || other.top+120<=lo);
+            sat.add(x!=other.x || hi+240<=other.bottom || other.top+240<=lo);
             if (!wires.supplies.count(wires.root(i)) && !wires.supplies.count(wires.root(id)))
-                sat.add(x!=other.x || (hi+120<=h+other.bottom && other.top+120<=h+lo));
+                sat.add((x!=other.x && x+other.x!=w) || (hi+240<=h+other.bottom && other.top+240<=h+lo));
         }
+        sat.add(hi-lo<=h-240);
         stems.emplace(i,Stem{std::move(sites),x,lo,hi});
     }
     std::map<int,Bar> bars;
@@ -332,11 +379,7 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
         if (Clock::now()>=deadline) return {};
         for (int id:ids) {
             auto& a=stems.at(id);
-            auto even=(a.x%(2*pitch))==0;
-            // CM1A cuts above the row boundary, CM1B below it. Extend
-            // only the end on the metal side of the corresponding cut.
-            sat.add(a.bottom-z3::ite(even,ctx.int_val(0),ctx.int_val(20))<=y-80);
-            sat.add(a.top+z3::ite(even,ctx.int_val(20),ctx.int_val(0))>=y+80);
+            sat.add(a.bottom<=y-80 && a.top>=y+80);
             sat.add(left<=a.x-80 && right>=a.x+80);
         }
         for (const auto& [id,other]:bars) {
@@ -353,7 +396,7 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
         bars.emplace(j,Bar{ids,k,left,right});
     }
     // VIA0 may move 2.5 nm off the column center next to an M0 cut.
-    auto contact_x=[&](int segment,int x){return std::clamp(x,b[segment].left+38,b[segment].right-38);};
+    auto contact_x=[&](int segment,int x){return x<b[segment].left+38 ? x+5 : x>b[segment].right-38 ? x-5 : x;};
     std::map<std::pair<int,int>,int> landing_y;
     for (const auto& cut:original.boxes) if (cut.layer==159 && cut.mask==250) {
         int lo=wires.hit(0,cx(cut),cy(cut)),hi=wires.hit(1,cx(cut),cy(cut));

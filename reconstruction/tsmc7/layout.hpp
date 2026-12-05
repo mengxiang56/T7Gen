@@ -27,7 +27,8 @@ inline std::map<int,std::string> stripe(const std::vector<Placed>& devices) {
 template<class Writer> void routing_owner(Writer&,const std::string&) {}
 
 template<class Writer>
-void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes) {
+void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
+          const CutPlan* resolved=nullptr) {
     const auto n=stripe(p.n), upper=stripe(p.p);
     const int w=width(p);
     g.box(108,0,0,0,w,height);
@@ -141,7 +142,7 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes) {
         for (int dt:{109,165}) g.box(180,dt,cx-24,120,cx+24,440);
         for (int dt:{110,166}) g.box(180,dt,cx-24,40,cx+24,360);
     }
-    auto cuts=plan_cuts(owners,w,p.flexible_contacts);
+    auto cuts=resolved ? *resolved : plan_cuts(owners,w,p.flexible_contacts);
     const bool aligned=p.metal_style==H240MetalStyle::TrackAligned;
     const TopMetal m2(routes,aligned ? w : 0);
     const auto& jump_tracks=m2.tracks;
@@ -171,7 +172,7 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes) {
             }
         }
         for (auto [col,track]:vias) {
-            const int center=x(col)+(p.flexible_contacts ? cuts.via_shift(col,track) : 0);
+            const int center=x(col)+((resolved || p.flexible_contacts) ? cuts.via_shift(col,track) : 0);
             g.box(159,250,center-20,y(track)-20,center+20,y(track)+20);
         }
         for (auto [col,track] : via1) {

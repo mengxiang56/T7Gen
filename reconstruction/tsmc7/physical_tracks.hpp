@@ -48,7 +48,8 @@ inline Rectangle footprint(int col,int t,int z,int w,int h) {
     if (z>=3 && z%4==1 && w>=2*hx) cx=std::clamp(cx,hx,w-hx);
     if (z==5 && h>=3*height && w>=2*(hx+m2_side_clearance))
         cx=std::clamp(cx,hx+m2_side_clearance,w-hx-m2_side_clearance);
-    if (z>=3 && z%4==3 && h>=2*hy) cy=std::clamp(cy,hy,h-hy);
+    if (z==3 && h>=2*height) cy=std::clamp(cy,hy+40,h-hy-40);
+    else if (z>=3 && z%4==3 && h>=2*hy) cy=std::clamp(cy,hy,h-hy);
     return {l,m,std::max(0,cx-hx),std::max(0,cy-hy),std::min(w,cx+hx),std::min(h,cy+hy)};
 }
 enum class NetRelation { Unknown, Same, Different };
@@ -57,7 +58,7 @@ enum class NetRelation { Unknown, Same, Different };
 // 5 nm and at least 12.5 nm of parallel projection (units are half nm).
 inline bool centered_via0(const Rectangle& cut,const Rectangle* m1) {
     return m1 && m1->layer==31 && m1->right-m1->left<=80 &&
-        m1->left<=cut.left && m1->right>=cut.right &&
+        m1->left+7<=cut.left && m1->right-7>=cut.right &&
         std::abs((m1->left+m1->right)-(cut.left+cut.right))<=20 &&
         std::min(m1->top,cut.top)-std::max(m1->bottom,cut.bottom)>=25;
 }
@@ -68,7 +69,7 @@ inline bool track_conflict(const Rectangle& a,const Rectangle& b,
     int dx=std::max(a.left-b.right,b.left-a.right);
     int dy=std::max(a.bottom-b.top,b.bottom-a.top);
     if (a.layer==180) return dy<0 && dx<56; // leave a complete M0 cut
-    if (a.layer==179) return std::max(dx,dy)<74 && (std::min(dx,dy)<21 || dx*dx+dy*dy<52*52);
+    if (a.layer==179) return contact_conflict(dx,dy);
     if (a.layer==159 || (a.layer>=51 && a.layer<=54)) {
         int distance=(a.layer==51 && a.mask==b.mask) || a.layer==52 ? 188:100;
         auto square=[](const Rectangle& cut){return cut.right-cut.left==40 && cut.top-cut.bottom==40;};
@@ -96,7 +97,7 @@ inline bool track_conflict(const Rectangle& a,const Rectangle& b,
             if (dy>=range.first && dy<=range.second) return true;
     }
     if (a.mask==b.mask && (a.layer==31 || a.layer==32)) {
-        if ((a.layer==31 && dx<0 && dy<232) || (a.layer==32 && dy<0 && dx<232)) return true;
+        if ((a.layer==31 && dx<0 && dy<240) || (a.layer==32 && dy<0 && dx<232)) return true;
     }
     int gap=a.layer>=34 && a.layer<=35 ? 76:40;
     return dx<gap && dy<gap;

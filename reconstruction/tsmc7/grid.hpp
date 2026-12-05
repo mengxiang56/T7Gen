@@ -50,6 +50,10 @@ struct RailGateRuns {
         }
     }
 };
+// VC.S.1 / VC.S.1.1 in half-nanometre units, independent of net or mask.
+inline bool contact_conflict(int dx,int dy) {
+    return std::max(dx,dy)<74 && (std::min(dx,dy)<21 || dx*dx+dy*dy<52*52);
+}
 constexpr int pitch = 114, height = 480;
 inline int x(int column) { return pitch + column * (pitch / 2); }
 inline int width(const Placement& p) {

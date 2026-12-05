@@ -1,6 +1,7 @@
 #pragma once
 #include "../core.hpp"
 #include <chrono>
+#include <algorithm>
 #include <optional>
 namespace stdgen::n7 {
 struct Rectangle { int layer,mask,left,bottom,right,top; };
@@ -10,10 +11,13 @@ struct RowGeometry {
     std::vector<Rectangle> boxes;
     std::vector<Label> labels;
     std::vector<std::size_t> boundary_straps;
-    void box(int layer,int mask,int x1,int y1,int x2,int y2);
-    void text(int layer,const std::string& name,int x,int y,int type);
+    void box(int l,int m,int a,int b,int c,int d) {
+        boxes.push_back({l,m,std::min(a,c),std::min(b,d),std::max(a,c),std::max(b,d)});
+    }
+    void text(int l,const std::string& n,int x,int y,int t) {labels.push_back({l,t,x,y,n});}
 };
 inline void routing_owner(RowGeometry& g,const std::string& n) {g.owner=n;}
+bool native_metal_edges_ok(const RowGeometry&,int width,int rows);
 RowGeometry shape_pin_stems(const RowGeometry&,int width,int rows);
 bool pin_windows(const RowGeometry&,const Cell&,int width,int rows,std::string& failure);
 std::optional<RowGeometry> legalize_row_access(const RowGeometry&,int width,int rows,std::chrono::steady_clock::time_point deadline,unsigned seed);
