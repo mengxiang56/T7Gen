@@ -1,5 +1,6 @@
 #pragma once
 #include "grid.hpp"
+#include "row_rules.hpp"
 #include <array>
 #include <limits>
 #include <set>
@@ -51,11 +52,7 @@ inline ContactWindow contact_window(const std::vector<const NetRoute*>& routes,i
                 for (int prev=0;prev<8;++prev) if (cost[prev]!=inf) {
                     int old=prev/2;
                     bool changed=old!=state;
-                    int penalty=0;
-                    // A shortened stripe ending at a continuous MD has a
-                    // free end. Its one-site terminal run has no facing notch.
-                    if (changed && !(prev%2) && old!=3 && !(state==3 && old!=0)) ++penalty;
-                    if (changed && (old^state)==3 && old!=3 && state!=3) ++penalty;
+                    int penalty=md_step_errors(old,state,prev%2);
                     int to=2*state+int(!changed || old==3);
                     int val=cost[prev]+increment+int(changed)+weight*penalty;
                     if (val<next[to]) {next[to]=val;parent[i][to]=prev;}

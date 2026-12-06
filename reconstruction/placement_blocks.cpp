@@ -52,13 +52,14 @@ std::vector<std::vector<size_t>> components(const Cell& cell) {
     return groups;
 }
 
-Placement partial_placement(const Cell& cell, const std::vector<size_t>& group,const PlacementFeedback* feedback) {
+Placement partial_placement(const Cell& cell, const std::vector<size_t>& group,const Config& config,const PlacementFeedback* feedback,size_t index) {
     Cell part{cell.name, cell.pins, {}};
     for (auto i : group) {
         const auto& fet = cell.devices[i];
         part.devices.push_back(fet);
     }
-    return placement::solve_single_block(part, nullptr, &cell,feedback);
+    const bool check=feedback && config.rows>1 && config.technology=="tsmc7-h240-p57-svt";
+    return placement::solve_single_block(part,nullptr,&cell,feedback,false,check ? &config : nullptr,index);
 }
 
 std::vector<std::string> net_order(const Cell& cell) {
@@ -779,7 +780,7 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     std::vector<Placement> blocks;
     for (const auto& group : groups) {
         if (feedback) std::cout<<"local block "<<blocks.size()<<" devices="<<group.size()<<std::endl;
-        blocks.push_back(partial_placement(cell,group,feedback));
+        blocks.push_back(partial_placement(cell,group,config,feedback,blocks.size()));
     }
     const int usable = std::min(static_cast<int>(blocks.size()), config.rows);
     std::optional<Placement> result;

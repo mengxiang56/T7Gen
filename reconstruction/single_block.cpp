@@ -1,5 +1,8 @@
 #include "model_pool.hpp"
 #include "single_block.hpp"
+#include "tsmc7/block_contacts.hpp"
+#include "tsmc7/grid.hpp"
+#include <map>
 #include <algorithm>
 #include <set>
 #include <stdexcept>
@@ -181,9 +184,71 @@ void horizontal_length(z3::optimize& opt, const Cell& cell, const Ids& ids,
     opt.add(horizontal == total);
     opt.minimize(horizontal);
 }
+// Learn a local geometric nogood only for mandatory, unstrapped diffusion
+// pads. Preserve other alternatives (including MP) in the full check. A pad
+// also needs a reason to route: a separate gate, a port, or another MD pad.
+void exclude_dead_diffusions(z3::optimize& opt,const std::vector<Vars>& vars,const Ids& ids,
+                             const Cell& cell,int bound,std::vector<n7::DiffusionGroup> groups,
+                             std::chrono::steady_clock::time_point deadline) {
+    std::set<std::string> strapped,required(cell.pins.begin(),cell.pins.end());
+    for (const auto& f:cell.devices) {
+        required.insert(f.gate);
+        if (n7::local_short(f)) strapped.insert(f.gate);
+    }
+    groups.erase(std::remove_if(groups.begin(),groups.end(),[&](const auto& g) {
+        if (strapped.count(g.net) || g.sites.size()!=2) return true;
+        auto [c,t]=g.sites[0];
+        return g.sites[1]!=std::make_pair(c,t==2 ? 4 : 6) || (t!=2 && t!=8);
+    }),groups.end());
+    if (n7::block_contacts_feasible(groups,deadline)) return;
+    // Minimize the cut/MD witness, keeping coordinates in the block frame.
+    auto all=groups;
+    for (size_t i=0;i<groups.size();) {
+        auto subset=groups;
+        subset.erase(subset.begin()+i);
+        if (n7::block_contacts_feasible(subset,deadline)) ++i;
+        else groups=std::move(subset);
+    }
+    std::map<std::string,int> count;
+    for (const auto& g:groups) ++count[g.net];
+    for (const auto& [net,n]:count) if (n==1 && !required.count(net)) {
+        auto sole=std::find_if(groups.begin(),groups.end(),[&](const auto& g){return g.net==net;});
+        auto other=std::find_if(all.begin(),all.end(),[&](const auto& g){return g.net==net && g.sites!=sole->sites;});
+        if (other==all.end()) return;
+        groups.push_back(*other);
+    }
+    auto& ctx=opt.ctx();
+    std::map<std::tuple<bool,int,std::string>,expr> has_pad;
+    auto occupies=[&](bool upper,int col,const std::string& net) {
+        auto key=std::make_tuple(upper,col,net);
+        auto found=has_pad.find(key);
+        if (found!=has_pad.end()) return found->second;
+        z3::expr_vector choices(ctx);
+        for (const auto& a:vars) if (a.fet.pmos==upper && (a.fet.source==net || a.fet.drain==net)) {
+            choices.push_back(a.x==col && a.left==ids.at(net));
+            choices.push_back(a.x+2==col && a.right==ids.at(net));
+        }
+        return has_pad.emplace(key,z3::mk_or(choices)).first->second;
+    };
+    int first=groups.front().sites[0].first,last=first;
+    for (const auto& g:groups) {
+        first=std::min(first,g.sites[0].first);
+        last=std::max(last,g.sites[0].first);
+    }
+    for (int offset=0;offset+last-first<=bound+2;offset+=2) for (bool mirror:{false,true}) {
+        z3::expr_vector match(ctx);
+        for (const auto& g:groups) {
+            auto [c,t]=g.sites.front();
+            match.push_back(occupies(t==8,offset+(mirror ? last-c : c-first),g.net));
+        }
+        opt.add(!z3::mk_and(match));
+    }
+    std::cout<<"local MD/CM0 learned pads="<<groups.size()<<" span_columns="<<last-first<<std::endl;
 }
 
-Placement solve_single_block(const Cell& cell, ModelObserver observer, const Cell* whole_cell, const PlacementFeedback* feedback, bool enumerate) {
+}
+
+Placement solve_single_block(const Cell& cell, ModelObserver observer, const Cell* whole_cell, const PlacementFeedback* feedback, bool enumerate, const Config* block_config,size_t block_index) {
     if (cell.devices.empty()) throw std::runtime_error("no devices in "+cell.name);
     z3::context c;
     z3::optimize opt(c);
@@ -223,7 +288,7 @@ Placement solve_single_block(const Cell& cell, ModelObserver observer, const Cel
     remaining(opt,feedback);
     z3::expr_vector decisions(c);
     for (const auto& a:vars) { decisions.push_back(a.x); decisions.push_back(a.flip); }
-    return solve_pool(opt,decisions,enumerate ? feedback : nullptr,[&](const z3::model& model) {
+    auto read=[&](const z3::model& model) {
     Placement result{{},{},model.eval(width).get_numeral_int()};
     for (const auto& a : vars) {
         auto& row = a.fet.pmos ? result.p : result.n;
@@ -232,6 +297,19 @@ Placement solve_single_block(const Cell& cell, ModelObserver observer, const Cel
     for (auto* row : {&result.n,&result.p})
         std::sort(row->begin(),row->end(),[](const Placed& a,const Placed& b){return a.x<b.x;});
     return result;
+    };
+    if (!block_config) return solve_pool(opt,decisions,enumerate ? feedback : nullptr,read);
+    unsigned rejects=0;
+    std::vector<n7::DiffusionGroup> contacts;
+    PlacementFeedback local{feedback->deadline,[&](const Placement& p) {
+        contacts=n7::block_diffusions(netlist,p,*block_config);
+        if (n7::block_contacts_feasible(contacts,feedback->deadline)) return true;
+        std::cout<<"local MD/CM0 rejected block="<<block_index<<" candidate="<<++rejects
+                 <<" diffusion_groups="<<contacts.size()<<" columns="<<p.width<<std::endl;
+        return false;
+    }};
+    return solve_pool(opt,decisions,&local,read,[&](const Placement&) {
+        exclude_dead_diffusions(opt,vars,ids,netlist,bound,contacts,feedback->deadline);
     });
 }
 }

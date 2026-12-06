@@ -1,5 +1,6 @@
 #pragma once
 #include "physical_tracks.hpp"
+#include "row_rules.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <map>
@@ -248,7 +249,7 @@ inline CutPlan native_cuts(const std::vector<const NetRoute*>& routes,int width,
                 if (edge<228 && !(long_b && edge==171)) return false;
                 for (auto [other,count]:patterns) if (other.first==mask && other.second<c) {
                     int gap=c-other.second;
-                    if (gap<228 && !(long_b && count==2 && gap==171)) return false;
+                    if (!cm0_pair_ok(gap,long_b && count==2)) return false;
                 }
             }
             if (exposed && !cm0b_plan_ok(plan,width)) return false;

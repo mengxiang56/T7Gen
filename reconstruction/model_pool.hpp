@@ -19,7 +19,8 @@ inline void remaining(z3::optimize& opt, const PlacementFeedback* feedback) {
 // net bounds or the arbitrary slack in cell_width.
 template<class Read>
 Placement solve_pool(z3::optimize& opt,const z3::expr_vector& decisions,
-                     const PlacementFeedback* feedback,Read read) {
+                     const PlacementFeedback* feedback,Read read,
+                     const std::function<void(const Placement&)>& on_reject={}) {
     int last_width=-1,at_width=0;
     for (;;) {
         remaining(opt,feedback);
@@ -29,6 +30,7 @@ Placement solve_pool(z3::optimize& opt,const z3::expr_vector& decisions,
         auto model=opt.get_model();
         auto p=read(model);
         if (!feedback || feedback->try_route(p)) return p;
+        if (on_reject) on_reject(p);
         z3::expr_vector differences(opt.ctx());
         for (auto d:decisions) differences.push_back(d!=model.eval(d,true));
         opt.add(z3::mk_or(differences));

@@ -1,5 +1,6 @@
 #include "core.hpp"
 #include "tsmc7/channel.hpp"
+#include "tsmc7/block_contacts.hpp"
 #include "tsmc7/physical_tracks.hpp"
 #include "tsmc7/native_contacts.hpp"
 #include "tsmc7/sat_router.hpp"
@@ -1223,6 +1224,36 @@ static n7::SatGrid sat_grid(Tracks& grid,const std::vector<Job>& jobs,const Plac
             auto b=out.sites.at(j).point;
             bool same=a.z==0 || ((a.z==2 || a.z==4) && grid.geometry_conflict(a,{b.col,b.y/18,b.z},n7::NetRelation::Same));
             out.conflicts.push_back({i,int(j),1,int(same)});
+        }
+    }
+    return out;
+}
+// Use the same union of strapped MD terminals and their outer/inner landing
+// choices as the planned multirow router. A mixed MP/MD terminal may escape
+// through a PO component in another row, so it imposes no mandatory MD here.
+std::vector<n7::DiffusionGroup> n7::block_diffusions(const Cell& cell,const Placement& block,const Config& cfg) {
+    auto row=block;
+    row.plan_contacts=row.gate_strap_access=true;
+    Config one=cfg;
+    one.rows=1;
+    std::set<std::string> members,present,external(cell.pins.begin(),cell.pins.end());
+    for (auto band:{&row.n,&row.p}) for (const auto& d:*band) {
+        members.insert(d.fet.name);
+        present.insert({d.fet.gate,d.fet.source,d.fet.drain});
+    }
+    for (const auto& d:cell.devices) if (!members.count(d.name))
+        external.insert({d.gate,d.source,d.drain});
+    Cell local{cell.name,{},{}};
+    std::set_intersection(present.begin(),present.end(),external.begin(),external.end(),
+                          std::back_inserter(local.pins));
+    std::vector<DiffusionGroup> out;
+    for (const auto& job:build_jobs(local,row,one,false)) {
+        if (rail(job.name)) continue;
+        for (const auto& group:job.contacts) {
+            if (std::any_of(group.begin(),group.end(),[](Node n){return n.col%2;})) continue;
+            DiffusionGroup g{job.name,{}};
+            for (auto n:group) g.sites.emplace_back(n.col,n.track);
+            out.push_back(std::move(g));
         }
     }
     return out;
