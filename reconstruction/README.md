@@ -4,7 +4,7 @@ MGen 是 StdGen 的独立 C++ 重构，在 Linux x86-64 上独立生成标准单
 
 ## 运行
 
-MGen 单颗主路径默认使用 1,800 秒预算。在 H240 多行配置中，布局与 population 共用完整主预算，启用的 SAT 兜底单独计时。显式设置整数 `para.H240_SECONDS`（1–1,800）可指定更短的试验预算。外部 LVS、填充与 DRC 单独计时。
+MGen 单颗主路径默认使用 1,800 秒预算。在 H240 多行配置中，布局与 population 共用完整主预算，启用的 SAT 兜底单独计时。H240 多行可显式设置整数 `para.H240_SECONDS` 为 1–3,600，其他入口的上限为 1,800。外部 LVS、填充与 DRC 单独计时。
 
 H240 单行后端对超过 24 管的网表先尝试双排共享扩散与按网络布线。原库最大单元 DCCKBD24（124 管）在 600 秒预算内达到单行宽度下界并通过 LVS、布线和填充后 DRC。报告提供逐颗实测、失败结果、默认 GDS 和可复现的运行方式。[600 秒容量和宽度报告](results/tsmc7-scale600/report.md)
 
@@ -76,6 +76,8 @@ ls "$work"/*.gds2
 ### H240 多行限时 SAT 兜底
 
 在双行及以上、最高 M2 的 `population` 配置中，将 `para.H240_SAT_FALLBACK` 设为 `true` 可启用兜底。默认关闭。`H240_SAT_SECONDS` 是单次求解的墙钟上限（默认 180 秒），`H240_SAT_TOP_K` 是不同摆位数上限（默认 3）。主路径使用完整的 `H240_SECONDS`。每次候选调用从触发时起获得自己的 `H240_SAT_SECONDS`。种子批次提前调用 SAT 后，布局和 population 继续使用原有剩余主预算。主预算用尽时，已有候选仍可进入剩余的 Top-K 名额。日志的 `route_s` 记录主路径布线，`sat_s` 单列兜底耗时，`main_s` 与 `sat_s` 之和为搜索墙钟时间 `total_s`。启用后，先尝试原生布线与出图门禁，再将候选按剩余断网数、共栅列数和接点模式排序。SAT 运行需要可在 PATH 中调用的 Python 3.9+ 及 `z3-solver`。启用 `H240_LIBRARY_NEIGHBORS` 时，SAT 同时保护左右镜像的 M2 端距。
+
+自动多行 population 搜索可用环境变量 `STDGEN_SEARCH_CHECKPOINT` 指定本地保存目录。每个器件摆位保存 `devices.tsv`；每个接点模式和种子保存各网的连通状态、接点、分支和线段。再次用同一二进制、网表和目录运行时，布局求解会重新枚举；命中相同摆位、接点模式与种子的已完成失败尝试时读取布线结果，并跳过已判 UNSAT 的同一 SAT 候选。进行中的 Z3 求解和 population 代数从头计算。一次只允许一个进程写同一单元目录。
 
 可选的 `paths.h240LefKit` 指向 T7 工艺根目录，MGen 在归档 GDS 后使用原有导出器生成同名前缀的 LEF。固定底图复测可提供 `paths.h240FixedDevices`（每行依次为器件名、行号、左扩散列、左网、栅网、右网）及 `paths.h240FixedCpo`（每行一个半纳米整数矩形，依次为左、下、右、上）。输入须与 CDL 及固定宽度匹配，信号接点与布线由程序重新生成。[CMPE42D1 实测、命令和签核范围](results/h240-sat-bridge/stage3/README.md)
 

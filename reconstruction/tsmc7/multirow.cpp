@@ -1,6 +1,7 @@
 #include "physical_tracks.hpp"
 #include "native_contacts.hpp"
 #include "sat_router.hpp"
+#include "search_checkpoint.hpp"
 #include "gate_coloring.hpp"
 #include <fstream>
 #include <iostream>
@@ -288,6 +289,7 @@ void draw_routing(RowGeometry& g,const Placement& p,const Config& cfg,const std:
 void generate_native_rows(const Cell& cell,const Config& cfg) {
     if (cfg.rows>(std::numeric_limits<int>::max()-height)/height)
         throw std::runtime_error("requested routing grid exceeds supported cell size");
+    SearchCheckpoint checkpoint(cell,cfg);
     const auto start=Clock::now();
     PlacementFeedback feedback{start+std::chrono::seconds(cfg.seconds),{}};
     auto& deadline=feedback.deadline;
@@ -440,8 +442,16 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             auto route_start=Clock::now();
             std::cout<<"route-begin trial="<<trials<<" variant="<<variant<<std::endl;
             bool exhausted=false;
-            auto routes=route_whole(cell,p,cfg,seed+variant,std::min(deadline,Clock::now()+std::chrono::seconds(5)),
-                                    nullptr,cfg.sat_fallback?&exhausted:nullptr);
+            auto folder=checkpoint.layout(p);
+            auto record=checkpoint.attempt(folder,p,seed+variant);
+            std::vector<NetRoute> routes;
+            if (checkpoint.restore(record,routes,exhausted)) {
+                std::cout<<"checkpoint-population-hit trial="<<trials<<" variant="<<variant<<std::endl;
+            } else {
+                routes=route_whole(cell,p,cfg,seed+variant,std::min(deadline,Clock::now()+std::chrono::seconds(5)),
+                                   nullptr,cfg.sat_fallback?&exhausted:nullptr);
+                checkpoint.save(record,trials,variant,cell_width/2,routes,exhausted);
+            }
             auto remember=[&](int missed) {
                 if (!cfg.sat_fallback || routes.empty()) return;
                 std::string signature;
@@ -455,6 +465,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                     expanded.plan_contacts=true;
                 // Prefer the more compact fully routed trial before counting optional
                 // PO openings. Under a fixed width this preserves the prior ranking.
+                if (checkpoint.proved_unsat(checkpoint.sat_file(folder,expanded))) return;
                 Retry entry{std::move(expanded),signature,{missed,cell_width,-common,!p.plan_contacts},trials,variant,cross,occupied};
                 auto prior=std::find_if(shortlist.begin(),shortlist.end(),[&](auto& item){return item.key==signature;});
                 if (prior!=shortlist.end()) {
@@ -520,6 +531,8 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 result.detail="SAT result arrived after the attempt deadline";
             }
             const double elapsed=std::chrono::duration<double>(spent).count();
+            auto sat_record=checkpoint.sat_file(checkpoint.layout(item.p),item.p);
+            checkpoint.sat_result(sat_record,result.status==SatStatus::Unsat,int(result.status),elapsed,result.detail);
             std::cout<<"sat-result status="<<int(result.status)<<" seconds="<<elapsed<<" "<<result.detail<<std::endl;
             if (result.status==SatStatus::Sat &&
                 accept(item.p,routes,&result.rows,"sat-"+std::to_string(item.trial)+"-"+std::to_string(item.variant),

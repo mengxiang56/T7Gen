@@ -42,11 +42,12 @@ stdgen::Config load_config(const char* path) {
                      field(root, "paths", "outputPath", std::string{}),
                      integer("NUM_ROWS"), integer("GS_RELAX"), integer("VT"), integer("LG"),
                      integer("LEXT"), integer("CPP"), integer("TFIN"), integer("NPPN") == 1};
-    const auto seconds=field(root,"para","H240_SECONDS",nlohmann::json(c.max_generation_seconds));
-    if (!seconds.is_number_integer() || seconds<1 || seconds>c.max_generation_seconds)
-        throw std::runtime_error("H240_SECONDS outside 1..1800");
-    c.seconds=seconds.get<int>();
     c.technology = root.value("technology", std::string("asap7"));
+    const int limit=c.technology=="tsmc7-h240-p57-svt" && c.rows>1 ? 3600 : c.max_generation_seconds;
+    const auto seconds=field(root,"para","H240_SECONDS",nlohmann::json(c.max_generation_seconds));
+    if (!seconds.is_number_integer() || seconds<1 || seconds>limit)
+        throw std::runtime_error("H240_SECONDS outside 1.."+std::to_string(limit));
+    c.seconds=seconds.get<int>();
     if (c.technology=="tsmc7-h240-p57-svt")
         c.h240_lef_kit=field(root,"paths","h240LefKit",std::string{});
     if (c.rows>1 && c.technology=="tsmc7-h240-p57-svt") {
