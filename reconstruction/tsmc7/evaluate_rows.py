@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from catalog_settings import CatalogSettings, write_route
 import tempfile
 
 from check_fixture_result import check
@@ -33,7 +34,7 @@ def verify(work,pdk,cell,array):
         return
     fixture=work/'fixture'
     prepare(pdk,work/'single.gds',fixture)
-    shutil.copyfile(HERE/'route_fixture.tcl',fixture/'route_fixture.tcl')
+    write_route(fixture/'route_fixture.tcl')
     env={**os.environ,'N7_ROOT':str(pdk),'MGEN_FIXTURE':'1','MGEN_SITES':(fixture/'sites').read_text().strip()}
     with (fixture/'fixture.log').open('w') as log:
         subprocess.run(['innovus','-nowin','-batch','-files',HERE/'surround.tcl'],cwd=fixture,
@@ -46,7 +47,7 @@ def verify(work,pdk,cell,array):
     routed=work/'routed'
     configure(pdk/'rules/techfiles/Dummy_BEOL_Pegasus_7nm_001.13a',routed/'fill.pvl',fixture/'routed.def')
     with (routed/'fill.log').open('w') as log:
-        subprocess.run(['pegasus261','-mp','2','-mt','2','fill.pvl'],cwd=routed,env=env,
+        subprocess.run(CatalogSettings.load().fill_command(),cwd=routed,env=env,
                        stdout=log,stderr=subprocess.STDOUT,check=True)
     flatten(routed/'context.gds',work/'filled/context.gds',fill=routed/'BEOL.gds')
     if calibre(pdk,work/'filled',work/'filled-reports','context','MGEN_CONTEXT')>1:

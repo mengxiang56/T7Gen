@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 
+from catalog_settings import write_route
 from qualify_cell import MACRO, describe, verilog_identifier
 from library_placement_checks import TapFlanks, reserve_test_guards, guard_released_slots
 from replay_library_placement import release_requested_fillers
@@ -83,7 +84,8 @@ def prepare(source, out, frozen=()):
     geometry_reader=TapFlanks(source/'leaves.gds')
     for name in ('cell-library.lef', 'leaves.gds'):
         shutil.copyfile(source/name,out/name)
-    for name in ('qualification_eda.sh','route_fixture.tcl','tap_fixture.tcl','check_layout.py',
+    write_route(out/'route_fixture.tcl')
+    for name in ('qualification_eda.sh','tap_fixture.tcl','check_layout.py',
                  'boundary_abutment.tcl','library_integration.tcl'):
         shutil.copyfile(tools/name,out/name)
     marker='setDesignMode -process 7\n'

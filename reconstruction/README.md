@@ -12,6 +12,20 @@ H240 单行后端对超过 24 管的网表先尝试双排共享扩散与按网�
 
 默认工艺为 ASAP7。配置 `technology=tsmc7-h240-p57-svt` 可使用通用 SMT 布局、遗传布线与 TSMC7 绘图后端。该单行流程面向 H240/P57、两鳍 SVT，支持不连续的有源区、栅源漏本地短接，以及必要时的 M2 跨线。复杂单元仍须逐颗检查镜像拼接、布线和填充后的 GDS。[VG/VD 接点与镜像拼接的 19 颗大单元验证](results/tsmc7-vg/report.md) · [最小宽度优先、扩散共享及 16 颗单元回归](results/tsmc7-minwidth/report.md) · [此前的复杂单元 DRC 修正、回归和复现方法](results/tsmc7-routing/report.md) · [上一版逐规则报告](results/tsmc7-complex/report.md)。NAND3 和 AOI21 使用同一入口从原库网表生成。[285 nm 单元的 LVS、拼接、布线和填充后 DRC](results/tsmc7-285/report.md) · [342 nm 版对照](results/tsmc7-generic/report.md) · [历史 NAND2 专用模板的实测](results/tsmc7-nand2/report.md)
 
+### H240 正式全库邻居验收
+
+从项目根目录执行。输出目录放在宿主机和 EDA 容器同路径可见的共享盘上。第一次使用新目录。
+
+```bash
+bash reconstruction/tsmc7/run_h240_fixture.sh --full-library "$N7_ROOT" "$GDS" "$LEF" "$OUT"
+```
+
+只编排夹具可追加 `--plan-only`。随后用相同命令追加 `--resume` 继续，已完成三阶段测量的夹具自动跳过。一次输出只允许一个调度器。只调整并行夹具数可以续跑，每次执行的配置记在 `executions.jsonl`。更换输入或改变会影响版图和分批的配置时使用新目录。
+
+[正式运行配置](tsmc7/catalog_config.json) 统一设置每张图的用例数、并行夹具数、每张图的 Innovus 核数和 Pegasus 进程、线程数。每次运行把实际值、输入哈希和 PDK 路径写入 `$OUT/results/run.json`。夹具数量由单元和用例清单决定。主组、错位组和 tap 组均走正式回读，依次统计摆位、详细布线和显式 DM0 后的 Calibre 标记，按需执行去线、去 DUT、去端帽对照。全库结论查看 `coverage-1122.csv`、`final-attribution.csv`、`endcap-controls.csv` 和 `summary.json`。命令执行成功表示报告完成，逐型号通过情况见覆盖表。
+
+历史 `results/.../launch.py` 和单元专用运行脚本用于复现实验。重放受保护的历史入口可在其原命令前加 `H240_REPLAY_ARCHIVE=1`。下列基础工具用于单独检查或重放某一阶段。
+
 ### H240 单元 DRC 与引脚接入
 
 验证一对待交付的 GDS 和 LEF 时，从项目根目录运行以下入口。输出目录须为新目录。运行环境需要 H240 原库、KLayout Python、Innovus 和 Calibre。

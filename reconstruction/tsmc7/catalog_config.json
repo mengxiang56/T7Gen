@@ -1,0 +1,7 @@
+{
+  "cases_per_fixture": 128,
+  "fixture_workers": 6,
+  "innovus_cpus": 4,
+  "pegasus_processes": 2,
+  "pegasus_threads": 2
+}

@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import subprocess
+from catalog_settings import CatalogSettings
 
 from check_layout import check
 from configure_fixture_fill import configure
@@ -19,7 +20,7 @@ def run(kit, routed, output, previous):
     configure(kit/'rules/techfiles/Dummy_BEOL_Pegasus_7nm_001.13a', work/'fill.pvl',
               routed/'routed.def', m0_only=previous is not None, use_pr_boundary=True)
     with (work/'fill.log').open('wb') as log:
-        subprocess.run(['pegasus261', '-mp', '2', '-mt', '2', 'fill.pvl'], cwd=work,
+        subprocess.run(CatalogSettings.load().fill_command(), cwd=work,
                        stdout=log, stderr=subprocess.STDOUT, check=True)
     flatten(source, output/'context.gds', work/'BEOL.gds')
     return check(kit.resolve(), output.resolve(), (output/'checks').resolve(), 'context', 'MGEN_CONTEXT')

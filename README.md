@@ -2,6 +2,8 @@
 
 MGen 根据晶体管网表生成标准单元版图。生成器的 C++ 源码、构建配置和验证工具位于 [reconstruction](reconstruction/README.md)。历次实验的结论见 [MGen 交接记录](MGen-HANDOFF.md)。
 
+H240 新单元的全库邻居验收统一从 `run_h240_fixture.sh --full-library` 启动。[运行说明](reconstruction/README.md#h240-正式全库邻居验收) · [运行配置](reconstruction/tsmc7/catalog_config.json)
+
 ## 构建与试跑
 
 在 Linux 上准备 CMake 3.16 或以上版本、支持 C++17 的 GCC、含 PBDS 的 libstdc++ 和 Z3 开发包。历史基线使用 Z3 4.13.1，其他版本可能得到不同布局。在仓库根目录执行以下命令，输出保存在新建的临时目录中。

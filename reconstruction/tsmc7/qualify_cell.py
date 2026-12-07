@@ -13,6 +13,7 @@ from decimal import Decimal
 
 import klayout.db as db
 from prepare_trial import LIB
+from catalog_settings import CatalogSettings, write_route
 
 SRC = Path(__file__).resolve().parent
 MACRO = re.compile(r'^MACRO (\S+)\s*\n(.*?)^END \1[ \t]*$', re.M | re.S)
@@ -134,8 +135,9 @@ def generate(a):
             if layout.cell(dest) is not None: raise ValueError('master name collision '+dest)
             layout.create_cell(dest).copy_tree(ref.cell(key))
     layout.write(str(a.out/'leaves.gds'))
-    for file in ('surround.tcl','library_integration.tcl','route_fixture.tcl','tap_fixture.tcl','check_layout.py','qualification_eda.sh'):
+    for file in ('surround.tcl','library_integration.tcl','tap_fixture.tcl','check_layout.py','qualification_eda.sh'):
         shutil.copy(SRC/file,a.out/file)
+    write_route(a.out/'route_fixture.tcl')
     catalog = []
     for key,v in infos.items():
         state = 'selected' if key in selected or key in boundaries else 'uncovered'
@@ -311,7 +313,9 @@ if __name__=='__main__':
     p.add_argument('--all-neighbors',action='store_true')
     p.add_argument('--all-offsets',action='store_true')
     p.add_argument('--both-site-phases',action='store_true',help='exercise both horizontal site parities')
-    p.add_argument('--batch',type=int,default=64)
+    p.add_argument('--batch',type=int)
     args=p.parse_args()
+    if args.batch is None:
+        args.batch = CatalogSettings.load().cases_per_fixture if args.all_neighbors else 64
     if args.batch<1: p.error('batch must be positive')
     generate(args)

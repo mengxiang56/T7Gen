@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Run on a workstation with the H240 kit, Calibre, Innovus, Pegasus and Python KLayout.
 set -euo pipefail
+if [[ ${1:-} == --full-library ]]; then
+    shift
+    exec python3 "$(dirname "$0")/full_catalog.py" "$@"
+fi
 if [[ ${1:-} == --integrate-library ]]; then
+    echo "Replaying prepared integration fixtures. For a new full catalog use --full-library." >&2
     if (( $# < 4 )); then echo "Expected --integrate-library PDK_ROOT QUALIFIED_FIXTURES NEW_OUTPUT [--frozen JOB ...]" >&2; exit 2; fi
     src=$(cd "$(dirname "$0")" && pwd)
     export N7_ROOT=$(realpath "$2")
@@ -125,7 +130,7 @@ verify_pair() (
     fi
     drc "$N7_ROOT" . reports "$cell" --only single
     python3 "$src/prepare_routed_fixture.py" "$N7_ROOT" single.gds fixture --m2-spacing "$spacing"
-    cp "$src/route_fixture.tcl" fixture/
+    python3 "$src/catalog_settings.py" fixture/route_fixture.tcl
     export MGEN_FIXTURE=1
     export MGEN_SITES
     MGEN_SITES=$(cat fixture/sites)
@@ -143,7 +148,7 @@ verify_pair() (
     for stage in placed routed; do
         drc "$N7_ROOT" "$stage" "$stage-reports" MGEN_CONTEXT --only context --context-top MGEN_CONTEXT
     done
-    (cd routed && python3 "$src/configure_fixture_fill.py" "$N7_ROOT/rules/techfiles/Dummy_BEOL_Pegasus_7nm_001.13a" --routed-def ../fixture/routed.def && pegasus261 -mp 2 -mt 2 fill.pvl > fill.log 2>&1)
+    (cd routed && python3 "$src/configure_fixture_fill.py" "$N7_ROOT/rules/techfiles/Dummy_BEOL_Pegasus_7nm_001.13a" --routed-def ../fixture/routed.def && python3 "$src/catalog_settings.py" --run-fill > fill.log 2>&1)
     python3 "$prep" routed/context.gds filled/context.gds --fill routed/BEOL.gds
     drc "$N7_ROOT" filled filled-reports MGEN_CONTEXT --only context --context-top MGEN_CONTEXT
 )
