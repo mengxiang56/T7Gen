@@ -24,7 +24,7 @@ bash reconstruction/tsmc7/run_h240_fixture.sh --full-library "$N7_ROOT" "$GDS" "
 
 [正式运行配置](tsmc7/catalog_config.json) 统一设置每张图的用例数、并行夹具数、每张图的 Innovus 核数和 Pegasus 进程、线程数。每次运行把实际值、输入哈希和 PDK 路径写入 `$OUT/results/run.json`。夹具数量由单元和用例清单决定。主组、错位组和 tap 组均走正式回读，依次统计摆位、详细布线和显式 DM0 后的 Calibre 标记，按需执行去线、去 DUT、去端帽对照。全库结论查看 `coverage-1122.csv`、`final-attribution.csv`、`endcap-controls.csv` 和 `summary.json`。命令执行成功表示报告完成，逐型号通过情况见覆盖表。
 
-历史 `results/.../launch.py` 和单元专用运行脚本用于复现实验。重放受保护的历史入口可在其原命令前加 `H240_REPLAY_ARCHIVE=1`。下列基础工具用于单独检查或重放某一阶段。
+公共验收代码位于 `tsmc7/catalog_flow/`。历史版本的实验脚本可从 Git 历史查阅。
 
 ### H240 单元 DRC 与引脚接入
 

@@ -18,8 +18,7 @@ import tempfile
 from catalog_settings import CatalogSettings
 
 SRC = Path(__file__).resolve().parent
-WORKFLOWS = SRC.parent/'results/tsmc7-native-multirow'
-THREE_STAGE = WORKFLOWS/'cmpe42d1-auto-132003a-library'
+FLOW = SRC/'catalog_flow'
 
 
 def load_module(name, path):
@@ -31,9 +30,9 @@ def load_module(name, path):
 
 
 def bind(root, kit):
-    # These audited modules also support reproducing their archived experiments.
-    # Bind the current run before their measurement modules import any paths.
-    lib = load_module('launch', THREE_STAGE/'launch.py')
+    sys.path.insert(0, str(FLOW))
+    load_module('run', FLOW/'run.py')
+    lib = load_module('launch', FLOW/'launch.py')
     lib.HERE = lib.run.HERE = root
     lib.RAW = root/'raw'
     lib.ROOT = lib.run.ROOT = root/'fixtures'
@@ -59,7 +58,7 @@ def prepare(lib, gds, lef):
 
 def measure_all(lib, workers):
     lib.MASTER = (lib.run.PLAN/'top').read_text().strip()
-    analyze = load_module('catalog_measure', THREE_STAGE/'analyze.py')
+    analyze = load_module('catalog_measure', FLOW/'analyze.py')
     jobs = lib.jobs()
     if not jobs or len(set(jobs)) != len(jobs):
         raise ValueError('Expected unique qualification jobs')
@@ -79,8 +78,8 @@ def measure_all(lib, workers):
 
     with ThreadPoolExecutor(workers) as pool:
         list(pool.map(process, jobs))
-    load_module('catalog_collect', THREE_STAGE/'collect.py').collect()
-    controls = load_module('endcap_controls', WORKFLOWS/'fa1d2-m2-58/endcaps.py')
+    load_module('catalog_collect', FLOW/'collect.py').collect()
+    controls = load_module('endcap_controls', FLOW/'endcaps.py')
     from summarize import read
     from measure import write
     with ThreadPoolExecutor(workers) as pool:

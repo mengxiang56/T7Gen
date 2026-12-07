@@ -35,12 +35,6 @@ def write_route(path):
                     + source.read_text())
 
 
-def require_historical_replay():
-    if os.environ.get('H240_REPLAY_ARCHIVE') != '1':
-        raise SystemExit('Archived experiment. For new runs use run_h240_fixture.sh --full-library. '
-                         'To reproduce this historical run, set H240_REPLAY_ARCHIVE=1.')
-
-
 if __name__ == '__main__':
     import sys
     if sys.argv[1:] == ['--run-fill']:
