@@ -81,7 +81,7 @@ def run_count(rows, config, args, root, name):
         label=gds.name[len(name):-len('.gds2')].lstrip('.') or 'primary'
         result['candidates'].append(dict(file=str(gds.relative_to(root)), primary=gds.name==name+'.gds2',
                                          width_nm=w, height_nm=h, area_nm2=w*h, geometry=fingerprint(gds),
-                                         lvs='unverified', drc='unverified',**stats.get(label,{'fully_occupied':False} if native_run else {})))
+                                         lvs='unverified',**stats.get(label,{'fully_occupied':False} if native_run else {})))
     if status == 'finished' and not any(c['primary'] for c in result['candidates']):
         result['status'] = 'missing_primary'
     (directory / 'result.json').write_text(json.dumps(result, indent=2)+'\n')
@@ -98,42 +98,26 @@ def save_index(root,index):
     table=io.StringIO()
     writer=csv.writer(table,delimiter='\t',lineterminator='\n')
     writer.writerow(['rows','run','GDS','primary','width_nm','height_nm','area_nm2','geometry_sha256',
-                     'LVS','single_DRC','single_markers','array_DRC','router_markers','filled_geometry','evidence','occupied_rows','cross_row_signals','highest_metal','via_count'])
+                     'LVS','evidence','occupied_rows','cross_row_signals','highest_metal','via_count'])
     selected = io.StringIO()
     picks = csv.writer(selected, delimiter='\t', lineterminator='\n')
     picks.writerow(['rows', 'criterion', 'width_nm', 'height_nm', 'GDS', 'evidence'])
-    accepted = root/'accepted'
     for row in results:
         for label, eligible in (
             ('generated', row['candidates']),
-            ('LVS_correct', [c for c in row['candidates'] if c['lvs']=='correct']),
-            ('array_passed', [c for c in row['candidates'] if c['lvs']=='correct' and c['drc']=='passed'])):
+            ('LVS_correct', [c for c in row['candidates'] if c['lvs']=='correct'])):
             eligible=[c for c in eligible if c.get('fully_occupied',True)]
             if eligible:
-                chosen = min(eligible, key=lambda c:(c['width_nm'], not c['primary'], c['file']))
-                picks.writerow([row['rows'], label, chosen['width_nm'], chosen['height_nm'],
-                                chosen['file'], chosen.get('evidence','')])
-                if label=='array_passed':
-                    accepted.mkdir(exist_ok=True)
-                    output=accepted/f"{index['cell']}.r{row['rows']}.gds2"
-                    if output.exists() and not output.is_symlink():
-                        raise ValueError(f'unexpected file at verified output {output}')
-                    with tempfile.TemporaryDirectory(dir=accepted) as staging:
-                        link=Path(staging)/'layout'
-                        link.symlink_to(Path('..')/chosen['file'])
-                        link.replace(output)
-            elif label=='array_passed':
-                previous=accepted/f"{index['cell']}.r{row['rows']}.gds2"
-                if previous.is_symlink():
-                    previous.unlink()
+                chosen=min(eligible, key=lambda c:(c['width_nm'], not c['primary'], c['file']))
+                picks.writerow([row['rows'],label,chosen['width_nm'],chosen['height_nm'],
+                                chosen['file'],chosen.get('evidence','')])
         atomic(root/f"r{row['rows']}"/'result.json',json.dumps(row,indent=2)+'\n')
         if not row['candidates']:
-            writer.writerow([row['rows'],row['status']]+['']*17)
+            writer.writerow([row['rows'],row['status']]+['']*12)
         for c in row['candidates']:
             writer.writerow([row['rows'],row['status'],c['file'],c['primary'],c['width_nm'],c['height_nm'],
-                             c['area_nm2'],c['geometry'],c['lvs'],c.get('single_drc','unverified'),
-                             c.get('single_markers',''),c['drc'],c.get('router_drc',''),
-                             c.get('filled_geometry',''),c.get('evidence',''),*(c.get(k,'') for k in ('occupied_rows','cross_row_signals','highest_metal','via_count'))])
+                             c['area_nm2'],c['geometry'],c['lvs'],
+                             c.get('evidence',''),*(c.get(k,'') for k in ('occupied_rows','cross_row_signals','highest_metal','via_count'))])
     atomic(root/'selection.tsv',selected.getvalue())
     atomic(root/'candidates.tsv',table.getvalue())
     atomic(root/'index.json',json.dumps(index,indent=2)+'\n')

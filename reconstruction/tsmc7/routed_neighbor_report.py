@@ -80,11 +80,11 @@ def audit(label,original,routed,sources,out,limit=None):
             target.append((subset,c,seams[c['case']],gaps[c['case']]))
     by_job=defaultdict(list)
     for subset,c,seams,gaps in target:by_job[c['job']].append((subset,c,seams,gaps))
-    deck=json.loads((original/'checks/single/invocation.json').read_text())['original_sha256']
     jobrows=[];cases=[];traces=[];rule_rows=[]
     for j in (routed/'jobs').read_text().splitlines():
         if limit and j not in limit:continue
         job=routed/j
+        reference=json.loads((original/j/'placed/checks/context/invocation.json').read_text())
         print(j,flush=True)
         before=positions(job/'fixture.def');after=positions(job/'routed.def');old=positions(original/j/'fixture.def')
         verify_stream(job/'placed.gds',before);verify_stream(job/'routed.gds',after)
@@ -92,10 +92,9 @@ def audit(label,original,routed,sources,out,limit=None):
         for stage in ('placed','routed'):
             p=job/stage/'checks/context'
             run=json.loads((p/'invocation.json').read_text())
-            expected=json.loads((original/j/'placed/checks/context/invocation.json').read_text())['configured_sha256']
-            if run['configured_sha256']!=expected:raise ValueError('rule configuration changed '+j)
+            if run['configured_sha256']!=reference['configured_sha256']:raise ValueError('rule configuration changed '+j)
             if 'TOTAL DRC RuleChecks Executed:   7277' not in (p/'DRC.rep').read_text():raise ValueError('rule count '+j)
-            units,records[stage]=result(p,'MGEN_CONTEXT',deck)
+            units,records[stage]=result(p,'MGEN_CONTEXT',reference['original_sha256'])
             if units!=20000:raise ValueError('wrong marker units')
         pre,post=records['placed'],records['routed']
         added=post-pre;removed=pre-post

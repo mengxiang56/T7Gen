@@ -1,10 +1,10 @@
-"""Build an Innovus test fixture for a generated H240 cell, with its actual metal abstract."""
+"""Export the physical LEF abstract of a generated H240 cell."""
 import argparse
 from pathlib import Path
 import re
 import klayout.db as db
 from prepare_trial import LIB
-from library_abutment import colored_site_phases, orientations
+from library_abutment import colored_site_phases
 
 def rect(box, mask=None):
     prefix='' if mask is None else f'MASK {mask} '
@@ -104,7 +104,7 @@ def edge_types(layout, cell, bounds):
     return hints
 
 
-def prepare(kit, target, output, m2_spacing='default', abstract_only=False, cdl=None):
+def prepare(kit, target, output, m2_spacing='default', cdl=None):
     lib=kit/'standard_cells'/LIB
     leaves=db.Layout()
     leaves.read(str(target))
@@ -115,7 +115,6 @@ def prepare(kit, target, output, m2_spacing='default', abstract_only=False, cdl=
     sites,remainder=divmod(bounds.width(),114)
     rows, residual = divmod(bounds.height(), 480)
     if remainder or residual or rows < 1 or bounds.left or bounds.bottom: raise ValueError('unexpected H240 footprint')
-    pattern=rf'^MACRO {name}\n.*?^END {name}$'
     directions=logical_interface(lib,name,cdl)
     # The fixture's H240 M2 track pattern is MASK 2 at 20 + 80k nm
     # and MASK 1 at 60 + 80k nm. An integral row translation preserves it.
@@ -254,62 +253,12 @@ def prepare(kit, target, output, m2_spacing='default', abstract_only=False, cdl=
     if rows>=2 and isolated_body_port_model(target)=='library-supplies':
         from separate_power import entries, verify_abstract
         verify_abstract(macro,entries(leaves,cell))
-    period,parities=colored_site_phases(macro)
-    if not parities: raise ValueError(f'{name}: no common coloured M1/M3 site phase')
-    output.mkdir(exist_ok=True,parents=True)
-    if abstract_only:
-        (output/'generated-macro.lef').write_text(macro+'\n')
-        return
-    lef=next(lib.glob('**/lef/*/lef/*svt.lef')).read_text()
-    (output/'cell-library.lef').write_text(re.sub(pattern,lambda m:macro,lef,flags=re.M|re.S))
+    _, parities = colored_site_phases(macro)
+    if not parities:
+        raise ValueError(f'{name}: no common coloured M1/M3 site phase')
+    output.mkdir(exist_ok=True, parents=True)
     (output/'generated-macro.lef').write_text(macro+'\n')
-    ref=db.Layout()
-    ref.read(str(next(lib.glob('**/gds/*/*.gds'))))
-    for master in ref.each_cell():
-        if master.name.startswith(('TAPCELL','BOUNDARY','FILL')) and master.name.endswith('BWP240H8P57PDSVT'):
-            leaves.create_cell(master.name).copy_tree(master)
-    leaves.write(str(output/'leaves.gds'))
-    directions=dict(re.findall(r'^    PIN (\w+)\n(?:(?!^    END ).)*?^        DIRECTION (\w+) ;',macro,re.M|re.S))
-    inputs=[pin for pin in pin_boxes if directions.get(pin)=='INPUT']
-    outputs=[pin for pin in pin_boxes if directions.get(pin)=='OUTPUT']
-    signals={pin for pin,direction in directions.items() if direction in ('INPUT','OUTPUT')}
-    if not inputs or not outputs or set(pin_boxes)!=signals:
-        raise ValueError('fixture needs a generated access shape for every library input and output')
-    # Give each output of each DUT its own load, including multi-output cells.
-    buses=[]
-    for j in range(len(outputs)):
-        bus='Z' if len(outputs)==1 else f'dut_out_{j}'
-        while bus in inputs or bus in buses:
-            bus+='_out'
-        buses.append(bus)
-    ports=[f'input {k}' for k in inputs]+[f'output [29:0] {bus}' for bus in buses]
-    verilog=['module MGEN_CONTEXT('+', '.join(ports)+');']
-    for i in range(30):
-        pins=[f'.{k}({k})' for k in inputs]+[f'.{k}({bus}[{i}])' for k,bus in zip(outputs,buses)]
-        verilog.append(f'{name} dut_{i} ('+', '.join(pins)+');')
-    (output/'probe.v').write_text('\n'.join(verilog+['endmodule','']))
-    if len(outputs)>1:
-        # Order loads above and below their driver columns instead of
-        # interleaving unrelated buses along one edge of the fixture.
-        groups={}
-        for j,pin in enumerate(outputs):
-            boxes=pin_boxes[pin][1]
-            cx=sum(box.center().x for _,box in boxes)/len(boxes)
-            for i in range(30):
-                row,col=divmod(i,6)
-                side='BOTTOM' if row<2 else 'TOP'
-                groups.setdefault((col,side),[]).append((bounds.width()-cx if col%2 else cx,f'{buses[j]}[{i}]'))
-        entries=[' '.join((str(col),side,*(pin for _,pin in sorted(group)))) for (col,side),group in groups.items()]
-        (output/'output-groups').write_text('\n'.join(entries)+'\n')
-    else:
-        (output/'output-groups').unlink(missing_ok=True)
-    sym=re.search(r'\bSYMMETRY ([^;]+);',macro)
-    (output/'placement-policy.tcl').write_text(
-        'set dut_orientations {'+' '.join(orientations(sym[1].split() if sym else []))+'}\n'
-        +f'set dut_x_period {period}\n'
-        +'set dut_x_parities {'+' '.join(map(str,sorted(parities)))+'}\n')
-    (output/'row-count').write_text(str(rows)+'\n')
-    (output/'sites').write_text(str(sites)+'\n')
+
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
@@ -317,6 +266,6 @@ if __name__=='__main__':
     parser.add_argument('--m2-spacing',choices=['default','exact','ends','0.060','0.140'],default='default',
                         help='default reserves space for external via pads; exact uses physical metal and via shapes')
     parser.add_argument('--cdl',type=Path)
-    parser.add_argument('--abstract-only',action='store_true')
+    parser.add_argument('--abstract-only',action='store_true', help=argparse.SUPPRESS)
     args=parser.parse_args()
-    prepare(args.kit,args.target,args.output,args.m2_spacing,args.abstract_only,args.cdl)
+    prepare(args.kit,args.target,args.output,args.m2_spacing,args.cdl)

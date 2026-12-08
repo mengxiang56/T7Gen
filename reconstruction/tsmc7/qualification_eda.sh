@@ -4,7 +4,6 @@ set -eu
 work=$PWD
 case "$1" in
     innovus)
-        export MGEN_FIXTURE=1 MGEN_SITES=1
         while read -r job; do
             (cd "$job"
              if [[ -e placed.gds || -e routed.gds ]]; then echo "Output already exists in $job, use a fresh job directory"; exit 2; fi
@@ -43,12 +42,11 @@ PYTHON
         ;;
     calibre)
         check() {
-            python3 check_layout.py "$N7_ROOT" "$1" "$1/checks" "$2" --only "$3" --context-top "$2" || test $? = 1
+            python3 check_layout.py "$N7_ROOT" "$1" "$1/checks" MGEN_CONTEXT --only context || test $? = 1
         }
-        check . "$(cat top)" single
         while read -r job; do
-            check "$job/placed" MGEN_CONTEXT context
-            if [[ $job == access-* ]]; then check "$job/routed" MGEN_CONTEXT context; fi
+            check "$job/placed"
+            if [[ $job == access-* ]]; then check "$job/routed"; fi
         done < "${2:-jobs}"
         ;;
     *) exit 2 ;;

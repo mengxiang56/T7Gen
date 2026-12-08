@@ -1,19 +1,5 @@
 setPinAssignMode -pinEditInBatch true
-if {[file exists output-groups]} {
-    set inputs [dbGet [dbGet top.terms.direction input -p].name]
-    editPin -pin $inputs -layer M3 -side TOP -spreadType RANGE -start [list 1.14 $core_height] -end [list 4.5 $core_height] -fixOverlap 1
-    set fp [open output-groups r]
-    while {[gets $fp line]>=0} {
-        lassign $line col side
-        set x0 [expr {0.057*($first_site+$col*$dut_sites)+0.088}]
-        set x1 [expr {0.057*($first_site+($col+1)*$dut_sites)-0.088}]
-        set y [expr {$side eq "TOP" ? $core_height : 0.0}]
-        editPin -pin [lrange $line 2 end] -layer M3 -side $side -spreadType RANGE -start [list $x0 $y] -end [list $x1 $y] -fixOverlap 1
-    }
-    close $fp
-} else {
-    editPin -pin [dbGet top.terms.name] -layer M3 -side TOP -spreadType RANGE -start [list 1.14 $core_height] -end [list [expr {[dbGet top.fplan.coreBox_urx]-1.14}] $core_height] -fixOverlap 1
-}
+editPin -pin [dbGet top.terms.name] -layer M3 -side TOP -spreadType RANGE -start [list 1.14 $core_height] -end [list [expr {[dbGet top.fplan.coreBox_urx]-1.14}] $core_height] -fixOverlap 1
 setPinAssignMode -pinEditInBatch false
 setNanoRouteMode -dbProcessNode N7
 setNanoRouteMode -routeBottomRoutingLayer 2

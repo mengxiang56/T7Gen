@@ -1,4 +1,4 @@
-"""Run an N7 standard-cell or array check with Calibre on PATH."""
+"""Run Calibre LVS or context DRC with the N7 deck."""
 import argparse
 import hashlib
 import json
@@ -19,6 +19,8 @@ def change(text, old, new):
 
 
 def check(pdk, inputs, output, check_name, top, port_model="physical"):
+    if check_name not in ('lvs', 'context'):
+        raise ValueError(f'unsupported Calibre check: {check_name}')
     lvs = check_name == "lvs"
     kind = "lvs" if lvs else "drc"
     source = pdk / DECK_ROOT / (kind + "_online") / STACK
@@ -89,19 +91,12 @@ if __name__ == '__main__':
     for arg in ['pdk','inputs','output']:
         p.add_argument(arg,type=Path)
     p.add_argument('top')
-    p.add_argument('--only', choices=['lvs','single','mirror','context'])
-    p.add_argument('--context-top',default='NAND2_CONTEXT')
+    p.add_argument('--only', choices=['lvs','context'], required=True)
+    p.add_argument('--context-top',default='MGEN_CONTEXT')
     p.add_argument('--lvs-port-model', choices=['physical','physical-no-joins','body','library-supplies'],default='physical',
                    help='explicit isolated-macro port assumption; physical disables named joins')
     a=p.parse_args()
     if a.lvs_port_model!='physical' and a.only!='lvs':
         p.error('named supply ports apply only to isolated LVS')
-    jobs = [('lvs',a.top),('single',a.top),('mirror','MIRROR_PAIR')]
-    if a.only == 'context':
-        jobs = [('context',a.context_top)]
-    status=0
-    for kind,top in jobs:
-        if a.only and a.only != kind:
-            continue
-        status=max(status,check(a.pdk.resolve(),a.inputs.resolve(),a.output.resolve(),kind,top,a.lvs_port_model))
-    raise SystemExit(status)
+    top = a.context_top if a.only == 'context' else a.top
+    raise SystemExit(check(a.pdk.resolve(), a.inputs.resolve(), a.output.resolve(), a.only, top, a.lvs_port_model))

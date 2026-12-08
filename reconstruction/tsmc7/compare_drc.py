@@ -1,8 +1,5 @@
 """Compare Calibre ASCII markers from the N7 control and MGen on the same grid."""
-import argparse
 from collections import Counter, defaultdict
-import json
-from pathlib import Path
 import re
 import klayout.db as db
 
@@ -61,12 +58,3 @@ def compare(reference, generated, case):
         if roi is not None:
             table[rule].update(reference_seam=seam_count(left,roi),generated_seam=seam_count(right,roi))
     return table
-
-
-if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('results',type=Path)
-    a=p.parse_args()
-    table={case:compare(a.results/'reference'/case,a.results/'generated'/case,case)
-           for case in ['single','mirror','context']}
-    (a.results/'drc-markers.json').write_text(json.dumps(table,indent=2)+'\n')

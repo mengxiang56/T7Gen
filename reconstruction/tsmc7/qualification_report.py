@@ -13,8 +13,6 @@ from fixture_drc_input import flatten
 from qualify_cell import table
 from surround import ORIENT, read_def
 
-ROUTE_COMPLETION = {'M1.A.1', 'H240.M1.EN.1'}
-
 
 def result(path, top, original_deck):
     run=json.loads((path/'invocation.json').read_text())
@@ -98,27 +96,14 @@ def facing_m1(layout,inst,gap,scale,upper):
 
 def report(work,manifest):
     name=manifest['target']
-    single_path=work/'checks/single'
-    original_deck=json.loads((single_path/'invocation.json').read_text())['original_sha256']
-    units,single=result(single_path,name,original_deck)
-    if units%2000: raise ValueError('unsupported result grid')
-    scale=units//2000
-    traces=[]
+    first = work/manifest['cases'][0]['job']/'placed/checks/context'
+    original_deck = json.loads((first/'invocation.json').read_text())['original_sha256']
+    units, _ = result(first, 'MGEN_CONTEXT', original_deck)
+    if units % 2000:
+        raise ValueError('unsupported result grid')
+    scale = units // 2000
     coverage=[]
     differences=[]
-    single_rows=[]
-    for (rule,shape),n in sorted(single.items()):
-        action='review applicability'
-        if rule==VOLTAGE_NOTICE: action='deck advisory'
-        if rule=='H240.FB.EN.7': action='cell-level boundary rule; review original cell-level acceptance conditions'
-        if rule in ROUTE_COMPLETION: action='check routed geometry at this location'
-        single_rows.append(dict(rule=rule,bbox=str(bbox(shape)),count=n,action=action))
-    table(work/'single-markers.csv',single_rows,['rule','bbox','count','action'])
-    by_rule=Counter()
-    for item in single_rows:
-        by_rule[item['rule'],item['action']]+=item['count']
-    table(work/'single-rules.csv',[dict(rule=r,count=n,action=a) for (r,a),n in sorted(by_rule.items())],
-          ['rule','count','action'])
     cache={}
     seam_rows=[]
     gaps=[]
@@ -263,22 +248,8 @@ def report(work,manifest):
                            '+ ROUTED' in net[1] and 'Found no problems or warnings.' in (job/'connectivity.rpt').read_text())
             router_counts=re.findall(r'#Total number of DRC violations =\s*(\d+)',(job/'fixture.log').read_text())
             router_drc=int(router_counts[-1]) if router_counts else None
-            _,_,x,y,o,w,h=inst
-            rot=db.Trans(ORIENT[o])
-            bb=rot.trans(db.Box(0,0,w*scale,h*scale))
-            transform=db.Trans(ORIENT[o],x*scale-bb.left,y*scale-bb.bottom)
-            pending=False
-            for (rule,shape),n in single.items():
-                if rule not in ROUTE_COMPLETION: continue
-                box=transform.trans(bbox(shape))
-                # A changed but still overlapping result requires manual inspection.
-                before=sum(v for (r,s),v in placed.items() if r==rule and bbox(s).touches(box))
-                overlaps=sum(v for (r,s),v in routed.items() if r==rule and bbox(s).touches(box))
-                pending |= bool(overlaps)
-                traces.append(dict(job=label,pin=pin,rule=rule,single_box=str(bbox(shape)),routed_box=str(box),
-                                   overlapping_placed_markers=before,overlapping_routed_markers=overlaps))
             row.update(connectivity=connected,router_drc=router_drc,added_markers=sum(added.values()),
-                       status='open' if not connected else 'router DRC failure' if router_drc else 'review' if (added or pending or router_drc!=0 or pin in manifest.get('multiport',[])) else 'passed tested access')
+                       status='open' if not connected else 'router DRC failure' if router_drc else 'review' if (added or router_drc!=0 or pin in manifest.get('multiport',[])) else 'passed tested access')
         if violations: row['status']='uncovered: placement violation'
         if not ok: row['status']='uncovered: DEF mismatch'
         if case['pin']:
@@ -294,7 +265,6 @@ def report(work,manifest):
     table(work/'confirmed-gaps.csv',gaps,['case','rule','marker_box','gap_nm','metal_edges'])
     table(work/'coverage.csv',coverage,list(coverage[0]))
     table(work/'seams.csv',seam_rows,['case','a','b','segment','def_match','placement_violators','rule_hits'])
-    table(work/'pin-rechecks.csv',traces,['job','pin','rule','single_box','routed_box','overlapping_placed_markers','overlapping_routed_markers'])
     table(work/'route-additions.csv',differences,['job','rule','bbox','count'])
     with (work/'neighbors.csv').open() as f:
         catalog=list(csv.DictReader(f))
@@ -305,7 +275,7 @@ def report(work,manifest):
         item.update(executed=len(observed),def_match=sum(r['def_match'] for r in observed),
                     placement_without_reported_case_violation=sum(r['def_match'] and not r['placement_violators'] for r in observed))
     if catalog: table(work/'neighbor-coverage.csv',catalog,list(catalog[0]))
-    summary=dict(target=name,marker_units_per_um=units,single_raw=sum(single.values()),single_rules=len({r for r,_ in single}),
+    summary=dict(target=name,marker_units_per_um=units,
                  jobs=len(cache),case_status=dict(Counter(row['status'] for row in coverage)),
                  coverage_scope='Only listed placements. Marker bbox intersection is triage; it does not prove causality.',
                  uncovered=['unselected neighbors (neighbors.csv)','unlisted orientations, mask/site phases and offsets',
@@ -313,9 +283,7 @@ def report(work,manifest):
                  'unlisted pin environments and special multiple-port semantics unless independently verified'])
     placement=[r for r in coverage if r['kind']!='pin']
     access=[r for r in coverage if r['kind']=='pin']
-    summary.update(single_advisory=sum(n for (r,_),n in single.items() if r==VOLTAGE_NOTICE),
-                   standalone='review' if any(r!=VOLTAGE_NOTICE for r,_ in single) else 'passed',
-                   abutment='failed' if any(r['status']=='confirmed M1 seam violation' for r in placement) else 'limited to exercised cases',
+    summary.update(abutment='failed' if any(r['status']=='confirmed M1 seam violation' for r in placement) else 'limited to exercised cases',
                    abutment_status=dict(Counter(r['status'] for r in placement)),
                    pin_status=dict(Counter(r['status'] for r in access)),
                    valid_pin_connections=sum(r['connectivity'] and r['def_match'] and not r['placement_violators'] for r in access),
@@ -325,7 +293,7 @@ def report(work,manifest):
         summary['verdict']='partial'
     elif gaps or any(r['status'] in ('open','router DRC failure') for r in access):
         summary['verdict']='failed'
-    elif (summary['standalone']=='passed' and placement and all(r['def_match'] and not r['placement_violators'] for r in placement)
+    elif (placement and all(r['def_match'] and not r['placement_violators'] for r in placement)
           and all(not cache[c['job']][0] for c in manifest['cases'] if not c['pin'])
           and access and all(r['status']=='passed tested access' for r in access)):
         summary['verdict']='passed tested scope'

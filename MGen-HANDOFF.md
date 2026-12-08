@@ -1,8 +1,8 @@
 # MGen 项目交接 · 2026-12-01
 
-## H240 单元 DRC 验证入口 · 2026-12-02
+## MDRC 与历史实验
 
-交付 GDS 和 LEF 可按单体 DRC、无接线的邻居拼接、逐信号脚接入进行检查。BUFFD6 试点的 3 处 M1 接缝违规均已独立复现，具体摆法、间距和未覆盖范围见[试点结果](reconstruction/results/tsmc7-qualification/BUFFD6/report.md)。下文涉及 6×5 多实例接线的记录对应历史实验，可用 `--legacy-array` 复现。[入口说明](reconstruction/README.md#h240-单元-drc-与引脚接入)
+当前验收使用 MDRC。下文是按当时流程记录的历史实验，包含已经停用的单体 DRC 和 6×5 阵列。查询某颗单元的 MDRC 结论时，以该次运行的输入、覆盖表和最终报告为准。[MDRC 运行说明](reconstruction/README.md#h240-正式全库邻居验收)
 
 BUFFD6 已完成 1,122 个原库邻居的实际接触检查。878 个 master 出现确认的 M1 接缝间距违规，98 个有局部标记待归因，146 个通过已测接缝筛查。全库表区分实际型号、无效摆位、未测朝向与偏移。[全库覆盖和原始数据](reconstruction/results/tsmc7-qualification/BUFFD6/full-library/report.md)
 
@@ -100,17 +100,9 @@ ls "$work/n7/BUFFD6BWP240H8P57PDSVT.gds2"
 
 本次安装版 SHA-256 为 `cb7bad1cf244024fa43c50383d3e67753433c954bec8dda731280f014601b7ee`。此基线下，BUFFD6 清单共 336 项，ND2D6 共 2 项。忽略 GDS 时间戳后，两颗安装版的全部候选均与计时版一致。[运行复核与主图哈希](reconstruction/results/tsmc7-vg/release-replay.tsv)
 
-完整物理验证需要带有 TSMC7 PDK、Calibre、Innovus、Pegasus 和 Python KLayout 的环境。主机 PDK 入口是 `/home/mengxiang/7nm`，此前本地 EDA 容器为 `eda-vm-eda-1`，容器内 PDK 在 `/mnt/raid5/edacontainer/mnt/pdk/TSMC/7nm`。在能访问项目和 EDA 工具的环境中，将 `N7_ROOT` 设为该环境实际可见的 PDK 根目录，再运行：
+完整物理验证需要带有 TSMC7 PDK、Calibre、Innovus、Pegasus 和 Python KLayout 的环境。主机 PDK 入口是 `/home/mengxiang/7nm`，此前本地 EDA 容器为 `eda-vm-eda-1`，容器内 PDK 在 `/mnt/raid5/edacontainer/mnt/pdk/TSMC/7nm`。
 
-```bash
-lib=tcbn07_bwph240l8p57pd_base_svt_120a
-spi="$N7_ROOT/standard_cells/$lib/0F45001_20191218/TSMCHOME/digital/Back_End/spice/$lib/$lib.spi"
-run_parent=$(mktemp -d)
-STDGEN_SEED=1 bash reconstruction/tsmc7/run_h240_fixture.sh --legacy-array \
-  "$N7_ROOT" "$spi" BUFFD6BWP240H8P57PDSVT "$run_parent/verified"
-```
-
-验收采用 6 列 × 5 行镜像阵列，含真实 filler、tap、endcap。检查单体 LVS、普通信号连通、详细布线器 DRC、Pegasus M1–M4 填充后的 7,277 项 Calibre 检查，以及站点与电源抽象。通过时 `accepted-profile`、GDS、LEF 和 `result.json` 对应同一候选。最终几何计数只扣除报告中的全局核电压设置提示。常规入口会在详细布线失败时提前淘汰候选；本轮诊断还对部分失败候选继续做了填充后 DRC。[验证入口](reconstruction/tsmc7/run_h240_fixture.sh) · [通过判据](reconstruction/tsmc7/check_fixture_result.py)
+当时采用 6 列 × 5 行镜像阵列，含真实 filler、tap、endcap。检查单体 LVS、普通信号连通、详细布线器 DRC、Pegasus M1–M4 填充后的 7,277 项 Calibre 检查，以及站点与电源抽象。通过时 `accepted-profile`、GDS、LEF 和 `result.json` 对应同一候选。最终几何计数只扣除报告中的全局核电压设置提示。常规入口会在详细布线失败时提前淘汰候选；本轮诊断还对部分失败候选继续做了填充后 DRC。
 
 ## 从哪里继续
 

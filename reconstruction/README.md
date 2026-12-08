@@ -28,7 +28,7 @@ bash reconstruction/tsmc7/run_h240_fixture.sh --full-library "$N7_ROOT" "$GDS" "
 
 公共验收代码位于 `tsmc7/catalog_flow/`。历史版本的实验脚本可从 Git 历史查阅。
 
-### H240 单元 DRC 与引脚接入
+### H240 局部邻接与引脚诊断
 
 验证一对待交付的 GDS 和 LEF 时，从项目根目录运行以下入口。输出目录须为新目录。运行环境需要 H240 原库、KLayout Python、Innovus 和 Calibre。
 
@@ -36,7 +36,7 @@ bash reconstruction/tsmc7/run_h240_fixture.sh --full-library "$N7_ROOT" "$GDS" "
 bash reconstruction/tsmc7/run_h240_fixture.sh --qualify "$N7_ROOT" "$GDS" "$LEF" "$OUT"
 ```
 
-入口从 LEF 读取边界和信号引脚，核对 GDS 工艺网格、边界和顶层名。先测裸单元，再生成无信号布线的拼接场景，最后对每个信号脚分别生成只有一个目标引脚接线的设计。默认选自身、同名原库单元（若存在）、可找到的同高奇宽和偶宽逻辑邻居、FILL2 与 TAPCELL。用可重复的 `--neighbor NAME` 指定原库邻居，`--pin-neighbor NAME` 指定接入环境。`--peer GDS LEF` 加入另一颗生成单元。`--all-neighbors` 展开 core、bcore、bcoreExt 及边界邻居。双行单元按 LEF 电源轨选行，并核对 DEF 站点。边界使用 addEndCap 实际生成的实例，在切行处测试凹角、凸角和边缘。`--all-offsets` 枚举竖直相邻时有正长度重叠的所有整站点横向偏移，`--both-site-phases` 增加起始站点的两种奇偶相位。仍须查看最终合法性和实际接缝覆盖。
+入口从 LEF 读取边界和信号引脚，核对 GDS 工艺网格、边界和顶层名。生成无信号布线的拼接场景，并对每个信号脚分别生成只有一个目标引脚接线的设计。DRC 在组装后的场景上执行。默认选自身、同名原库单元（若存在）、可找到的同高奇宽和偶宽逻辑邻居、FILL2 与 TAPCELL。用可重复的 `--neighbor NAME` 指定原库邻居，`--pin-neighbor NAME` 指定接入环境。`--peer GDS LEF` 加入另一颗生成单元。`--all-neighbors` 展开 core、bcore、bcoreExt 及边界邻居。双行单元按 LEF 电源轨选行，并核对 DEF 站点。边界使用 addEndCap 实际生成的实例，在切行处测试凹角、凸角和边缘。`--all-offsets` 枚举竖直相邻时有正长度重叠的所有整站点横向偏移，`--both-site-phases` 增加起始站点的两种奇偶相位。仍须查看最终合法性和实际接缝覆盖。
 
 `--cases FILE` 可增加指定混合邻居和角接场景。JSON 为数组，每项给出 `label` 和 `cells`。每个实例的四个字段依次是 master（目标用 `@target`）、相对 x 站点、相对 y 行、是否左右镜像。原库 master 须已选入。用 `--placement-case ID --batch 1` 可将个别摆位单独复测，保留同样的邻居选项，并从覆盖表核对重新摆位的朝向与奇偶相位。
 
@@ -52,8 +52,6 @@ bash reconstruction/tsmc7/run_h240_fixture.sh --integrate-library "$N7_ROOT" "$Q
 
 一站点空位用 H240 原库的常规 FILL1 候选和 FILL1NOBCM 替换表选型。生成器在已识别的注入边和目标有源区之间预留两站点 FILL2，导入摆位时也保护可能合并成较大 filler 的连续空位。最终 DEF 的实际 tap 和相邻图形须通过复核。布线后按 prBoundary 执行 Pegasus 填充，开启 DM0。Calibre 分别检查 H240.OD.S.1.10 和 H240.OD.S.29，逐夹具的 `library-integration.json` 同时记录全图其他规则、实际 filler、tap、未落位探针和布线连通。退出码 0 为本夹具范围通过，1 为物理检查失败，3 为覆盖不足。各阶段实际产物须完整。已有信号计划和针对环境修正的 DEF 可用 `replay_library_placement.py` 生成新输入。其 `--od-check` 可根据同图 Calibre 的两条 OD 规则定位空档、复核两端实际 OD，在已验证的等宽 filler 组合中重排；`--tap-report` 可处理与测试 tap 相邻的冗余自动 tap。每次修改都须重新执行布线、填充和全规则检查。用本次归档原位重跑的方法见[BUFFD6 正式集成验证](results/tsmc7-qualification/BUFFD6/integrated-library/report.md)。
 
-以网表和原库单元名调用旧入口时，默认生成主候选、提取单元 LEF 并经过上述三项检查。复现旧版 6×5 多实例布线、LVS 和填充选优实验时，在网表参数前使用 `--legacy-array`。[BUFFD6 试点与独立复测](results/tsmc7-qualification/BUFFD6/report.md)
-
 ### TSMC7 多行候选
 
 双行反馈搜索沿截线拥塞排名，每批取 20 类行分配。首轮每类试 2 种去镜像块序，次轮复用已测记录，加深至累计 10 种。各类行分配共用单颗预算。[CMPE42D1 分轮实测与覆盖表](results/tsmc7-native-multirow/cmpe42d1-round-quota-dec04/README.md)
@@ -65,7 +63,7 @@ python3 reconstruction/tsmc7/row_sweep.py \
   reconstruction/results/tsmc7-multirow/current/CMPE42D4/r1/config.json 0 /tmp/cmpe-row-sweep
 ```
 
-具备 KLayout、Innovus、Pegasus 和 Calibre 的环境可继续执行以下命令。默认对每份不同的 GDS 跑 LVS 和单体 DRC，对每种行数的默认版加做 30 颗阵列详细布线和填充后 DRC。`--arrays all` 对每份候选加做阵列验收。`candidates.tsv` 列出全部文件，`selection.tsv` 分别给出已生成、LVS 正确、阵列验收通过的最窄文件；相应条件尚未满足时不列该项。验收后可直接取 `accepted/` 中对应行数的 GDS 链接。该目录仅发布 LVS、外部连通、详细布线和填充后 DRC 全部通过的最窄实测候选。
+具备 KLayout 和 Calibre 的环境可对每份不同的 GDS 跑 LVS。`selection.tsv` 列出每种行数下已生成、LVS 正确的最窄候选。需要 DRC 验收时，导出候选 LEF 后走 [MDRC](#h240-正式全库邻居验收)。
 
 ```bash
 python3 reconstruction/tsmc7/evaluate_rows.py /tmp/cmpe-row-sweep --pdk /home/mengxiang/7nm
@@ -145,6 +143,6 @@ cmake --build /tmp/stdgen-cxx-build --target routing-capacity-check routing-ties
 
 ## H240/P57 受控物理集成库
 
-七颗已验证视图的 [受控库使用说明](results/tsmc7-controlled-library/README.md) 包含合并 LEF/GDS、tap 与 filler 流程、DM0 配置和七颗联合实测。针对后端 M2 与 VG 的 [回归记录](results/tsmc7-qualification/backend-repair/report.md) 单列候选及其摆位限制。正常 H240 生成入口启用 H240_LIBRARY_NEIGHBORS；旧镜像阵列的历史二进制保留供复现。
+七颗已验证视图的 [受控库使用说明](results/tsmc7-controlled-library/README.md) 包含合并 LEF/GDS、tap 与 filler 流程、DM0 配置和七颗联合实测。针对后端 M2 与 VG 的 [回归记录](results/tsmc7-qualification/backend-repair/report.md) 单列候选及其摆位限制。正常 H240 生成入口启用 H240_LIBRARY_NEIGHBORS。
 
 当前 Innovus 受控物理库 v2 含九颗生成单元。AOI21D3 与 AO211D4 已通过修复后全库邻居验证并合并，ND4D2 仍有详细布线 M1 trim 标记。三颗的原库邻居、实际接触、非法摆位及未测组合均可逐项查询。[正式验证报告](results/tsmc7-qualification/repaired-full-library/report.md) · [受控库 v2](results/tsmc7-controlled-library-v2.zip) · [装载与摆位约束](results/tsmc7-controlled-library-v2/README.md)
