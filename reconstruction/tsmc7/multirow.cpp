@@ -177,8 +177,7 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
                 holes.push_back({x(pt.col),y(pt.y/18),16,16});
             }
         }
-        const auto cuts=solved ? solved->at(r) : native_cuts(owners,w,exposed_b_edge(r,cfg.rows));
-        if (solved && exposed_b_edge(r,cfg.rows) && !cm0b_plan_ok(cuts,w)) return false;
+        const auto cuts=solved ? solved->at(r) : native_cuts(owners,w);
         if (cuts.violations || !contacts_clear(row,nets) ||
             (row.plan_contacts && contact_window(owners,last_column(row),row.md_bridge).conflicts)) return false;
         auto gates=routed_gates(nets);

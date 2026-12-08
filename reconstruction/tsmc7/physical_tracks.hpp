@@ -11,11 +11,6 @@ inline bool signal_track(int t) {
     int v=local_track(t);
     return v==2 || v==4 || v==6 || v==8;
 }
-// Half the 116 nm M2 same-track end spacing at a mirrored side.
-constexpr int m2_side_clearance=116;
-inline bool m2_inside_sides(const Rectangle& metal,int width) {
-    return metal.left>=m2_side_clearance && width-metal.right>=m2_side_clearance;
-}
 inline bool legal_m1_length(int span) {
     // Geometry units are half nm. For a 37 nm M1 the non-minimum
     // pitch length is from the discrete list or at least 180 nm.
@@ -49,10 +44,7 @@ inline Rectangle footprint(int col,int t,int z,int w,int h) {
     // Slide minimum-area pads inwards at a cell edge; clipping would
     // leave a legal via standing on an undersized conductor.
     if (z>=3 && z%4==1 && w>=2*hx) cx=std::clamp(cx,hx,w-hx);
-    if (z==5 && h>=2*height && w>=2*(hx+m2_side_clearance))
-        cx=std::clamp(cx,hx+m2_side_clearance,w-hx-m2_side_clearance);
-    if (z==3 && h>=2*height) cy=std::clamp(cy,hy+40,h-hy-40);
-    else if (z>=3 && z%4==3 && h>=2*hy) cy=std::clamp(cy,hy,h-hy);
+    if (z>=3 && z%4==3 && h>=2*hy) cy=std::clamp(cy,hy,h-hy);
     return {l,m,std::max(0,cx-hx),std::max(0,cy-hy),std::min(w,cx+hx),std::min(h,cy+hy)};
 }
 enum class NetRelation { Unknown, Same, Different };

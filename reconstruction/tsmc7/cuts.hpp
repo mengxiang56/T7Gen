@@ -126,63 +126,6 @@ inline CutPlan plan_cuts(const std::vector<const NetRoute*>& routes, int width,b
     }
     return plan;
 }
-// Half-nm units. On each face select centres of the 24 x 160 nm B cuts
-// whose short ends enter CCP_9. Two 61.5 nm spaces grown by 24 nm on
-// each side form the minimum 195 nm P855 group (three centres).
-inline std::set<int> checked_cm0b(const std::set<int>& centers) {
-    std::set<int> checked;
-    for (int c:centers)
-        if (centers.count(c+171) && centers.count(c+342))
-            checked.insert({c,c+171,c+342});
-    return checked;
-}
-
-inline bool cm0b_seam_ok(const std::set<int>& lower,const std::set<int>& upper) {
-    auto checked=checked_cm0b(lower);
-    auto other=checked_cm0b(upper);
-    checked.insert(other.begin(),other.end());
-    int first=0,last=0;
-    bool started=false;
-    for (int c:checked) {
-        // Each interval is 48 units wide. Horizontal close by 34 units
-        // per side joins gaps up to 68 units inside the common CCP_9 band.
-        if (!started || c-last>48+68) first=c;
-        started=true;
-        if (c-first+48>390) return false;
-        last=c;
-    }
-    return true;
-}
-
-// Evaluate a library-independent envelope of legal site translations. Fixed
-// lateral cuts at 0 and w are shared with the next leaf; its first long cut
-// may complete a boundary pair. A mirror reverses the same 171-unit pitch.
-inline bool cm0b_boundary_ok(std::set<int> centers,int w) {
-    centers.insert({-171,0,w,w+171});
-    for (int c:checked_cm0b(centers)) {
-        for (int shift:{-pitch,pitch}) {
-            int start=c+shift;
-            if (!cm0b_seam_ok(centers,{start,start+171,start+342})) return false;
-        }
-    }
-    return true;
-}
-
-inline bool cm0b_plan_ok(const CutPlan& plan,int w) {
-    std::map<int,int> tracks;
-    for (auto cut:plan.cuts) {
-        if (cut.track==2) tracks[cut.center]|=1;
-        if (cut.track==6) tracks[cut.center]|=2;
-    }
-    std::set<int> centers;
-    for (auto [center,mask]:tracks) if (mask==3) centers.insert(center);
-    return cm0b_boundary_ok(centers,w);
-}
-
-inline bool exposed_b_edge(int row,int rows) {
-    return row==0 || (row==rows-1 && row%2==1);
-}
-
 // Coordinates are half nanometres, tracks are local to the device row.
 inline bool native_cut_position(int center,int track,int width) {
     int edge=std::min(center,width-center);
@@ -199,7 +142,7 @@ inline bool native_via_pair_ok(int col,int t,int shift,int col2,int t2,int shift
 // Resolve the cut and VIA0 coordinates together on one native device row.
 // The two like-coloured signal tracks are 80 nm apart; aligned 80 nm cuts
 // form a single 160 nm rectangle (including its BCM companion in draw()).
-inline CutPlan native_cuts(const std::vector<const NetRoute*>& routes,int width,bool exposed=false) {
+inline CutPlan native_cuts(const std::vector<const NetRoute*>& routes,int width) {
     using Site=std::pair<int,int>; // column, local track
     std::map<int,std::map<int,std::string>> owners;
     std::map<Site,std::string> vias;
@@ -312,7 +255,6 @@ inline CutPlan native_cuts(const std::vector<const NetRoute*>& routes,int width,
                     if (!cm0_pair_ok(gap,long_b && count==2)) return false;
                 }
             }
-            if (exposed && !cm0b_plan_ok(plan,width)) return false;
             return offsets(offsets,d);
         }
         // Each compulsory long B has exactly one possible partner gap on

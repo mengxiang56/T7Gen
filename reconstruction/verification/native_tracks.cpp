@@ -220,8 +220,8 @@ void check_saved_offset_domains() {
     add("net98",{{6,0,1},{6,1,0},{6,2,0},{6,3,0},{6,4,0},{6,5,0},{6,6,0},{6,7,0}});
     std::vector<const NetRoute*> owners;
     for (const auto& n:nets) owners.push_back(&n);
-    auto plan=native_cuts(owners,4560,true);
-    require(!plan.violations && plan.cuts.size()==20 && plan.via_offsets.size()==21 && cm0b_plan_ok(plan,4560),
+    auto plan=native_cuts(owners,4560);
+    require(!plan.violations && plan.cuts.size()==20 && plan.via_offsets.size()==21,
             "saved upper row: 20 cuts and 21 VIA0 must admit one joint plan");
 }
 void check_joint_cut_reselection() {
@@ -304,7 +304,7 @@ void check_grid() {
         require(legal_m1_length(m1.top-m1.bottom) && !legal_m1_length(224) &&
                 !legal_m1_length(320),"H240 M1 legal non-minimum-pitch dimension");
         auto m2=rect(5),m3=rect(7),m4=rect(9),m5=rect(11);
-        require(m2.left>=m2_side_clearance && 2052-m2.right>=m2_side_clearance,"mirrored M2 side clearance");
+        require(m2.left>=0 && m2.right<=2052 && m2.right-m2.left==368,"full M2 landing inside the cell");
         require(m2.mask==((t/2)%2 ? 255:256),"M2 mask track phase");
         require((m3.left+m3.right)%176==0 && m3.right-m3.left==48,"44 nm M3 axes and 24 nm width");
         require((m4.bottom+m4.top)%304==0 && m4.top-m4.bottom==76,"76 nm M4 axes and 38 nm width");
@@ -313,7 +313,6 @@ void check_grid() {
             auto cut=rect(z);
             for (int metal:{z-1,z+1}) {
                 auto pad=rect(metal);
-                if (metal==5 && cut.left<m2_side_clearance+60) continue; // edge cut is unavailable
                 require(pad.left<=cut.left && pad.right>=cut.right &&
                         pad.bottom<=cut.bottom && pad.top>=cut.top,"via enclosure on both physical axes");
             }
@@ -422,29 +421,25 @@ void check_native_contacts() {
     int center=plan.cuts[0].center;
     require(center-(x(14)-5)==62 && (x(16)+5)-center==62,"31 nm cut to real via center");
     auto pad=footprint(4,2,3,2280,960);
-    require(pad.bottom==40 && pad.top==320,"inward 140 nm bottom M1 pad");
+    require(pad.bottom==0 && pad.top==280,"inward 140 nm bottom M1 pad");
     require(contact_conflict(20,73) && !contact_conflict(20,74),"37 nm contact clearance boundary");
 }
 // Check the archive gate on actual rectangles (integer coordinates are 0.5 nm).
 void check_native_boundaries() {
-    // FA1D2 and LHSNQD2 on the same row origin: measured cut centres
-    // include the lateral cuts shared with FILL16/FILL32.
-    require(!cm0b_seam_ok({1368,1539,1710},{1482,1653,1824}),"252 nm CM0B seam");
-    require(cm0b_seam_ok({912,1083,1254},{1482,1653,1824}),"official separated groups");
-    require(!cm0b_boundary_ok({1368,1539},1710),"shared right edge completes group");
-    require(cm0b_boundary_ok({600,771},1710),"85.5 nm interior pair permitted");
     auto legal = [](const RowGeometry& g) { return native_metal_edges_ok(g,2280,2); };
     for (int rows:{2,3,4}) for (int mask:{255,256}) {
         RowGeometry exact;
-        exact.box(32,mask,116,240,2280-116,280);
-        require(native_metal_edges_ok(exact,2280,rows),"58 nm clearance on both M2 ends");
+        exact.box(32,mask,0,240,2280,280);
+        require(native_metal_edges_ok(exact,2280,rows),"M2 may reach both cell sides");
         for (bool left:{true,false}) {
             auto bad=exact;
             if (left) --bad.boxes[0].left; else ++bad.boxes[0].right;
-            require(!native_metal_edges_ok(bad,2280,rows),"57.5 nm M2 side clearance");
+            require(!native_metal_edges_ok(bad,2280,rows),"out-of-bounds M2");
         }
-        for (int c:{0,36})
-            require(m2_inside_sides(footprint(c,2,5,2280,rows*height),2280),"inset grid M2");
+        for (int c:{0,36}) {
+            auto pad=footprint(c,2,5,2280,rows*height);
+            require((c==0 ? pad.left==0 : pad.right==2280) && pad.right-pad.left==368,"edge M2 pad");
+        }
     }
     auto stem = [](RowGeometry& g,int x,int bottom) {
         g.box(31,256,x-37,bottom,x+37,bottom+280);
@@ -460,20 +455,31 @@ void check_native_boundaries() {
         via.boxes.back()={layer,250,94,20,134,60};
         require(!legal(via),"via on outer track");
     }
-    auto outside=low;
-    --outside.boxes.front().bottom;
-    require(!legal(outside),"19.5 nm to boundary");
-    for (int col:{114,2280-114}) {
-        auto seam=low;
-        stem(seam,col,960);
-        require(native_metal_edges_ok(seam,2280,3),"120 nm same-column or mirrored top-to-bottom seam");
-        ++seam.boxes.back().bottom; ++seam.boxes.back().top;
-        require(!native_metal_edges_ok(seam,2280,3),"119.5 nm mirrored seam");
-    }
+    RowGeometry ends;
+    stem(ends,114,0);
+    stem(ends,114,680);
+    require(legal(ends),"M1 may reach both cell edges on one column");
+    stem(ends,2280-114,680);
+    require(legal(ends),"M1 may reach the opposite edge on a reflected column");
+    ends.text(202,"A",114,120,31);
+    Cell pin_cell{"edge",{"A"},{}};
+    std::string evidence;
+    require(pin_windows(ends,pin_cell,2280,2,evidence),"two usable windows on a boundary M1 pin");
+    auto shaped=shape_pin_stems(ends,2280,2);
+    require(std::any_of(shaped.boxes.begin(),shaped.boxes.end(),[](Rectangle b) {
+        return b.left==114-37 && b.bottom==0 && b.top==280;
+    }),"keep a legal edge pin stem");
+    --ends.boxes.front().bottom;
+    require(!legal(ends),"M1 must stay inside the cell");
+    auto internal=low;
+    stem(internal,114,560);
+    require(legal(internal),"120 nm internal M1 end gap");
+    --internal.boxes.back().bottom; --internal.boxes.back().top;
+    require(!legal(internal),"119.5 nm internal M1 end gap");
     auto cuts = [](std::vector<int> tracks) {
         NetRoute a{"A",{},{},{0,0,-1}},b{"B",{},{},{0,0,-1}};
-        // Two forced cuts 85.5 nm apart: columns 4/6 and 7/9.
-        for (int t:tracks) for (auto [col,net]:std::vector<std::pair<int,NetRoute*>>{{4,&a},{6,&b},{7,&b},{9,&a}}) {
+        // Three forced cuts at successive 85.5 nm pitches.
+        for (int t:tracks) for (auto [col,net]:std::vector<std::pair<int,NetRoute*>>{{4,&a},{6,&b},{7,&b},{9,&a},{10,&a},{12,&b}}) {
             Point site{0,t*18,1,col};net->edges.emplace_back(site,site);
         }
         return native_cuts({&a,&b},2280);

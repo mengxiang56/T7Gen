@@ -100,8 +100,7 @@ std::vector<NetRoute> route_channel(Placement& p,const std::vector<ChannelNet>& 
                 sat.add(z3::implies(spine && g.mode[t],pad(j,t,c) && extend(t,c,g.anchor)));
             for (int u=0;u<m2_lanes;++u) {
                 auto active=spine && g.mode[4+u];
-                // 40 nm M2 end overhang and 58 nm clearance to the mirror boundary.
-                if (x(c)<196 || width(p)-x(c)<196) sat.add(!active);
+                if (width(p)<368) sat.add(!active); // minimum area of a narrow M2 bar
                 for (int k=std::min(c,g.anchor);k<=std::max(c,g.anchor);++k)
                     upper[u][{int(j),k}].push_back(active);
             }
@@ -331,7 +330,7 @@ bool search_channel(const Cell& cell,const Config& cfg,Placement& result,std::ve
             auto id="step-"+std::to_string(tested);
             write_n7(cfg.output.string()+cell.name+"."+id+".gds2",cell,result,routes);
             steps->push_back(std::to_string(best/pitch)+" "+id+" "+
-                             std::to_string(TopMetal(routes).bars.size())+"\n");
+                             std::to_string(TopMetal(routes,width(p)).bars.size())+"\n");
         }
         std::cout<<"H240 connected channel: "<<best/2<<" nm, layout "<<tested<<std::endl;
         return true;

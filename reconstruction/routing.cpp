@@ -1340,7 +1340,7 @@ class Population {
                 auto nets=n7::device_access(routes,r);
                 std::vector<const NetRoute*> owners;
                 for (const auto& net:nets) owners.push_back(&net);
-                landing_errors+=n7::native_cuts(owners,n7::width(row),n7::exposed_b_edge(r,grid.physical_rows)).violations;
+                landing_errors+=n7::native_cuts(owners,n7::width(row)).violations;
                 landing_errors+=!n7::contacts_clear(row,nets);
                 if (row.plan_contacts) landing_errors+=n7::contact_window(owners,n7::last_column(row),row.md_bridge).conflicts;
             }
@@ -1614,7 +1614,7 @@ public:
                 auto nets=n7::device_access(result,r);
                 std::vector<const NetRoute*> owners;
                 for (const auto& net:nets) owners.push_back(&net);
-                auto plan=n7::native_cuts(owners,n7::width(row),n7::exposed_b_edge(r,grid.physical_rows));
+                auto plan=n7::native_cuts(owners,n7::width(row));
                 std::cout<<"population-row row="<<r<<" connected="<<connected<<" jobs="<<jobs.size()
                          <<" contacts_clear="<<n7::contacts_clear(row,nets)<<" native_cuts="<<!plan.violations<<'\n';
                 if (grid.failures && connected==jobs.size()) {
@@ -1871,30 +1871,28 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
     grid.variable_via0=!cfg.negotiated_routing;
     grid.deadline=deadline;
     grid.devices_layout=&p;
-    // Protect both M2 ends at a mirrored boundary. A usable VIA1/VIA2
-    // landing needs 40 nm from its centre to the M2 end.
+    // Keep the actual 40 nm M2 end enclosure, including snapped VIA2 axes.
     for (int z:{4,6}) {
         if (z>=grid.levels) continue;
         for (int c=0;c<=grid.last;c+=2) {
             auto cut=n7::footprint(c,0,z,n7::width(p),cfg.rows*n7::height);
+            auto pad=n7::footprint(c,0,5,n7::width(p),cfg.rows*n7::height);
             int center=(cut.left+cut.right)/2;
-            if (n7::width(p)>=2*(184+n7::m2_side_clearance) &&
-                std::min(center,n7::width(p)-center)>=n7::m2_side_clearance+80) continue;
+            if (center-pad.left>=80 && pad.right-center>=80) continue;
             for (int t=0;t<=grid.top;t+=2) Tracks::mark(grid.blocked,grid.index({c,t,z}));
         }
     }
-    if (grid.levels>5) for (int c=0;c<=grid.last;++c) {
-        const auto pad=n7::footprint(c,0,5,n7::width(p),cfg.rows*n7::height);
-        if (!n7::m2_inside_sides(pad,n7::width(p)))
-            for (int t=0;t<=grid.top;++t) Tracks::mark(grid.blocked,grid.index({c,t,5}));
-    }
+    // A minimum-area M2 pad must fit inside the cell.
+    if (grid.levels>5 && n7::width(p)<368)
+        for (int c=0;c<=grid.last;++c) for (int t=0;t<=grid.top;++t)
+            Tracks::mark(grid.blocked,grid.index({c,t,5}));
     for (int t=0;t<=grid.top;++t) {
         int cy=n7::y(t),h=cfg.rows*n7::height;
         for (int c=0;c<=grid.last;c+=2) {
-            if (cy<120 || cy>h-120) {
-                Tracks::mark(grid.blocked,grid.index({c,t,2}));
-                if (grid.levels>4) Tracks::mark(grid.blocked,grid.index({c,t,4}));
-            }
+            if (cy<120 || cy>h-120) Tracks::mark(grid.blocked,grid.index({c,t,2}));
+            // VIA1 needs 30 nm of M1 beyond either end of its 20 nm cut.
+            if (grid.levels>4 && (cy<80 || cy>h-80))
+                Tracks::mark(grid.blocked,grid.index({c,t,4}));
         }
     }
     for (auto& job:jobs) for (auto& group:job.contacts) for (Node n:group) {
@@ -2257,11 +2255,11 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
     std::map<std::vector<int>,n7::GateAssignment> gate_checks;
     // Keep rare compact metal trees even when their first via-family
     // assignment fails. Rank them by crossovers and actual VIA0 landings.
-    auto metal_cost=[](const std::vector<NetRoute>& nets) {
+    auto metal_cost=[](const std::vector<NetRoute>& nets,int width) {
         std::set<std::pair<int,int>> vias;
         for (const auto& net:nets) for (const auto& [a,b]:net.edges)
             for (const auto& pt:{a,b}) if (pt.z==2) vias.emplace(pt.col,pt.y);
-        return std::make_pair(int(n7::TopMetal(nets).bars.size()),int(vias.size()));
+        return std::make_pair(int(n7::TopMetal(nets,width).bars.size()),int(vias.size()));
     };
     std::map<int,std::multimap<std::pair<int,int>,H240Candidate>> family_fallbacks;
     auto assign_contacts=[&](Placement& p,const std::vector<NetRoute>& nets) {
@@ -2282,7 +2280,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         if (fresh && !it->second.valid && (feasible.empty() || context.w<=feasible.begin()->first)
             && n7::contacts_clear(p,nets)) {
             auto& pool=family_fallbacks[context.w];
-            auto cost=metal_cost(nets);
+            auto cost=metal_cost(nets,context.w);
             if (pool.size()<64 || cost<pool.rbegin()->first) {
                 pool.emplace(cost,H240Candidate{p,nets,cost.first});
                 if (pool.size()>64) pool.erase(std::prev(pool.end()));
@@ -2300,12 +2298,6 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
             static_cast<int>(trial.size()-connected.size()),
             (candidate.plan_contacts ? n7::contact_window(connected,n7::last_column(candidate),candidate.md_bridge).conflicts : 0)+
             n7::long_od_gaps(candidate)+n7::plan_cuts(connected,n7::width(candidate),candidate.flexible_contacts).violations};
-        if (candidate.m2_jumps && quality==std::make_pair(0,0)) {
-            const auto metal=n7::TopMetal(trial);
-            quality.second+=std::count_if(metal.bars.begin(),metal.bars.end(),[&](const auto& bar) {
-                return !n7::mirror_safe(bar,n7::width(candidate));
-            });
-        }
         if (quality==std::make_pair(0,0) && !assign_contacts(candidate,trial)) ++quality.second;
         n7::AccessScore score{};
         if (candidate.m2_jumps && quality==std::make_pair(0,0)) {
@@ -2497,7 +2489,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
     for (auto& [w,patterns]:family_fallbacks) {
         if (!feasible.empty() && w>feasible.begin()->first) break;
         bool already_routed=feasible.count(w);
-        auto target=already_routed ? metal_cost(feasible.at(w).begin()->second.routes)
+        auto target=already_routed ? metal_cost(feasible.at(w).begin()->second.routes,w)
                                    : std::make_pair(std::numeric_limits<int>::max(),std::numeric_limits<int>::max());
         for (auto& [cost,option]:patterns) {
             if (already_routed && cost>=target) break;
@@ -2525,7 +2517,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         const auto& first=*feasible.begin()->second.begin();
         layout=first.second.placement;routes=first.second.routes;access=first.first;
     } else throw std::runtime_error("H240 search found no connected placement with legal cuts");
-    if (layout.m2_jumps && n7::TopMetal(routes).bars.size()==1)
+    if (layout.m2_jumps && n7::TopMetal(routes,n7::width(layout)).bars.size()==1)
         layout.metal_style=H240MetalStyle::TrackAligned;
     if (layout.m2_jumps) std::cout<<"H240 M2 access probe: "<<access[0]<<" inaccessible pin orientations, "
         <<access[2]<<" with one entry; "<<evaluated_jumpers<<" fully routed candidates evaluated\n";

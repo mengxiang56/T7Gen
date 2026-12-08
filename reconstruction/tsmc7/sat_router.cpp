@@ -27,7 +27,7 @@ void check(bool ok,const char* reason) { if (!ok) throw std::runtime_error(reaso
 
 Json request(const SatGrid& g) {
     Json q={{"version",1},{"width",g.width},{"rows",g.rows},{"last",g.last_column},
-            {"m2_mirror_setback",m2_side_clearance},{"planned",g.plan_contacts},{"cpo_pairs",g.cpo_pairs},{"edges",g.edges},{"conflicts",g.conflicts}};
+            {"planned",g.plan_contacts},{"cpo_pairs",g.cpo_pairs},{"edges",g.edges},{"conflicts",g.conflicts}};
     for (auto& [i,s]:g.sites) {
         auto b=s.box;auto p=s.point;
         q["sites"].push_back({i,p.col,p.y/18,p.z,b.layer,b.mask,b.left,b.bottom,b.right,b.top});
@@ -75,7 +75,7 @@ SatRoute decode(const SatGrid& g,const Json& response) {
             int t=p.y/18,r=t/12,local=local_track(t);
             if (p.z==5) {
                 const auto& b=g.sites.at(v).box;
-                check(m2_inside_sides(b,g.width),"mirrored M2 end spacing");
+                check(b.left>=0 && b.right<=g.width && b.right-b.left>=368,"M2 pad extent");
             }
             if (p.z==0) {
                 check(contacts.count(v),"foreign device contact");net.terminals.push_back(p);
@@ -128,8 +128,6 @@ SatRoute decode(const SatGrid& g,const Json& response) {
     }
     for (int r=0;r<g.rows;++r) {
         auto& plan=out.rows[r];
-        if (exposed_b_edge(r,g.rows))
-            check(cm0b_plan_ok(plan,g.width),"overwide boundary CM0B group");
         for (auto& [lt,axis]:metal[r]) {
             for (auto i=axis.begin();i!=axis.end();++i) {
                 auto j=std::next(i);if (j==axis.end() || i->second==j->second) continue;

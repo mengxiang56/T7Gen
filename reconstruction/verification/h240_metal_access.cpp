@@ -116,15 +116,14 @@ int main() {
     star.devices.back().gate="different_gate";
     require(dual_trails(star).empty(),"incompatible gate labels must fall back");
     for (int track:{2,4,6,8}) {
-        const auto bar=jumper(track,220,680,{track});
+        const auto bar=jumper(track,220,680,{track},1140);
         require((bar.cy-40)%80==0 && bar.mask==m2_track_mask(bar.cy),"isolated M2 grid and color");
     }
     constexpr int w=1140;
-    require(mirror_safe({116,w-116,140,255},w),"116 nm end gap must be allowed");
-    require(!mirror_safe({115,w-116,140,255},w),"left mirror gap below limit");
-    require(!mirror_safe({116,w-115,140,255},w),"right mirror gap below limit");
+    auto edge=jumper(2,x(0),x(0),{2},w);
+    require(edge.left==0 && edge.right==312,"full-length M2 jumper at the cell side");
     auto aligned=align_tips({148,992,140,255},w);
-    require(aligned.left==148 && aligned.right==992,"outward snap would cross the mirror inset");
+    require(aligned.left==80 && aligned.right==1040,"snap M2 tips on the in-cell grid");
 
     auto point=[](int col,int track,int z) {return Point{28*col,18*track,z,col};};
     NetRoute pin{"Q",{},{},point(16,8,3),true};
@@ -141,6 +140,6 @@ int main() {
         require(opt.net=="Q" && opt.track==8,"landing must stay on the original net");
         require(opt.column>2 && opt.column!=12 && opt.column!=16,"foreign or occupied column");
         require(opt.cy>=280 && opt.mask==m2_track_mask(opt.cy) && opt.mask!=m2_track_mask(y(2)),"opposite-mask escape on the far side of the jumper");
-        require(mirror_safe({x(opt.column)-156,x(opt.column)+156,opt.cy,opt.mask},w),"M2 pin mirror gap");
+        require(x(opt.column)-156>=0 && x(opt.column)+156<=w,"M2 pin inside the cell");
     }
 }

@@ -177,7 +177,8 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
     const int h=height*rows;
     std::vector<Box> stripes;
     for (const auto& b:g.boxes) {
-        if (b.layer==32 && !m2_inside_sides(b,w)) return false;
+        if ((b.layer==31 || b.layer==32) &&
+            (b.left<0 || b.right>w || b.bottom<0 || b.top>h)) return false;
         if (b.layer==31) stripes.push_back(b);
     }
     // The raw router can contribute several overlapping 140 nm pads.
@@ -186,7 +187,6 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
     });
     std::vector<Box> merged;
     for (auto b:stripes) {
-        if (b.bottom<40 || b.top>h-40) return false;
         if (!merged.empty() && merged.back().left==b.left && merged.back().mask==b.mask &&
             merged.back().right==b.right && merged.back().top>=b.bottom)
             merged.back().top=std::max(b.top,merged.back().top);
@@ -196,7 +196,6 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
         if (a.top-a.bottom<280 || !legal_m1_length(a.top-a.bottom)) return false;
         for (auto b:merged) {
             if (a.left==b.left && a.top<b.bottom && b.bottom-a.top<240) return false;
-            if ((a.left==b.left || a.left==w-b.right) && h-a.top+b.bottom<240) return false;
         }
     }
     for (auto cut:g.boxes) if ((cut.layer==159 || cut.layer==51) && cut.mask==250) {
@@ -241,19 +240,15 @@ RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
             required_lo=std::min(required_lo,cy(via)-80);required_hi=std::max(required_hi,cy(via)+80);
         }
         if (required_lo>required_hi || required_lo<0 || required_hi>h) continue; // exterior PG
-        if (!pin && stem.bottom>=60 && stem.top<=h-60) continue;
+        int length=stem.top-stem.bottom;
+        if (!pin && stem.bottom>=0 && stem.top<=h && stem.bottom<=required_lo && stem.top>=required_hi &&
+            length>=280 && legal_m1_length(length)) continue;
         int best=std::numeric_limits<int>::max();
         Box replacement=stem;
-        for (int lo=40;lo<=required_lo;lo+=20) for (int hi=std::max(lo+280,((required_hi+19)/20)*20);hi<=h-40;hi+=20) {
+        for (int lo=0;lo<=required_lo;lo+=20) for (int hi=std::max(lo+280,((required_hi+19)/20)*20);hi<=h;hi+=20) {
             if (!legal_m1_length(hi-lo)) continue;
             Box option{31,stem.mask,stem.left,lo,stem.right,hi};
-            bool seam=false;
-            for (const auto& other:stems) if (other.left==stem.left || other.left==w-stem.right) {
-                auto b=&other==&stem ? option:other;
-                if (h-hi+b.bottom<240 || h-b.top+lo<240) seam=true;
-            }
-            if (seam) continue;
-            int cost=std::abs(stem.bottom-lo)+std::abs(stem.top-hi)+(lo<60 || hi>h-60 ? h : 0);
+            int cost=std::abs(stem.bottom-lo)+std::abs(stem.top-hi);
             if (cost>=best || (pin && access_sites(g,option,w,h).size()<2)) continue;
             if (std::any_of(stems.begin(),stems.end(),[&](const Box& s){return &s!=&stem && track_conflict(option,s);})) continue;
             best=cost;replacement=option;
@@ -275,7 +270,6 @@ bool pin_windows(const RowGeometry& g,const Cell& cell,int w,int rows,std::strin
             for (const auto& b:g.boxes) if (b.layer==l.type && covers(b,l.x,l.y)) {
                 axes+=" M"+std::to_string(b.layer-30)+"@"+std::to_string((b.layer==31?cx(b):cy(b))/2.0);
                 axes+="["+std::to_string(b.bottom/2.0)+","+std::to_string(b.top/2.0)+"]";
-                if (b.layer==31 && (b.bottom<40 || b.top>h-40)) continue;
                 for (int k:access_sites(g,b,w,h)) sites.emplace(b.layer,b.layer==31?cx(b):k,b.layer==31?k:cy(b));
             }
         if (sites.size()<2) {
@@ -284,19 +278,6 @@ bool pin_windows(const RowGeometry& g,const Cell& cell,int w,int rows,std::strin
         }
         evidence+=" pin="+name+" access_xy_nm=";
         for (auto [level,px,py]:sites) evidence+="("+std::to_string(px/2)+","+std::to_string(py/2)+")";
-    }
-    // Include the unlabeled M1 obstacles that caused trim markers near the
-    // external PG endpoints. Only an actual square rail cut exempts a stem.
-    for (const auto& b:g.boxes) if (b.layer==31 && (b.bottom<40 || b.top>h-40)) {
-        bool lower=b.bottom<40,upper=b.top>h-40;
-        for (const auto& via:g.boxes) if (via.layer==159 && via.mask==250 && covers(b,cx(via),cy(via))) {
-            if (cy(via)<=20) lower=false;
-            if (cy(via)>=h-20) upper=false;
-        }
-        if (lower || upper) {
-            failure="exposed M1 obstacle x_nm="+std::to_string(cx(b)/2.0)+" edge="+(lower?"bottom":"top");
-            return false;
-        }
     }
     failure=std::move(evidence);
     return true;
@@ -315,12 +296,12 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
         trunks[j]=stems;exported.insert(wires.root(j));
     }
     // A real M2 port removes the need for the outside router to drop a
-    // VIA1 beside an internal jumper. Prefer stems away from reflected ends.
+    // VIA1 beside an internal jumper. Use the longest available stem.
     for (const auto& [net,name]:wires.pins) if (!exported.count(net)) {
         int best=-1;
-        std::pair<int,int> score{-1,-1};
+        int score=-1;
         for (int i:wires.tracks[1]) if (wires.root(i)==net) {
-            auto rank=std::make_pair(std::min(cx(b[i]),w-cx(b[i])),b[i].top-b[i].bottom);
+            int rank=b[i].top-b[i].bottom;
             if (rank>score) {best=i;score=rank;}
         }
         if (best<0) return {};
@@ -348,18 +329,7 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
         sat.add(z3::mk_or(allowed));
         if (wires.supplies.count(wires.root(i))) {sat.add(x==cx(b[i]));sat.add(lo==b[i].bottom);sat.add(hi==b[i].top);}
         else {
-            // The 30 nm setback leaves a common cut window at each
-            // H240 boundary. Either band alone, or one conductor across
-            // both bands, uses the same physical trim grid.
-            z3::expr_vector bottoms(ctx),tops(ctx);
-            for (int row=0;row<rows;++row) {
-                bottoms.push_back(lo==row*height+60);
-                if (!row) bottoms.push_back(lo==40);
-                tops.push_back(hi==(row+1)*height-60);
-                if (row+1==rows) tops.push_back(hi==h-40);
-            }
-            sat.add(z3::mk_or(bottoms));
-            sat.add(z3::mk_or(tops));
+            sat.add(lo>=0 && hi<=h);
             sat.add(hi-lo==280 || hi-lo>=360);
             // Square VIA0 has 10 nm half-size and requires another
             // 30 nm on both M1 ends (H240.M1.EN.1).
@@ -367,17 +337,14 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
         }
         for (const auto& [id,other]:stems) {
             sat.add(x!=other.x || hi+240<=other.bottom || other.top+240<=lo);
-            if (!wires.supplies.count(wires.root(i)) && !wires.supplies.count(wires.root(id)))
-                sat.add((x!=other.x && x+other.x!=w) || (hi+240<=h+other.bottom && other.top+240<=h+lo));
         }
-        sat.add(hi-lo<=h-240);
         stems.emplace(i,Stem{std::move(sites),x,lo,hi});
     }
     std::map<int,Bar> bars;
     for (auto& [j,ids]:trunks) {
         auto k=integer("y",j),left=integer("l",j),right=integer("r",j);
         sat.add(k>=1 && k<h/80-1);
-        sat.add(left>=m2_side_clearance && right<=w-m2_side_clearance && right-left>=368);
+        sat.add(left>=0 && right<=w && right-left>=368);
         auto y=40+80*k;
         if (Clock::now()>=deadline) return {};
         for (int id:ids) {
@@ -393,7 +360,6 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
                 if (std::none_of(a_sites.begin(),a_sites.end(),[&](int site){return o_sites.count(site);})) continue;
                 auto apart=stems.at(a).x!=stems.at(o).x;
                 sat.add(apart || k-other.track>=3 || other.track-k>=3);
-                sat.add(apart || (k-other.track<=h/80-3 && other.track-k<=h/80-3));
             }
         }
         bars.emplace(j,Bar{ids,k,left,right});

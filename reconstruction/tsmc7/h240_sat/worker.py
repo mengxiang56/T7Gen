@@ -81,7 +81,7 @@ def solve(q):
         if c%2:by_gate[t//12,c].append(selected(v))
     for flags in by_gate.values():s.add(z3.AtMost(*flags,1))
 
-    cuts={};patterns=defaultdict(dict)
+    cuts={}
     for row in range(rows):
         for pair,locals_ in enumerate(((2,6),(4,8))):
             tracks=[12*row+(10-t if row%2 else t) for t in locals_]
@@ -100,21 +100,19 @@ def solve(q):
                         if hole is None:continue
                         for j,d in enumerate(shift):
                             if abs(x(k)+d-x(c))<62:s.add(z3.Or(z3.Not(cut),owner[hole]==0,choices[hole]!=j))
+            patterns={}
             for c in range(last+1):
                 u,v=[cuts[t,c] for t in tracks];anycut=z3.Or(u,v);long_b=z3.And(u,v) if pair==0 else False
-                patterns[row,pair][c]=(anycut,long_b)
-                setback=min(x(c),width-x(c))
-                if setback<228:s.add(z3.Implies(anycut,long_b if setback==171 else False))
+                patterns[c]=(anycut,long_b)
+                # Fixed CM0 cuts printed at both sides belong to this cell.
+                edge_gap=min(x(c),width-x(c))
+                if edge_gap<228:s.add(z3.Implies(anycut,long_b if edge_gap==171 else False))
                 for k in range(max(0,c-3),c):
-                    other,long_other=patterns[row,pair][k]
+                    other,long_other=patterns[k]
                     s.add(z3.Implies(z3.And(anycut,other),z3.And(long_b,long_other) if c-k==3 else False))
 
     stems=defaultdict(list)
     for v in levels[3]:stems[graph.nodes[v][0]].append(v)
-    for c,vs in stems.items():
-        for a in vs:
-            for b in vs+stems.get(last-c,[]):
-                if h-box(a)[3]+box(b)[1]<240:s.add(z3.Or(owner[a]==0,owner[b]==0))
     # Pin access coupons use the production cut/pad halos, including same-mask M2 forbidden bands.
     for c,vs in stems.items():
         axis=x(c);windows={}
@@ -138,11 +136,6 @@ def solve(q):
                 providers=[owner[b]==owner[a] for b in vs if box(b)[1]<=min(label,k-80) and box(b)[3]>=max(label,k+80)]
                 if providers:available.append(z3.And(free,z3.Or(providers)))
             s.add(z3.Implies(z3.Bool('pin'+str(a)),z3.PbGe([(f,1) for f in available],2) if len(available)>=2 else False))
-    # At two mirrored lateral boundaries the two identical M2 setbacks add.
-    # Preserve the 116 nm same-colour end spacing without changing any pad.
-    for v in levels[5]:
-        if min(box(v)[0],width-box(v)[2])<q['m2_mirror_setback']:
-            s.add(owner[v]==0)
     s.set(random_seed=1)
     iteration=0
     while True:
@@ -184,18 +177,6 @@ def solve(q):
             bad.extend((a,d) for (a,b),(e,d) in zip(intervals,intervals[1:]) if e-b<240)
             for lo,hi in bad:
                 refine.append(z3.Or([selected(v)!=(assignment[v]!=0) for v in vs if box(v)[3]>=lo and box(v)[1]<=hi]))
-        # Refine the chosen long-B cuts, without perturbing a legal first
-        # solution. Include the fixed edge and the adjacent leaf's first cut.
-        for row in {0, rows-1}:
-            if row and row%2==0:continue
-            longs={x(c):flags[1] for c,flags in patterns[row,0].items()}
-            active={cx for cx,flag in longs.items() if true(flag)} | {-171,0,width,width+171}
-            for start in sorted(active):
-                triple=(start,start+171,start+342)
-                if all(cx in active for cx in triple):
-                    # A checked triple interleaved with the opposite site-shifted
-                    # triple spans 252 nm in the 60 nm CCP_9 seam band.
-                    refine.append(z3.Or([z3.Not(longs[cx]) for cx in triple if cx in longs]))
         if not refine:
             return dict(status='sat',detail=f'rooted, refinements={iteration}',nets=nets,cuts=[p for p,f in cuts.items() if true(f)])
         s.add(*refine);iteration+=1

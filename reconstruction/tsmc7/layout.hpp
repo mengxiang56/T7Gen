@@ -144,7 +144,7 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
     }
     auto cuts=resolved ? *resolved : plan_cuts(owners,w,p.flexible_contacts);
     const bool aligned=p.metal_style==H240MetalStyle::TrackAligned;
-    const TopMetal m2(routes,aligned ? w : 0);
+    const TopMetal m2(routes,w,aligned);
     const auto& jump_tracks=m2.tracks;
     for (const auto& net:routes) {
         routing_owner(g,net.pin.z==3 ? net.name : std::string{});
@@ -183,23 +183,19 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
                 g.box(51,dt,x(col)-20,center-20,x(col)+20,center+20);
         }
         for (const auto& [track,xs] : upper_metal) {
-            auto bar=jumper(track,*xs.begin(),*xs.rbegin(),jump_tracks);
+            auto bar=jumper(track,*xs.begin(),*xs.rbegin(),jump_tracks,w,p.narrow_m2_tracks ? 368 : 312);
             if (aligned) bar=align_tips(bar,w);
+            int half=p.narrow_m2_tracks ? 20 : 40;
+            if (p.narrow_m2_tracks) {
+                bar.cy=y(track)+40;
+                bar.mask=(track/2)%2 ? 255 : 256;
+            }
             if (p.isolated_m2_y) {
                 bar.cy=p.isolated_m2_y;
                 bar.mask=m2_track_mask(bar.cy);
             }
-            int half=p.narrow_m2_tracks ? 20 : 40;
-            if (p.narrow_m2_tracks) {
-                // Place 20 nm wide horizontal bars on the same mask phase
-                // as the cell access tracks. Keep at least 0.00368 um².
-                bar.cy=y(track)+40;
-                bar.mask=(track/2)%2 ? 255 : 256;
-                int extra=std::max(0,368-(bar.right-bar.left));
-                bar.left-=extra/2;
-                bar.right+=extra-extra/2;
-                if (net.pin.z==3) g.text(202,net.name,(bar.left+bar.right)/2,bar.cy,32);
-            }
+            if (p.narrow_m2_tracks && net.pin.z==3)
+                g.text(202,net.name,(bar.left+bar.right)/2,bar.cy,32);
             g.box(32,bar.mask,bar.left,bar.cy-half,bar.right,bar.cy+half);
         }
         for (const auto& [col,ys]:vertical) {
@@ -207,46 +203,23 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
             const auto first_via=via1.lower_bound({col,0});
             const bool has_via1=first_via!=via1.end() && first_via->first==col;
             const int margin=lo==hi ? 100 : has_via1 ? 80 : 60;
-            int bottom=std::max(40,lo-margin),top=std::min(height-40,hi+margin);
-            if (p.m2_jumps || p.metal_style!=H240MetalStyle::Compact) {
+            int bottom=std::max(0,lo-margin),top=std::min(height,hi+margin);
+            if (p.narrow_m2_tracks || p.m2_jumps || p.metal_style!=H240MetalStyle::Compact) {
                 int via_lo=height+80,via_hi=-80;
+                for (auto it=vias.lower_bound({col,0});it!=vias.end() && it->first==col;++it) {
+                    via_lo=std::min(via_lo,y(it->second));via_hi=std::max(via_hi,y(it->second));
+                }
                 for (auto it=first_via;it!=via1.end() && it->first==col;++it) {
                     int cy=p.narrow_m2_tracks ? y(it->second)+40 : jump_y(it->second,jump_tracks);
-                    via_lo=std::min(via_lo,cy); via_hi=std::max(via_hi,cy);
+                    if (p.isolated_m2_y) cy=p.isolated_m2_y;
+                    via_lo=std::min(via_lo,cy);via_hi=std::max(via_hi,cy);
                 }
-                if (p.metal_style!=H240MetalStyle::Compact && net.pin.z==3 && net.pin.col==col) {
+                if (p.narrow_m2_tracks)
+                    std::tie(bottom,top)=m1_interval(lo,hi,via_lo,via_hi,240);
+                else if (p.metal_style!=H240MetalStyle::Compact && net.pin.z==3 && net.pin.col==col) {
                     auto pin=legalize_port(x(col),lo,hi,via_lo,via_hi,m2,w);
                     bottom=pin.bottom;top=pin.top;
                 } else std::tie(bottom,top)=m1_interval(lo,hi,via_lo,via_hi);
-            }
-            if (p.isolated_m2_y && has_via1) {
-                // Retain all native M0/M1 landings and 30 nm of M1 beyond
-                // each 20 nm VIA1 cut on the relocated jumper.
-                bottom=std::min(bottom,p.isolated_m2_y-80);
-                top=std::max(top,p.isolated_m2_y+80);
-            }
-            if (p.narrow_m2_tracks) {
-                int first=height,last=0;
-                for (auto it=vias.lower_bound({col,0});it!=vias.end() && it->first==col;++it) {
-                    int cy=y(it->second)+40;
-                    first=std::min(first,cy);last=std::max(last,cy);
-                }
-                for (auto it=first_via;it!=via1.end() && it->first==col;++it) {
-                    int cy=y(it->second)+40;
-                    first=std::min(first,cy);last=std::max(last,cy);
-                }
-                // Keep the M1 ends inside the row, enclose each via and
-                // meet the minimum M1 area on a 37 nm wide spine.
-                if (first<=last) {
-                    auto best=std::make_tuple(height+1,0,0);
-                    // Reserve at least 15 nm per side for the trim
-                    // between M1 spines belonging to two reflected cells.
-                    for (int a:{30,40,80,120}) for (int b:{320,360,400,440,450})
-                        if (b-a>=240 && a<=first-50 && b>=last+50)
-                            best=std::min(best,std::make_tuple(b-a,a,b));
-                    if (std::get<0>(best)<=height)
-                        std::tie(std::ignore,bottom,top)=best;
-                }
             }
             g.box(31,m1_mask(col),x(col)-37,bottom,x(col)+37,top);
             if (net.pin.z==3 && net.pin.col==col && p.pin_landing.net!=net.name)
@@ -257,8 +230,7 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
     if (!p.pin_landing.net.empty()) {
         const auto& pin=p.pin_landing;
         const int cx=x(pin.column),low=y(pin.track),mask=m1_mask(pin.column);
-        auto [bottom,top]=m1_interval(low,low,height+80,-80);
-        bottom=std::min(bottom,pin.cy-80);top=std::max(top,pin.cy+80);
+        auto [bottom,top]=m1_interval(low,low,std::min(low,pin.cy),std::max(low,pin.cy));
         g.box(159,250,cx-20,low-20,cx+20,low+20);
         g.box(31,mask,cx-37,bottom,cx+37,top);
         for (int dt:{250,mask}) g.box(51,dt,cx-20,pin.cy-20,cx+20,pin.cy+20);

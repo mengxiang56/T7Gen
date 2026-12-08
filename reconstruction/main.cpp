@@ -208,7 +208,7 @@ int main(int argc, char** argv) {
         if (!routed && cfg.complex_channel && cfg.technology=="tsmc7-h240-p57-svt" && cell.devices.size()>24 &&
             stdgen::n7::diffusion_lower_bound(cell)>(int(cell.devices.size()/2)+2)*stdgen::n7::pitch) {
             routed=stdgen::n7::search_channel(cell,cfg,layout,routes,cfg.save_width_steps ? &width_steps : nullptr);
-            if (routed && alternatives) alternatives->push_back({layout,routes,int(stdgen::n7::TopMetal(routes).bars.size())});
+            if (routed && alternatives) alternatives->push_back({layout,routes,int(stdgen::n7::TopMetal(routes,stdgen::n7::width(layout)).bars.size())});
         }
         if (!routed) layout=stdgen::place(cell,cfg);
         const auto magnitude = [](int n) {return std::abs(static_cast<long long>(n));};
@@ -274,12 +274,12 @@ int main(int argc, char** argv) {
                     c.placement.metal_style=stdgen::H240MetalStyle::ExtendedPins;
                     emit(i ? id+".extended" : "extended");
                     if (c.jumps==1) {
-                        // Use the two innermost routing tracks. Both leave at least
-                        // 160 nm between reflected 40 nm bars at a row seam.
                         c.placement.metal_style=stdgen::H240MetalStyle::Compact;
-                        for (int center:{200,stdgen::n7::height-200}) {
+                        const std::pair<int,const char*> tracks[]={
+                            {200,".lower"},{280,".upper"},{120,".outer-lower"},{360,".outer-upper"}};
+                        for (auto [center,suffix]:tracks) {
                             c.placement.isolated_m2_y=center;
-                            emit(id+(center==200 ? ".lower" : ".upper"));
+                            emit(id+suffix);
                         }
                     }
                 }
