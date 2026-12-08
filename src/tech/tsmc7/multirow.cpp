@@ -30,7 +30,8 @@ std::vector<int> row_offsets(const Placement& p,int r,std::string& failure) {
         lo=std::min(lo,d.x);hi=std::max(hi,d.x+2);
     }
     std::vector<int> offsets;
-    for (int shift=-lo;shift<=p.width-hi;shift+=2) {
+    const int first=p.packed_rows ? 0:-lo, last=p.packed_rows ? 0:p.width-hi;
+    for (int shift=first;shift<=last;shift+=2) {
         auto test=row;
         RowGeometry g;
         for (auto band:{&test.n,&test.p}) {
@@ -425,7 +426,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         auto p=model;
         // Aligned seeds opt into extended PO; ordinary candidates keep their original contour.
         if (cfg.fixed_width_nm) p.width=2*(cfg.fixed_width_nm/57-2);
-        else reserve_access_sites(p,cfg.rows);
+        else if (!p.packed_rows) reserve_access_sites(p,cfg.rows);
         std::vector<std::vector<int>> offsets;
         for (int r=0;r<cfg.rows;++r) {
             std::string failure;
@@ -446,7 +447,10 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         // Repeated seeds share the verdict; a different PODE contour is screened afresh.
         struct Screen { std::shared_ptr<const RowRouteInputs> inputs; bool rejected=false; };
         std::map<std::tuple<std::vector<int>,bool,bool>,Screen> screens;
-        for (unsigned variant=0;variant<16 && Clock::now()<deadline;++variant) {
+        // The SA pool has already explored row translations. Try each distinct
+        // contact/PO mode once before moving to the next ranked packing.
+        const unsigned variants=p.packed_rows ? (cfg.sat_fallback ? 2u:4u):16u;
+        for (unsigned variant=0;variant<variants && Clock::now()<deadline;++variant) {
             p=base;
             std::vector<int> shifts;
             unsigned choice=trials+variant/2;
@@ -459,7 +463,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 for (auto band:{&p.n,&p.p}) for (auto& d:*band) if (d.row==r) d.x+=shift;
             }
             p.plan_contacts=(variant%2)!=0;
-            if (!cfg.sat_fallback && variant>=8) p.extend_pode=true;
+            if (!cfg.sat_fallback && variant>=(p.packed_rows ? 2u:8u)) p.extend_pode=true;
             auto [screen,fresh]=screens.try_emplace(std::make_tuple(shifts,p.plan_contacts,p.extend_pode));
             if (fresh) screen->second.inputs=prepare_row_route(cell,p,cfg,screen->second.rejected);
             auto route_start=Clock::now();

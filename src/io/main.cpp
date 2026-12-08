@@ -54,6 +54,9 @@ stdgen::Config load_config(const char* path) {
     if (c.technology=="tsmc7-h240-p57-svt")
         c.h240_lef_kit=field(root,"paths","h240LefKit",std::string{});
     if (c.rows>1 && c.technology=="tsmc7-h240-p57-svt") {
+        c.global_placer=field(root,"para","H240_GLOBAL_PLACER",c.global_placer);
+        if (c.global_placer!="sa" && c.global_placer!="z3")
+            throw std::runtime_error("unknown H240_GLOBAL_PLACER: "+c.global_placer);
         auto cap=root.at("para").value("max_metal_layer",nlohmann::json(2));
         if (!cap.is_number_integer() || cap<2 || cap>5)
             throw std::runtime_error("para.max_metal_layer must be an integer from 2 to 5");

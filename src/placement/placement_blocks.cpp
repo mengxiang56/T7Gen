@@ -4,6 +4,7 @@
 #include "placement/placement_internal.hpp"
 #include "placement/single_block.hpp"
 #include "placement/h240_blocks.hpp"
+#include "placement/sa_global.hpp"
 
 #include <algorithm>
 #include <array>
@@ -81,6 +82,7 @@ using BlockOrder=std::vector<std::vector<size_t>>;
 struct OrderSearch {
     // Patterns stored in the canonical horizontal orientation for this row assignment.
     std::map<BlockOrder,std::vector<std::vector<bool>>> flips;
+    std::set<placement::PackingKey> submitted;
     bool exhausted=false;
 };
 
@@ -363,7 +365,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
                         if (search.exhausted) continue;
                         const auto& v=batch[i];
                         std::cout<<"row-search assignment="<<visited+i+1<<" round="<<(quota==2 ? 1:2)
-                            <<" quota="<<quota<<" previous_orders="<<search.flips.size()
+                            <<" quota="<<quota<<" previous_orders="<<(search.flips.size()+search.submitted.size())
                             <<" crossing_terminals="<<v.score[6]<<" rows=";
                         for (size_t j=0;j<v.rows.size();++j) std::cout<<(j?",":"")<<v.rows[j];
                         std::cout<<std::endl;
@@ -523,8 +525,11 @@ void constrain_h240_od_edges(z3::optimize& opt,const std::vector<Placement>& blo
 // Combine local block layouts for this row assignment. Return the accepted cell
 // placement, or an empty result so the row solver can continue enumeration.
 std::optional<Placement> global_placement(const Cell& cell, const std::vector<Placement>& blocks,
-                           const std::vector<int>& rows, int nrows,const PlacementFeedback* feedback,const Config& config,
+                           const placement::BlockAlternatives& alternatives, const std::vector<int>& rows,
+                           int nrows,const PlacementFeedback* feedback,const Config& config,
                            unsigned order_limit,OrderSearch& search) {
+    if (feedback && nrows>1 && config.technology=="tsmc7-h240-p57-svt" && config.global_placer=="sa")
+        return placement::route_sa(cell,alternatives,rows,config,*feedback,order_limit,search.submitted);
     if (config.complex_channel && config.technology=="tsmc7-h240-p57-svt" && config.rows==1 &&
         cell.devices.size()>24 && blocks.size()>=5 && blocks.size()<=14) {
         auto result=n7::order_blocks(blocks);
@@ -777,7 +782,7 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search) {
         std::cout << "RowAssignmentCluster : " << cell.name << " : " << usable << '\n';
         for (size_t i=0;i<rows.size();++i) std::cout << "cluster_" << i << " : " << rows[i] << '\n';
-        result=global_placement(cell,blocks,rows,usable,feedback,config,quota,search);
+        result=global_placement(cell,blocks,candidates,rows,usable,feedback,config,quota,search);
         return result.has_value();
     });
     if (!result) throw std::runtime_error("all eligible row assignments and bounded block orders exhausted");

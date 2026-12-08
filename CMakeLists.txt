@@ -31,6 +31,9 @@ target_link_libraries(mgen-routing PRIVATE h240-sat-router)
 
 add_library(mgen-local-placement STATIC
   src/placement/placement.cpp
+  src/placement/placement_blocks.cpp
+  ${tsmc7}/paired_rows.cpp
+  src/placement/sa_global.cpp
   src/placement/euler_block.cpp
   src/placement/h240_blocks.cpp
   src/placement/single_block.cpp
@@ -40,8 +43,6 @@ target_link_libraries(mgen-local-placement PUBLIC mgen-routing ${Z3_LIBRARY})
 add_executable(stdgen-rebuilt
   src/io/main.cpp
   src/io/gds.cpp
-  src/placement/placement_blocks.cpp
-  ${tsmc7}/paired_rows.cpp
   ${tsmc7}/channel.cpp
   ${tsmc7}/multirow.cpp
   ${tsmc7}/row_access.cpp)

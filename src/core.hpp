@@ -26,6 +26,7 @@ struct Config {
     bool negotiated_routing = true;
     bool sat_fallback = false;
     int sat_seconds = 180, sat_top_k = 3;
+    std::string global_placer = "sa";
     std::string h240_lef_kit{}, fixed_devices{}, fixed_cpo{};
 };
 
@@ -77,6 +78,7 @@ struct Placement {
     bool gate_strap_access = false;
     int md_bridge = -1;
     int bridge_source_n = -1, bridge_source_p = -1; // MP straps from OD ends to an unused MD column
+    bool packed_rows = false; // row origins and cell width selected by the H240 global placer
     bool extend_pode = false; // permit a unilateral gate to use the opposite PODE column
     std::vector<int> cmd_sites{};
     std::vector<std::array<int,4>> fixed_cpo{}; // optional fixed FEOL in half-nm

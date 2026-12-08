@@ -1,6 +1,8 @@
 #include "placement/euler_block.hpp"
 #include "placement/h240_blocks.hpp"
 #include "placement/single_block.hpp"
+#include "placement/sa_global.hpp"
+#include "tech/tsmc7/native_contacts.hpp"
 #include "tech/tsmc7/block_contacts.hpp"
 #include "tech/tsmc7/od_budget.hpp"
 #include <cstdlib>
@@ -181,6 +183,134 @@ void euler() {
     require(!single.empty() && single.front().p.empty(),"missing unilateral Euler layout");
 }
 
+Cell test_cell(const placement::BlockAlternatives& choices) {
+    Cell cell{"packing",{},{}};
+    for (const auto& b:choices) for (auto band:{&b.front().n,&b.front().p})
+        for (const auto& d:*band) cell.devices.push_back(d.fet);
+    return cell;
+}
+
+using DeviceKey=std::tuple<std::string,int,int,bool>;
+std::vector<DeviceKey> devices(const Placement& p) {
+    std::vector<DeviceKey> key;
+    for (auto band:{&p.n,&p.p}) for (const auto& d:*band)
+        key.emplace_back(d.fet.name,d.x,d.row,d.flipped);
+    return key;
+}
+
+void sa_packing() {
+    auto cfg=h240();
+    auto pair=[](int id,const std::string& left,const std::string& right) {
+        Placement p{{},{},2};
+        for (bool upper:{false,true})
+            (upper ? p.p:p.n).push_back({fet(2*id+upper,left,"A",right,upper),0,false});
+        return p;
+    };
+    auto a=pair(0,"X","Y"), b=pair(1,"Y","Z"), c=pair(2,"U","V");
+    // Only b's second local orientation can share both N and P diffusions
+    // with a. The isolated c forces a +4 gap; all three fit exactly.
+    auto incompatible=b;
+    incompatible.p.front().flipped=true;
+    Placement other{{},{},10};
+    for (bool upper:{false,true}) for (int i=0;i<5;++i)
+        (upper ? other.p:other.n).push_back({fet(10+2*i+upper,"W","A","W",upper),2*i,false});
+    placement::BlockAlternatives blocks{{a},{incompatible,b},{c},{other}};
+    auto cell=test_cell(blocks);
+    cfg.fixed_width_nm=7*57;
+    PlacementFeedback feedback{std::chrono::steady_clock::time_point::max(),{}};
+    auto run=[&](const std::set<placement::PackingKey>& seen) {
+        return placement::sa_candidates(cell,blocks,{0,0,0,1},cfg,feedback,
+                                        std::stoul(std::getenv("STDGEN_SEED")),4,seen);
+    };
+    auto pool=run({}), repeat=run({});
+    require(!pool.empty() && pool.size()==repeat.size(),"unstable SA archive");
+    std::set<placement::PackingKey> seen;
+    for (size_t i=0;i<pool.size();++i) {
+        const auto& p=pool[i].layout;
+        require(pool[i].key==repeat[i].key && devices(p)==devices(repeat[i].layout),
+                "seed did not reproduce SA order, sites and D/S");
+        require(seen.insert(pool[i].key).second && p.width==10,"duplicate or incorrect fixed width");
+        require(!pool[i].crossing,"merged PO terminals still demand a cross-row route");
+        require(pool[i].od_islands==6,"incorrect printed OD island count");
+        for (int r:{0,1}) {
+            auto row=n7::row_view(p,r);
+            n7::RowGeometry g;
+            n7::draw(g,row,{}); // stripe checks actual shared source/drain names
+            std::string reason;
+            require(n7::budget_od(g,row,reason),"invalid printed SA diffusion");
+            for (auto band:{&row.n,&row.p}) {
+                int end=-1,joins=0,gaps=0;
+                for (const auto& d:*band) {
+                    require(d.x%2==0 && d.x>=0 && d.x>=end && d.x+2<=p.width,"illegal packed site");
+                    joins+=d.x==end; gaps+=end>=0 && d.x==end+4; end=d.x+2;
+                }
+                if (!r) require(joins==1 && gaps==1,"incorrect exact block spacing");
+            }
+        }
+    }
+    for (const auto& c2:run(seen)) require(!seen.count(c2.key),"resubmitted mirror or previous packing");
+    cfg.fixed_width_nm-=57;
+    require(run({}).empty(),"overflowed fixed width");
+}
+
+void sa_seams() {
+    auto cfg=h240(3);
+    cfg.fixed_width_nm=6*57;
+    placement::BlockAlternatives blocks;
+    // On the first seam the two P gates agree at the ends while the N
+    // gates disagree. On the second seam N owns the axis. The central
+    // unilateral gates also exercise far-band fallback.
+    const char* ng[][4]={{"X","F","G","X"},{"Y","F","G","Y"},{"Y","K","L","Y"}};
+    const char* pg[][4]={{"P","","","P"},{"P","","","P"},{"Q","K","L","Q"}};
+    for (int r=0;r<3;++r) {
+        Placement p{{},{},8};
+        for (int s:{0,1}) for (int i=0;i<4;++i) {
+            auto gate=s ? pg[r][i]:ng[r][i];
+            if (*gate) (s ? p.p:p.n).push_back({fet(r*8+s*4+i,"W",gate,"W",s),2*i,false});
+        }
+        blocks.push_back({p});
+    }
+    const auto cell=test_cell(blocks);
+    PlacementFeedback feedback{std::chrono::steady_clock::time_point::max(),{}};
+    const auto pool=placement::sa_candidates(cell,blocks,{0,1,2},cfg,feedback,17,4,{});
+    require(!pool.empty(),"three-row SA produced no packings");
+    for (const auto& c:pool) {
+        const auto windows=n7::functional_windows(c.layout,3);
+        int common=0;
+        for (const auto& seam:windows.seams) common+=seam.size();
+        require(common==c.common_gates && common>=4,"SA diverged from the printed seam owners");
+        n7::RowGeometry g;
+        for (int r=0;r<3;++r) {
+            n7::RowGeometry local;
+            n7::draw(local,n7::row_view(c.layout,r),{});
+            n7::append_device_row(g,local,r,windows);
+        }
+        for (int r:{1,2}) for (int axis:windows[r]) {
+            auto spans=n7::conducting_spans(g,17,axis);
+            require(std::any_of(spans.begin(),spans.end(),[&](auto span){
+                return span.first<r*n7::height && span.second>r*n7::height;
+            }),"rewarded a cut PO axis");
+        }
+    }
+}
+
+void global_dispatch() {
+    auto cfg=h240();
+    Cell cell{"dispatch",{},{fet(0,"X","A","VSS"),fet(1,"X","A","VDD",true),
+                             fet(2,"Y","A","VSS"),fet(3,"Y","A","VDD",true)}};
+    auto run=[&] {
+        PlacementFeedback feedback{std::chrono::steady_clock::now()+std::chrono::seconds(10),
+                                   [](const Placement&){return true;}};
+        return place(cell,cfg,&feedback);
+    };
+    auto a=run(), b=run();
+    require(a.packed_rows && devices(a)==devices(b) && a.width==b.width,"default SA dispatch or seed");
+    cfg.global_placer="z3";
+    auto legacy=run();
+    require(!legacy.packed_rows && legacy.width==2 && legacy.n.size()==2 && legacy.p.size()==2,
+            "legacy Z3 assembly did not dispatch");
+}
+
 void contact_filter() {
     Cell cell{"contacts",{},{}};
     Placement tight{{},{},8};
@@ -210,5 +340,8 @@ int main() {
     right_fill();
     euler();
     contact_filter();
-    std::cout<<"PASS rail loads, role-aware partitions, crossing terminals and contact-checked Euler candidates\n";
+    sa_packing();
+    sa_seams();
+    global_dispatch();
+    std::cout<<"PASS rail loads, role-aware partitions, crossing terminals and contact-checked Euler candidates, SA packing, printed seams and Z3 fallback\n";
 }
