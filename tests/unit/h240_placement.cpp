@@ -330,6 +330,36 @@ void contact_filter() {
     for (const auto& p:candidates)
         require(n7::block_contacts_feasible(n7::block_diffusions(cell,p),end),"accepted infeasible MD layout");
 }
+
+void dense_euler_contacts() {
+    // Two series pairs in parallel, their dual pull-up, and an output inverter.
+    Cell part{"dense",{"A","B","C","D","Z"},{
+        fet(0,"X","A","L"),fet(1,"L","B","VSS"),fet(2,"X","C","R"),fet(3,"R","D","VSS"),
+        fet(4,"Z","X","VSS"),fet(5,"VDD","A","J",true),fet(6,"VDD","B","J",true),
+        fet(7,"J","C","X",true),fet(8,"J","D","X",true),fet(9,"Z","X","VDD",true)}};
+    Cell whole=part;
+    for (const char* g:{"A","B","C","D"})
+        whole.devices.push_back(fet(int(whole.devices.size()),"Y",g,"VSS"));
+    auto end=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    auto pool=placement::euler_candidates(part,whole,end);
+    size_t full=0,wider_full=0;
+    for (const auto& p:pool) {
+        require(n7::block_contacts_feasible(n7::block_contacts(whole,p,false),end),
+                "Euler returned a layout with infeasible mandatory contacts");
+        if (n7::block_contacts_feasible(n7::block_contacts(whole,p,true),end)) {
+            ++full;
+            wider_full+=p.width>10;
+        }
+    }
+    require(pool.size()<=4 && full>=2 && wider_full>=2,"dense 10T stage lost wider full-contact faces");
+    require(pool.size()-full<=2,"too many faces depend on cross-block PO sharing");
+
+    auto isolated=placement::euler_candidates(part,part,end);
+    require(isolated.size()>=2,"failed to recover dense stage without cross-block PO sharing");
+    for (const auto& p:isolated)
+        require(n7::block_contacts_feasible(n7::block_contacts(part,p,true),end),
+                "a mandatory gate was treated as escapable");
+}
 }
 int main() {
     setenv("STDGEN_SEED","1",1);
@@ -338,6 +368,7 @@ int main() {
     right_fill();
     euler();
     contact_filter();
+    dense_euler_contacts();
     sa_packing();
     sa_seams();
     global_dispatch();

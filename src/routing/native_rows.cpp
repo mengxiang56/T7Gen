@@ -68,10 +68,10 @@ n7::SatGrid sat_grid(Tracks& grid,const std::vector<Job>& jobs,const Placement& 
 namespace stdgen {
 using namespace routing_detail;
 
-// Use the same union of strapped MD terminals and their outer/inner landing
-// choices as the planned multirow router. A mixed MP/MD terminal may escape
-// through a PO component in another row, so it imposes no mandatory MD here.
-std::vector<n7::DiffusionGroup> n7::block_diffusions(const Cell& cell,const Placement& block) {
+namespace {
+enum class GateContacts { None, Mandatory, All };
+
+std::vector<n7::DiffusionGroup> local_contacts(const Cell& cell,const Placement& block,GateContacts gates) {
     auto row=block;
     row.plan_contacts=row.gate_strap_access=true;
     std::set<std::string> members,present,external(cell.pins.begin(),cell.pins.end());
@@ -79,23 +79,38 @@ std::vector<n7::DiffusionGroup> n7::block_diffusions(const Cell& cell,const Plac
         members.insert(d.fet.name);
         present.insert({d.fet.gate,d.fet.source,d.fet.drain});
     }
-    for (const auto& d:cell.devices) if (!members.count(d.name))
+    std::set<std::string> cross_block_gates;
+    for (const auto& d:cell.devices) if (!members.count(d.name)) {
         external.insert({d.gate,d.source,d.drain});
+        if (gates==GateContacts::Mandatory) cross_block_gates.insert(d.gate);
+    }
     Cell local{cell.name,{},{}};
     std::set_intersection(present.begin(),present.end(),external.begin(),external.end(),
                           std::back_inserter(local.pins));
-    std::vector<DiffusionGroup> out;
+    std::vector<n7::DiffusionGroup> out;
     for (const auto& job:build_jobs(local,row,false)) {
-        if (rail(job.name)) continue;
+        if (n7::rail(job.name)) continue;
         for (const auto& group:job.contacts) {
-            if (std::any_of(group.begin(),group.end(),[](Node n){return n.col%2;})) continue;
-            DiffusionGroup g{job.name,{}};
+            if ((gates==GateContacts::None || cross_block_gates.count(job.name)) &&
+                std::any_of(group.begin(),group.end(),[](Node n){return n.col%2;})) continue;
+            n7::DiffusionGroup g{job.name,{}};
             for (auto n:group) g.sites.emplace_back(n.col,n.track);
             out.push_back(std::move(g));
         }
     }
     return out;
 }
+}
+
+std::vector<n7::DiffusionGroup> n7::block_diffusions(const Cell& cell,const Placement& block) {
+    return local_contacts(cell,block,GateContacts::None);
+}
+
+std::vector<n7::DiffusionGroup> n7::block_contacts(const Cell& cell,const Placement& block,
+                                                    bool include_cross_block_gates) {
+    return local_contacts(cell,block,include_cross_block_gates ? GateContacts::All : GateContacts::Mandatory);
+}
+
 struct n7::RowRouteInputs {
     size_t md_bridges=0;
     RowGeometry devices;
