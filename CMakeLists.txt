@@ -1,0 +1,98 @@
+cmake_minimum_required(VERSION 3.16)
+project(MGen LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+find_path(Z3_INCLUDE_DIR z3++.h)
+# Use the shipped solver when available. Its directory also contains an older
+# libstdc++, so expose only libz3 to the rebuilt process through this directory.
+set(shipped_solver "${CMAKE_CURRENT_SOURCE_DIR}/libs/libz3.so.4.13")
+if(EXISTS "${shipped_solver}" AND NOT DEFINED Z3_LIBRARY)
+  set(solver_dir "${CMAKE_CURRENT_BINARY_DIR}/solver")
+  file(MAKE_DIRECTORY "${solver_dir}")
+  file(CREATE_LINK "${shipped_solver}" "${solver_dir}/libz3.so.4.13" SYMBOLIC)
+  set(Z3_LIBRARY "${solver_dir}/libz3.so.4.13")
+else()
+  find_library(Z3_LIBRARY NAMES z3)
+endif()
+if(NOT Z3_INCLUDE_DIR OR NOT Z3_LIBRARY)
+  message(FATAL_ERROR "Install Z3 C++ development files")
+endif()
+
+set(tsmc7 src/tech/tsmc7)
+add_library(h240-sat-router STATIC ${tsmc7}/sat_router.cpp)
+add_library(mgen-routing STATIC
+  src/routing/jobs_grid.cpp
+  src/routing/net_route.cpp
+  src/routing/search.cpp
+  src/routing/native_rows.cpp
+  src/routing/h240_single.cpp)
+target_link_libraries(mgen-routing PRIVATE h240-sat-router)
+
+add_executable(stdgen-rebuilt
+  src/io/main.cpp
+  src/io/gds.cpp
+  src/placement/placement.cpp
+  src/placement/single_block.cpp
+  src/placement/placement_blocks.cpp
+  ${tsmc7}/block_contacts.cpp
+  ${tsmc7}/paired_rows.cpp
+  ${tsmc7}/channel.cpp
+  ${tsmc7}/multirow.cpp
+  ${tsmc7}/row_access.cpp)
+target_link_libraries(stdgen-rebuilt PRIVATE mgen-routing ${Z3_LIBRARY})
+
+add_executable(routing-capacity-check EXCLUDE_FROM_ALL tests/unit/routing_capacity.cpp)
+add_executable(routing-ties-check EXCLUDE_FROM_ALL tests/unit/routing_ties.cpp)
+add_executable(gate-coloring-check EXCLUDE_FROM_ALL tests/unit/gate_coloring.cpp)
+add_executable(h240-metal-access-check EXCLUDE_FROM_ALL tests/unit/h240_metal_access.cpp)
+add_executable(h240-native-tracks-check EXCLUDE_FROM_ALL tests/unit/native_tracks.cpp ${tsmc7}/row_access.cpp)
+add_executable(h240-block-contacts-check EXCLUDE_FROM_ALL tests/unit/block_contacts.cpp ${tsmc7}/block_contacts.cpp)
+
+foreach(target h240-sat-router mgen-routing stdgen-rebuilt
+               routing-capacity-check routing-ties-check gate-coloring-check
+               h240-metal-access-check h240-native-tracks-check h240-block-contacts-check)
+  target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+  target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+endforeach()
+foreach(target stdgen-rebuilt h240-native-tracks-check h240-block-contacts-check)
+  target_include_directories(${target} PRIVATE ${Z3_INCLUDE_DIR})
+endforeach()
+foreach(target routing-capacity-check routing-ties-check h240-native-tracks-check h240-block-contacts-check)
+  target_link_libraries(${target} PRIVATE mgen-routing)
+endforeach()
+target_link_libraries(h240-native-tracks-check PRIVATE ${Z3_LIBRARY})
+target_link_libraries(h240-block-contacts-check PRIVATE ${Z3_LIBRARY})
+
+set_target_properties(stdgen-rebuilt PROPERTIES OUTPUT_NAME MGen)
+# Keep the historical names available in both the build and install directories.
+add_custom_command(TARGET stdgen-rebuilt POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:stdgen-rebuilt>" "$<TARGET_FILE_DIR:stdgen-rebuilt>/stdgen-rebuilt"
+  COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:stdgen-rebuilt>" "$<TARGET_FILE_DIR:stdgen-rebuilt>/StdGen")
+if(DEFINED solver_dir)
+  set_target_properties(stdgen-rebuilt PROPERTIES INSTALL_RPATH "$ORIGIN/../lib/stdgen")
+  install(CODE "
+    file(REAL_PATH \"\${CMAKE_INSTALL_PREFIX}\" _install_real)
+    file(REAL_PATH \"${CMAKE_CURRENT_SOURCE_DIR}\" _source_real)
+    file(MAKE_DIRECTORY \"\${CMAKE_INSTALL_PREFIX}/lib/stdgen\")
+    if(_install_real STREQUAL _source_real)
+      file(CREATE_LINK \"../../libs/libz3.so.4.13\" \"\${CMAKE_INSTALL_PREFIX}/lib/stdgen/libz3.so.4.13\" SYMBOLIC)
+    else()
+      file(INSTALL DESTINATION \"\${CMAKE_INSTALL_PREFIX}/lib/stdgen\" TYPE FILE FILES \"${shipped_solver}\")
+    endif()
+  " COMPONENT Solver)
+endif()
+install(TARGETS stdgen-rebuilt RUNTIME DESTINATION bin COMPONENT Runtime)
+install(PROGRAMS
+  "$<TARGET_FILE_DIR:stdgen-rebuilt>/StdGen"
+  "$<TARGET_FILE_DIR:stdgen-rebuilt>/stdgen-rebuilt"
+  DESTINATION bin COMPONENT Runtime)
+
+foreach(bundle h240_sat h240_lef)
+  file(GLOB modules CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${bundle}/*.py")
+  foreach(module IN LISTS modules)
+    get_filename_component(filename "${module}" NAME)
+    configure_file("${module}" "${bundle}/${filename}" COPYONLY)
+  endforeach()
+  install(FILES ${modules} DESTINATION "bin/${bundle}" COMPONENT Runtime)
+endforeach()

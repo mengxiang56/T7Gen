@@ -21,8 +21,8 @@ __pycache__/
 *.py[cod]
 build/
 cmake-build-*/
-/reconstruction/bin/
-/reconstruction/lib/
+/bin/
+/lib/
 *.o
 *.so
 *.so.*
@@ -32,19 +32,28 @@ cmake-build-*/
 *.gds2
 
 # Keep reports, hand-written experiment tools and the small regression fixtures.
-/reconstruction/results/**/*
-!/reconstruction/results/**/
-!/reconstruction/results/**/*.md
-!/reconstruction/results/tsmc7-library-test/test_generation.py
-!/reconstruction/results/tsmc7-nand2-pex/compare.py
-!/reconstruction/results/tsmc7-native-multirow/*/evidence-tools/*.cpp
-!/reconstruction/results/tsmc7-native-multirow/*/run-support/observer.cpp
-!/reconstruction/results/tsmc7-native-multirow/*/run-support/time-limit.diff
-!/reconstruction/results/original/NAND2.gds2
-!/reconstruction/results/original/NAND2_routing.gds2
-!/reconstruction/results/original/run.log
-!/reconstruction/results/original/cfg.json
-!/reconstruction/results/original/nand.cdl
-!/reconstruction/results/three-row/input.cdl
-!/reconstruction/results/three-row/cfg.json
-!/reconstruction/results/three-row/evidence/matched-models.json
+/archive/results/**/*
+!/archive/results/.gitignore
+!/archive/results/**/
+!/archive/results/**/*.md
+!/archive/results/tsmc7-library-test/test_generation.py
+!/archive/results/tsmc7-nand2-pex/compare.py
+!/archive/results/tsmc7-native-multirow/*/evidence-tools/*.cpp
+!/archive/results/tsmc7-native-multirow/*/run-support/observer.cpp
+!/archive/results/tsmc7-native-multirow/*/run-support/time-limit.diff
+
+# Golden fixtures only. Keep local solver dumps and experiment outputs ignored.
+/tests/fixtures/original/**/*
+/tests/fixtures/three-row/**/*
+!/tests/fixtures/three-row/**/
+!/tests/fixtures/original/NAND2.gds2
+!/tests/fixtures/original/NAND2_routing.gds2
+!/tests/fixtures/original/run.log
+!/tests/fixtures/original/cfg.json
+!/tests/fixtures/original/nand.cdl
+!/tests/fixtures/three-row/alignment.md
+!/tests/fixtures/three-row/input.cdl
+!/tests/fixtures/three-row/cfg.json
+!/tests/fixtures/three-row/evidence/matched-models.json
+!/tests/fixtures/three-row/original/FOLDCHAIN.gds2
+!/tests/fixtures/three-row/rebuilt/FOLDCHAIN.gds2

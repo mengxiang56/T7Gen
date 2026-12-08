@@ -1,0 +1,33 @@
+Config address: cfg.json
+nand.cdl
+output at ./
+NAND2
+Partitioning------ 
+0 1 2 3 size: 4
+disperseTransistors to 1
+NAND2
+opt.enable_sat: true
+timeout: 5000000
+model: true
+---SMT constraints generated in 0.0105391 seconds.
+SMT-LIBv2 content written to test.smt2
+MN0 : 0 - false - false - true
+MN1 : 2 - false - true - false
+-------------------
+MP0 : 0 - true - false - true
+MP1 : 2 - false - true - false
+Cell width: 4
+---SMT solving finished in 0.0136217 seconds.
+Y        A        N        B        VSS      
+VDD      A        Y        B        VDD      
+---SdcPlacement::printResult() : NAND2
+Y        A        N        B        VSS      
+VDD      A        Y        B        VDD      
+skip pinVSS
+skip pinVDD
+skip pinN
+Generation 1
+Best fitness: 2.01389, Average fitness: 2.01389
+0 : B - 1
+1 : Y - 1
+2 : A - 1

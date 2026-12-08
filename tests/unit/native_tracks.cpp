@@ -1,0 +1,614 @@
+// Inspect the same internal grid and occupation bits used by Population.
+#include "routing/detail.hpp"
+#include "tech/tsmc7/native_contacts.hpp"
+#include "tech/tsmc7/sat_router.hpp"
+#include "model_pool.hpp"
+#include <iostream>
+#include <fstream>
+
+namespace {
+using namespace stdgen;
+using namespace stdgen::routing_detail;
+using namespace stdgen::n7;
+void require(bool condition,const char* error) {if (!condition) throw std::runtime_error(error);}
+void check_cpo_endpoints() {
+    RowGeometry g;
+    Placement p{};p.width=40;
+    auto data=std::filesystem::path(__FILE__).parent_path()/"data/cpo_endpoint_d2.tsv";
+    std::ifstream snapshot(data);
+    require(bool(snapshot),"missing D2 endpoint fixture");
+    char kind;
+    while (snapshot>>kind) {
+        if (kind=='B') {
+            Rectangle b{};snapshot>>b.layer>>b.mask>>b.left>>b.bottom>>b.right>>b.top;
+            g.boxes.push_back(b);
+        } else {
+            Placed d{};snapshot>>d.fet.pmos>>d.row>>d.x>>d.fet.gate;
+            (d.fet.pmos?p.p:p.n).push_back(d);
+        }
+    }
+    auto violations=[&]() {
+        std::set<int> ends;
+        for (const auto& e:cpo_endpoints(g,p)) if (e.violated()) ends.insert(e.axis);
+        return ends;
+    };
+    require(violations()==std::set<int>{285,2223},"printed D2 must fail at 142.5 and 1111.5 nm");
+    for (auto band:{&p.n,&p.p}) for (auto& d:*band) if (x(d.x+1)==285) d.fet.gate="common";
+    require(violations()==std::set<int>{2223},"proven same gate on both components");
+    g.boxes.erase(std::remove_if(g.boxes.begin(),g.boxes.end(),[](auto b){return b.layer==84 && b.mask==2;}),g.boxes.end());
+    for (auto band:{&p.n,&p.p}) band->erase(std::remove_if(band->begin(),band->end(),
+        [](const Placed& d){return x(d.x+1)==2223;}),band->end());
+    g.box(206,28,2215,64,2231,140);
+    require(violations().empty(),"PODE endpoint without MP");
+    std::cout<<"D2 printed endpoints, same-net exemption and uncontacted PODE passed\n";
+}
+
+void check_cpo_alternative() {
+    Placement p{};p.width=16;
+    Tracks grid(last_column(p),28,2,true,2);
+    int hi=global_track(1,2);
+    const int a=grid.index({3,2,0}),b=grid.index({3,hi,0});
+    auto forbidden=std::make_shared<std::set<std::pair<int,int>>>();
+    forbidden->emplace(std::minmax(a,b));
+    grid.cpo_pairs=forbidden;
+    std::vector<Job> jobs={{"low",{{{3,2,0}},{{5,2,0}}},false,{}},
+                           {"high",{{{3,hi,0},{7,hi,0}},{{9,hi,0}}},false,{}}};
+    for (auto& j:jobs) make_spanning_tree(j);
+    auto valid=[&](const std::vector<NetRoute>& routes) {
+        bool alternative=false,forbidden_used=false;
+        if (routes.size()!=2) return false;
+        for (auto& n:routes) {
+            if (!n.connected) return false;
+            for (auto pt:n.terminals) if (n.name=="high") {
+                alternative|=pt.col==7;
+                forbidden_used|=pt.col==3;
+            }
+        }
+        return alternative && !forbidden_used;
+    };
+    require(valid(run_population(grid,jobs,1,true)),"population must use alternate MP");
+    auto solve=[&](){return solve_sat(sat_grid(grid,jobs,p),std::chrono::steady_clock::now()+std::chrono::seconds(15));};
+    auto sat=solve();
+    require(sat.status==SatStatus::Sat && valid(sat.tracks),"SAT must use alternate MP");
+    jobs[1].contacts[0].pop_back();
+    require(solve().status==SatStatus::Unsat,"mandatory double MP must have no SAT solution");
+    std::cout<<"population and SAT alternate MP, mandatory double MP UNSAT passed\n";
+}
+
+void check_boundary_cpo_screen() {
+    Placement p{};p.width=6;
+    Config cfg{};cfg.rows=2;cfg.cpp=57;cfg.nppn=1;cfg.technology="tsmc7-h240-p57-svt";
+    Cell cell{"fixture",{},{}};
+    for (int r:{0,1}) for (bool high:{false,true}) for (int i=0;i<3;++i) {
+        auto prefix=std::to_string(r)+(high?"p":"n");
+        auto gate=i==1 ? "shared" : "g"+std::to_string(r)+std::to_string(i);
+        auto source=i==2 ? (high?"VDD":"VSS") : prefix+std::to_string(i+1);
+        Fet fet{prefix+std::to_string(i),prefix+std::to_string(i),gate,source,high?"VDD":"VSS",high,2};
+        cell.devices.push_back(fet);
+        if (std::find(cell.pins.begin(),cell.pins.end(),gate)==cell.pins.end()) cell.pins.push_back(gate);
+        (high?p.p:p.n).push_back({fet,2*i,false,r});
+    }
+    auto printed=[&](const GateCuts& cuts) {
+        RowGeometry g;
+        for (int r:{0,1}) {
+            RowGeometry local;auto row=row_view(p,r);draw(local,row,{});
+            std::string why;require(budget_od(local,row,why),"fixture needs legal OD");
+            append_device_row(g,local,r,cuts);
+        }
+        return g;
+    };
+    auto before=printed(functional_windows(p,2));
+    auto cuts=gate_windows(p,2);
+    require(cuts[1]==std::vector<int>{pitch/2,x(3),width(p)-pitch/2},"both boundaries open onto PODE");
+    auto after=printed(cuts);
+    require(gate_domains_ok(after,p,{}),"all functional gates retain isolated owners");
+    auto noncut=[](const RowGeometry& g) {
+        std::multiset<std::array<int,6>> boxes;
+        for (auto b:g.boxes) if (b.layer!=17 || b.mask!=11)
+            boxes.insert({b.layer,b.mask,b.left,b.bottom,b.right,b.top});
+        return boxes;
+    };
+    require(noncut(before)==noncut(after),"OD, PODE, contacts and full power rails are preserved");
+    auto ends=cpo_endpoints(after,p);
+    require(std::none_of(ends.begin(),ends.end(),[](const auto& e){return e.different_owners;}),
+            "floating boundary opening removes long-cut endpoint");
+    bool rejected=false;
+    auto inputs=prepare_row_route(cell,p,cfg,rejected);
+    require(inputs && !rejected,"screen admits the repaired contour");
+    int contacts=0;
+    for (const auto& job:row_jobs(*inputs)) for (const auto& group:job.contacts) for (auto node:group) {
+        if (!(node.col%2)) continue;
+        NetRoute access{job.name,{{0,18*node.track,0,node.col}},{},{0,0,-1}};
+        require(gate_domains_ok(after,p,{access}),"prepared MP lands on its functional gate");
+        ++contacts;
+    }
+    require(contacts>0,"fixture exercised functional MP landings");
+    for (int edge=0;edge<=cfg.rows;++edge) {
+        require(std::any_of(after.boxes.begin(),after.boxes.end(),[&](const auto& b){
+            return b.layer==180 && b.mask==255+edge%2 && b.left==0 && b.right==width(p) &&
+                   b.bottom<edge*height && edge*height<b.top;
+        }),"continuous full-width supply at each row boundary");
+    }
+    for (auto b:before.boxes) if (b.layer==17 && b.mask==11)
+        p.fixed_cpo.push_back({b.left,b.bottom,b.right,b.top});
+    require(!prepare_row_route(cell,p,cfg,rejected) && rejected,"fixed mandatory dual MP pruned before population");
+    RowGeometry dummy;
+    dummy.box(6,0,-8,64,8,140);
+    require(!boundary_pode(dummy,0),"unmarked dummy centre cannot be opened");
+    dummy.box(206,28,-8,64,8,140);
+    require(boundary_pode(dummy,0),"uncontacted island end");
+    dummy.box(84,2,-20,62,20,106);
+    require(!boundary_pode(dummy,0),"strapped PODE must stay closed");
+    std::cout<<"layout CPO screen, two floating boundary apertures and electrical controls passed\n";
+}
+
+void check_incremental_cuts() {
+    CutRow top;
+    add_site(top,{26,8,0,false}); // net44
+    add_site(top,{28,8,1,true});  // net76 at (855,300)
+    add_site(top,{30,8,2,true});  // sum at (912,300)
+    auto conflict=row_witness(top,1,4560);
+    require(!conflict.empty(),"incompatible cut/shift combination escaped");
+    auto via=std::find_if(conflict.begin(),conflict.end(),[](auto entry){
+        return entry.first==1 && entry.second==Node{28,global_track(1,8),2};
+    });
+    require(via!=conflict.end(),"directed repair must identify the net76 via");
+    std::vector<Job> jobs(3);
+    jobs[1].contacts={{{28,global_track(1,8),0}}};
+    auto victim=cut_victim(conflict,2,{1,2,0},{},jobs);
+    require(victim && *victim==*via,"repair selects the foreign via owner and its precise site");
+    require(!cut_victim(conflict,2,{0,2,0},{1},jobs),"a protected retry cannot cycle");
+    require(!cut_victim({{1,{28,global_track(1,8),1}}},2,{0,2,0},{},jobs),
+            "keep the only M0 landing of a terminal group");
+    // A different available landing in the geometry-only control.
+    top.at(8).erase(28);
+    add_site(top,{28,4,1,true});
+    require(row_witness(top,1,4560).empty(),"rerouted net76 landing");
+    CutRow saved;
+    for (auto site:std::vector<CutSite>{{35,4,0,false},{37,4,1,false},{38,4,1,false},{40,4,2,false}})
+        add_site(saved,site);
+    auto lower=row_witness(saved,0,4560);
+    require(!lower.empty(),"saved D/CIX/net76 cuts at x=1083/1168.5 on y=100");
+    for (int t:{2,6}) for (auto site:std::vector<CutSite>{{35,t,0,false},{37,t,1,false},{38,t,1,false},{40,t,2,false}})
+        add_site(saved,site);
+    saved.erase(4);
+    require(row_witness(saved,0,4560).empty(),"two physically mergeable long B pairs at 85.5 nm");
+    CutRow bottom;
+    for (auto site:std::vector<CutSite>{{26,4,0,false},{28,4,1,false},{29,8,2,false},{31,8,3,false}})
+        add_site(bottom,site);
+    require(!row_witness(bottom,0,4560).empty(),"A-mask 85.5 nm cuts rejected");
+    bottom.at(8).erase(29);bottom.at(8).erase(31);
+    add_site(bottom,{30,8,2,false});add_site(bottom,{32,8,3,false});
+    require(row_witness(bottom,0,4560).empty(),"A-mask 114 nm cuts allowed");
+}
+void check_saved_offset_domains() {
+    // Upper-row M0 ownership of the archived 20-net seed-9 route.
+    std::vector<NetRoute> nets;
+    auto add=[&](const char* name,std::initializer_list<std::array<int,3>> sites) {
+        nets.push_back({name,{},{},{0,0,-1}});
+        for (auto [track,col,via]:sites) {
+            Point m0{0,track*18,1,col},end=m0;
+            if (via) end.z=2;
+            nets.back().edges.emplace_back(m0,end);
+        }
+    };
+    add("A",{{6,51,0},{6,52,0},{6,53,0},{6,54,0},{6,55,0},{6,56,1},{6,57,0}});
+    add("C",{
+        {4,53,0},{4,54,0},{4,55,0},{4,56,0},{4,57,0},{4,58,0},{4,59,0},{4,60,0},
+        {4,61,0},{4,62,0},{4,63,0},{4,64,0},{4,65,0},{4,66,0},{4,67,0},{4,68,0},
+        {4,69,0},{4,70,0},{4,71,0},{4,72,0},{4,73,0},{4,74,0},{4,75,0},{4,76,1}});
+    add("CIX",{{6,12,1},{6,13,0},{6,14,0},{6,15,0},{6,20,1},{6,21,0},{6,22,0},{6,23,0},{6,24,0},{6,25,0}});
+    add("COX",{
+        {2,68,0},{2,69,0},{2,70,0},{2,71,0},{2,72,1},{2,73,0},{2,74,0},{2,75,0},
+        {2,76,0},{8,68,0},{8,69,0},{8,70,0},{8,71,0},{8,72,1},{8,73,0},{8,74,0},
+        {8,75,0},{8,76,0}});
+    add("D",{
+        {4,8,1},{4,9,0},{4,10,0},{4,11,0},{4,12,0},{4,13,0},{4,19,0},{4,20,0},
+        {4,21,0},{4,22,0},{4,23,0},{4,24,0},{4,25,0},{4,26,0},{4,27,0},{4,28,0},
+        {4,29,0},{4,30,0},{4,31,0},{4,32,1}});
+    add("S",{
+        {2,2,0},{2,3,0},{2,4,1},{2,5,0},{2,6,0},{8,0,0},{8,1,0},{8,2,0},
+        {8,3,0},{8,4,1},{8,5,0},{8,6,0},{8,7,0},{8,8,0}});
+    add("VDD@1:23",{{6,33,0},{6,34,0},{6,35,0}});
+    add("net014",{{6,44,1},{6,45,0},{6,46,0},{6,47,0}});
+    add("net04",{{2,54,0},{2,55,0},{2,56,0},{2,57,0},{2,58,0},{2,59,0},{2,60,0},{2,61,0},{2,62,0}});
+    add("net06",{{8,54,0},{8,55,0},{8,56,0},{8,57,0},{8,58,0},{8,59,0},{8,60,0},{8,61,0},{8,62,0}});
+    add("net07",{
+        {2,52,1},{2,64,1},{6,68,1},{6,69,0},{6,70,0},{6,71,0},{6,72,0},{6,73,0},
+        {6,74,0},{6,75,0},{8,52,1},{8,64,1}});
+    add("net43",{{2,18,0},{2,19,0},{2,20,0},{2,21,0},{2,22,0},{2,23,0},{2,24,0},{2,25,0},{2,26,0}});
+    add("net44",{{8,18,0},{8,19,0},{8,20,0},{8,21,0},{8,22,0},{8,23,0},{8,24,0},{8,25,0},{8,26,0}});
+    add("net76",{{2,16,1},{2,28,1},{8,16,1},{8,28,1}});
+    add("net98",{{6,0,1},{6,1,0},{6,2,0},{6,3,0},{6,4,0},{6,5,0},{6,6,0},{6,7,0}});
+    std::vector<const NetRoute*> owners;
+    for (const auto& n:nets) owners.push_back(&n);
+    auto plan=native_cuts(owners,4560);
+    require(!plan.violations && plan.cuts.size()==20 && plan.via_offsets.size()==21,
+            "saved upper row: 20 cuts and 21 VIA0 must admit one joint plan");
+}
+void check_joint_cut_reselection() {
+    Tracks grid(24,28,2,true,2);
+    Job flexible{"flex",{{{4,2,0},{4,4,0}},{{8,2,0},{8,4,0}}},false,{}};
+    Job fixed{"fixed",{{{2,2,0}},{{10,2,0}}},false,{}};
+    for (auto job:{&flexible,&fixed}) {
+        make_spanning_tree(*job);
+        for (auto& group:job->contacts) for (Node n:group) Tracks::mark(grid.devices,grid.index(n));
+    }
+    for (int c=0;c<=grid.last;++c) for (int t=0;t<=grid.top;++t)
+        Tracks::mark(grid.blocked,grid.index({c,t,2}));
+    Node hotspot{6,2,1};
+    PairWindows windows;
+    require(windows.observe(0,1,hotspot)==PairWindows::Action::Single && windows.observe(1,0,{7,2,1})==PairWindows::Action::Joint,
+            "reversed request in the same physical window triggers a pair repair");
+    require(windows.observe(1,0,{7,4,1})==PairWindows::Action::Single,"independent track starts its own history");
+    require(windows.observe(0,1,hotspot)==PairWindows::Action::Hold,"a hot pair cannot evict unilaterally");
+    CutHistory history(grid.node_count());
+    history.learn(grid,{{0,hotspot},{1,hotspot}});
+    require(history.prices[grid.index(hotspot)]>0 && history.hits[grid.index(hotspot)]==1,
+            "one conflict charges a contested resource once");
+    auto direct=route_job(grid,flexible,{0});
+    require(direct && direct->terminals.size()==2,"two-corridor history control must route");
+    for (auto [a,b]:direct->edges) for (Point p:{a,b}) if (p.z==1)
+        history.contest(grid,0,{p.col,p.y/18,1});
+    auto priced=grid;
+    priced.cut_prices=&history.prices;priced.owner_prices=history.for_owner(0);
+    auto changed=route_job(priced,flexible,{0});
+    require(changed && changed->terminals.front().y!=direct->terminals.front().y,
+            "history must change the selected landing with identical geometry and link order");
+    auto blocked=flexible;
+    for (auto& group:blocked.contacts) group.resize(1);
+    unsigned intercepts=0,trials=0;std::mt19937_64 seeds(1);
+    auto join=[&](const Job& first) {
+        return joint_cut_routes(grid,CutRows(2),{&first,&fixed},{0,1},{nullptr,nullptr},
+                                hotspot,history,intercepts,trials,seeds);
+    };
+    require(!join(blocked),"both trees forced onto one corridor cannot commit");
+    auto solution=join(flexible);
+    require(solution && (*solution)[0].connected && (*solution)[1].connected,"both replacement genes must connect");
+    CutRows rows(2);
+    for (size_t side=0;side<2;++side) {
+        record_cut_route(rows,(*solution)[side],side);
+        for (Point t:(*solution)[side].terminals)
+            require(t.y/18==(side==0 ? 4:2),"pair must select the alternate landings");
+    }
+    require(row_witness(rows[0],0,n7::x(grid.last)+pitch).empty(),"rerouted tracks have legal cut domains");
+}
+void check_grid() {
+    for (int rows:{2,3,4}) for (int cap:{2,3,4,5}) {
+        Tracks grid(20,28,rows,true,cap);
+        for (int r=0;r<rows;++r) for (int t:{2,4,6,8}) {
+            int g=global_track(r,t);
+            require(local_track(g)==t && signal_track(g),"mirrored device landing");
+            require(y(g)==r*height+(r%2 ? height-y(t):y(t)),"H240 physical row coordinate");
+        }
+        std::set<Node> reached{{2,2,3}};
+        std::vector<Node> work(reached.begin(),reached.end());
+        for (std::size_t i=0;i<work.size();++i) for (auto b:grid.neighbors(work[i])) {
+            require(b.z<grid.levels && b.track>=0 && b.track<=grid.top,"edge outside physical grid");
+            if (reached.insert(b).second) work.push_back(b);
+        }
+        require(reached.count({2,global_track(rows-1,2),2*cap+1}),"top row and highest allowed layer reachable");
+        Node via{6,4,4};
+        Tracks::Bits occupied(grid.blocked.size()),blocked(occupied);
+        Tracks::mark(occupied,grid.index(via)); grid.mark_keepout(blocked,via);
+        auto reserved=grid;
+        reserved.reserve(occupied,blocked);
+        require(Tracks::has(reserved.blocked,grid.index({6,6,4})),"same-mask VIA1 keepout");
+        auto can_climb=[](Tracks& g) {
+            for (auto node:g.neighbors({6,6,3})) if (node.z==5) return true;
+            return false;
+        };
+        require(!can_climb(reserved) && can_climb(grid),"blocked via unavailable until route is ripped");
+    }
+    for (int c:{0,2,4,6,12}) for (int t:{2,4,6,10,20}) {
+        auto rect=[&](int z){return footprint(c,t,z,2052,1920);};
+        auto m1=rect(3);
+        require(legal_m1_length(m1.top-m1.bottom) && !legal_m1_length(224) &&
+                !legal_m1_length(320),"H240 M1 legal non-minimum-pitch dimension");
+        auto m2=rect(5),m3=rect(7),m4=rect(9),m5=rect(11);
+        require(m2.left>=0 && m2.right<=2052 && m2.right-m2.left==368,"full M2 landing inside the cell");
+        require(m2.mask==((t/2)%2 ? 255:256),"M2 mask track phase");
+        require((m3.left+m3.right)%176==0 && m3.right-m3.left==48,"44 nm M3 axes and 24 nm width");
+        require((m4.bottom+m4.top)%304==0 && m4.top-m4.bottom==76,"76 nm M4 axes and 38 nm width");
+        require((m5.left+m5.right)%304==0 && m5.right-m5.left==76,"76 nm M5 axes and 38 nm width");
+        for (int z:{4,6,8,10}) {
+            auto cut=rect(z);
+            for (int metal:{z-1,z+1}) {
+                auto pad=rect(metal);
+                require(pad.left<=cut.left && pad.right>=cut.right &&
+                        pad.bottom<=cut.bottom && pad.top>=cut.top,"via enclosure on both physical axes");
+            }
+        }
+    }
+    Rectangle a{32,255,0,0,400,40},b{32,255,0,560,400,600};
+    require(track_conflict(a,b),"M2 forbidden parallel spacing");
+    b.mask=256;
+    require(!track_conflict(a,b),"independent mask phase");
+}
+void check_pode_opening() {
+    Placement p{{},{},6};
+    Fet n{"n","a","D","b","VSS",false,2};
+    Fet f{"p","c","D","d","VDD",true,2};
+    for (int receiver:{0,1}) {
+        p.n={{n,2,false,1-receiver},{n,0,false,receiver}};
+        p.p={{f,0,false,receiver}};
+        p.extend_pode=true;
+        auto cuts=gate_windows(p,2);
+        int axis=x(3),stop=height+(receiver ? 256:-256);
+        require(cuts.stops[receiver].at(axis)==stop,"double PODE has a local cutoff");
+        require(cuts[0].empty() && cuts[2].empty(),"keep both exterior CPO rails");
+        RowGeometry g;
+        for (int r=0;r<2;++r) {
+            RowGeometry local;draw(local,row_view(p,r),{});
+            append_device_row(g,local,r,cuts);
+        }
+        auto spans=conducting_spans(g,17,axis);
+        require(spans==std::vector<Span>{{16,stop-16},{stop+16,944}},
+                "cutoff terminates the extended PO inside the receiving row");
+        NetRoute gate{"D",{{0,(receiver ? 16:6)*18,0,3}},{},{0,0,-1}};
+        require(gate_domains_ok(g,p,{gate}),"extended MP has one functional owner");
+        gate.name="wrong";
+        require(!gate_domains_ok(g,p,{gate}),"a contact may not borrow another gate");
+        gate.name="D";
+        gate.terminals.front().y=(receiver ? 18:4)*18;
+        require(!gate_domains_ok(g,p,{gate}),"reject MP beyond cutoff");
+        p.p.clear();
+        require(!gate_windows(p,2).stops[receiver].count(axis),"one marked PODE band is insufficient");
+    }
+}
+void check_dummy_pode() {
+    Placement p{{},{},20};
+    Fet n{"n","a","D","b","VSS",false,2};
+    Fet f{"p","c","D","d","VDD",true,2};
+    p.n={{n,0,false,0},{n,4,false,1}};
+    p.p={{f,0,false,0}};
+    p.extend_pode=true;
+    auto row=row_view(p,0);
+    RowGeometry local;
+    draw(local,row,{});
+    std::string reason;
+    budget_od(local,row,reason);
+    const int axis=x(5);
+    require(std::count_if(local.boxes.begin(),local.boxes.end(),[&](Rectangle b){
+        return b.layer==206 && b.mask==28 && (b.left+b.right)/2==axis;
+    })==2,"both dummy OD bands have PODE at the receiving axis");
+    require(!gate_windows(p,2).stops[0].count(axis),"dummy fill PODE must stay isolated");
+}
+void check_native_contacts() {
+    Placement placed{{},{},6};
+    Fet f{"n","a","D","b","VSS",false,2};
+    placed.n={{f,0,false,0},{f,0,false,1}};
+    auto windows=gate_windows(placed,2);
+    require(windows[1]==std::vector<int>{x(1)},"open only common gate column");
+    RowGeometry whole;
+    for (int r=0;r<2;++r) {
+        RowGeometry local;draw(local,row_view(placed,r),{});
+        append_device_row(whole,local,r,windows);
+    }
+    auto po=conducting_spans(whole,17,x(1));
+    require(po.size()==1 && po[0]==Span{16,944},"common PO crosses only internal CPO");
+    require(conducting_spans(whole,17,x(3)).size()==2,"adjacent column remains cut");
+    auto tied=placed;
+    for (auto& device:tied.n) device.fet.source=device.fet.drain="VSS";
+    Cell input{"two_row_gate",{"D"},{}};
+    Config cfg{};
+    cfg.technology="tsmc7-h240-p57-svt";cfg.rows=2;cfg.cpp=57;cfg.negotiated_routing=false;
+    auto routes=route_whole(input,tied,cfg,1,std::chrono::steady_clock::now()+std::chrono::seconds(5));
+    auto gate=std::find_if(routes.begin(),routes.end(),[](const NetRoute& n){return n.name=="D";});
+    require(gate!=routes.end() && gate->connected && gate->terminals.size()==1,
+            "population routes a continuous two-row gate through one physical contact");
+    SatRoute sat;
+    auto recovered=route_whole(input,tied,cfg,1,std::chrono::steady_clock::now()+std::chrono::seconds(20),&sat);
+    require(sat.status==SatStatus::Sat && recovered.size()==1 && recovered.front().name=="D" &&
+            recovered.front().pin.z==3 && !recovered.front().terminals.empty() && sat.rows.size()==2,
+            "live SAT bridge returns rooted contacts, pin and cut plans");
+    auto expired=route_whole(input,tied,cfg,1,std::chrono::steady_clock::now(),&sat);
+    require(sat.status==SatStatus::Timeout && expired.empty() && sat.rows.empty(),
+            "expired solver budget returns no native route or cuts");
+    placed.n[1].fet.gate="B";
+    require(gate_windows(placed,2)[1].empty(),"different gates must stay isolated");
+    require(mp_clear(whole,x(1),200) && !mp_clear(whole,x(1),120),"gate landing alongside effective MD");
+    NetRoute md{"a",{{0,4*18,0,0}},{},{0,0,-1}};
+    require(!terminal_geometry_ok(whole,{md}),"CMD removed nominal inner MD (net014)");
+    md.terminals[0].y=2*18;
+    require(terminal_geometry_ok(whole,{md}),"outer MD connects to active device");
+    NetRoute l{"a",{},{},{0,0,-1}},r{"b",{},{},{0,0,-1}};
+    for (int t:{2,6}) for (auto item:{std::make_pair(&l,14),std::make_pair(&r,16)}) {
+        Point a{0,t*18,1,item.second},b=a;b.z=2;item.first->edges.emplace_back(a,b);
+    }
+    auto plan=native_cuts({&l,&r},2280);
+    require(!plan.violations && plan.cuts.size()==2 && plan.cuts[0].center==plan.cuts[1].center,
+            "two tracks share a 160 nm CM0");
+    require(plan.via_shift(14,2)==-5 && plan.via_shift(16,2)==5,"outward 2.5 nm VIA0 offsets");
+    int center=plan.cuts[0].center;
+    require(center-(x(14)-5)==62 && (x(16)+5)-center==62,"31 nm cut to real via center");
+    auto pad=footprint(4,2,3,2280,960);
+    require(pad.bottom==0 && pad.top==280,"inward 140 nm bottom M1 pad");
+    require(contact_conflict(20,73) && !contact_conflict(20,74),"37 nm contact clearance boundary");
+}
+// Check the archive gate on actual rectangles (integer coordinates are 0.5 nm).
+void check_native_boundaries() {
+    auto legal = [](const RowGeometry& g) { return native_metal_edges_ok(g,2280,2); };
+    for (int rows:{2,3,4}) for (int mask:{255,256}) {
+        RowGeometry exact;
+        exact.box(32,mask,0,240,2280,280);
+        require(native_metal_edges_ok(exact,2280,rows),"M2 may reach both cell sides");
+        for (bool left:{true,false}) {
+            auto bad=exact;
+            if (left) --bad.boxes[0].left; else ++bad.boxes[0].right;
+            require(!native_metal_edges_ok(bad,2280,rows),"out-of-bounds M2");
+        }
+        for (int c:{0,36}) {
+            auto pad=footprint(c,2,5,2280,rows*height);
+            require((c==0 ? pad.left==0 : pad.right==2280) && pad.right-pad.left==368,"edge M2 pad");
+        }
+    }
+    auto stem = [](RowGeometry& g,int x,int bottom) {
+        g.box(31,256,x-37,bottom,x+37,bottom+280);
+    };
+    RowGeometry low;
+    stem(low,114,40);
+    for (int layer:{51,159}) {
+        auto via=low;
+        via.box(layer,250,94,100,134,140);
+        require(legal(via),"30 nm M1 end enclosure");
+        --via.boxes.back().bottom;
+        require(!legal(via),"29.5 nm M1 end enclosure");
+        via.boxes.back()={layer,250,94,20,134,60};
+        require(!legal(via),"via on outer track");
+    }
+    RowGeometry ends;
+    stem(ends,114,0);
+    stem(ends,114,680);
+    require(legal(ends),"M1 may reach both cell edges on one column");
+    stem(ends,2280-114,680);
+    require(legal(ends),"M1 may reach the opposite edge on a reflected column");
+    ends.text(202,"A",114,120,31);
+    Cell pin_cell{"edge",{"A"},{}};
+    std::string evidence;
+    require(pin_windows(ends,pin_cell,2280,2,evidence),"two usable windows on a boundary M1 pin");
+    auto shaped=shape_pin_stems(ends,2280,2);
+    require(std::any_of(shaped.boxes.begin(),shaped.boxes.end(),[](Rectangle b) {
+        return b.left==114-37 && b.bottom==0 && b.top==280;
+    }),"keep a legal edge pin stem");
+    --ends.boxes.front().bottom;
+    require(!legal(ends),"M1 must stay inside the cell");
+    auto internal=low;
+    stem(internal,114,560);
+    require(legal(internal),"120 nm internal M1 end gap");
+    --internal.boxes.back().bottom; --internal.boxes.back().top;
+    require(!legal(internal),"119.5 nm internal M1 end gap");
+    auto cuts = [](std::vector<int> tracks) {
+        NetRoute a{"A",{},{},{0,0,-1}},b{"B",{},{},{0,0,-1}};
+        // Three forced cuts at successive 85.5 nm pitches.
+        for (int t:tracks) for (auto [col,net]:std::vector<std::pair<int,NetRoute*>>{{4,&a},{6,&b},{7,&b},{9,&a},{10,&a},{12,&b}}) {
+            Point site{0,t*18,1,col};net->edges.emplace_back(site,site);
+        }
+        return native_cuts({&a,&b},2280);
+    };
+    require(!cuts({2,6}).violations,"paired long B cuts at 85.5 nm");
+    require(cuts({2}).violations && cuts({4,8}).violations,"85.5 nm forbidden for short B and long A");
+}
+void check_cut_spacing() {
+    const Rectangle a{159,250,0,0,40,40},v{159,250,0,80,40,120};
+    const Rectangle m1{31,255,-17,-40,57,180}, wide{31,255,-21,-40,61,180};
+    const Rectangle offset{31,255,-5,-40,69,180}, short_projection{31,255,-17,17,57,180};
+    using R=NetRelation;
+    require(!track_conflict(a,v,R::Same,&m1,&m1),"aligned same-net VIA0 at 20 nm");
+    for (const auto* bad:{&wide,&offset,&short_projection})
+        require(track_conflict(a,v,R::Same,bad,&m1),"invalid VIA0 narrow M1 exception");
+    require(track_conflict(a,v,R::Different,&m1,&m1),"foreign vertical VIA0");
+    for (int layer:{159,51}) {
+        Rectangle l{layer,255,0,0,40,40},r{layer,256,114,0,154,40};
+        require(!track_conflict(l,r,R::Same) && track_conflict(l,r,R::Different),"37 nm owner split");
+        int own=layer==159 ? 64:74;
+        r.left=40+own;r.right=r.left+40;
+        require(!track_conflict(l,r,R::Same),"inclusive same-net horizontal threshold");
+        --r.left;--r.right;
+        require(track_conflict(l,r,R::Same),"under same-net threshold");
+        r={layer,256,124,0,164,40};
+        require(!track_conflict(l,r,R::Different),"foreign 42 nm horizontal threshold");
+        --r.left;--r.right;require(track_conflict(l,r,R::Different),"foreign below 42 nm");
+        r={layer,256,0,128,40,168};
+        require(!track_conflict(l,r,R::Different),"foreign 44 nm vertical threshold");
+        --r.bottom;--r.top;require(track_conflict(l,r,R::Different),"foreign below 44 nm");
+    }
+    Rectangle l{51,255,0,0,40,40},r{51,255,227,0,267,40};
+    require(track_conflict(l,r,R::Same),"93.5 nm same color VIA1");
+    ++r.left;++r.right;require(!track_conflict(l,r,R::Same),"94 nm same color VIA1");
+    Tracks grid(32,28,2,true,2);
+    const Node source{4,2,2}, neighbor{4,4,2};
+    for (auto relation:{R::Same,R::Different,R::Same}) {
+        Tracks::Bits bits(grid.blocked.size());
+        grid.mark_keepout(bits,source,relation);
+        require(Tracks::has(bits,grid.index(neighbor))==(relation==R::Different),
+                "same-net and foreign via halo caches must stay separate");
+    }
+}
+// A real branch and its cuts must cross each wall on the configured last layer.
+void check_upper_branches() {
+    for (int cap:{2,3,4,5}) {
+        bool horizontal=cap%2==0;
+        int cut_level=2*cap+1;
+        auto attempt=[&](int permitted) {
+            Tracks tracks(30,28,4,true,permitted);
+            for (int t=0;t<=tracks.top;++t) for (int c=0;c<=tracks.last;++c) {
+                if ((horizontal ? c : t)!=15) continue;
+                for (int z=0;z<std::min(cut_level,tracks.levels);++z)
+                    Tracks::mark(tracks.blocked,tracks.index({c,t,z}));
+            }
+            Node a{4,4,0},b{horizontal ? 26:4,horizontal ? 4:38,0};
+            for (Node n:{a,b}) Tracks::mark(tracks.devices,tracks.index(n));
+            Job job{"net",{{a},{b}},false,{}};
+            make_spanning_tree(job);
+            return route_job(tracks,job,{0});
+        };
+        auto route=attempt(cap);
+        if (!route) throw std::runtime_error("forced connection failed on M"+std::to_string(cap));
+        int top=0;
+        for (auto [a,b]:route->edges) top=std::max({top,a.z,b.z});
+        require(top==cut_level,"forced route does not reach target layer");
+        if (cap>2) require(!attempt(cap-1),"lower layer crossed a blocked wall");
+    }
+}
+void check_feedback() {
+    z3::context c; z3::optimize o(c);
+    auto x=c.int_const("x"),flip=c.bool_const("flip");
+    o.add(x>=0 && x<=2);o.minimize(x);
+    z3::expr_vector decisions(c); decisions.push_back(x);decisions.push_back(flip);
+    std::set<std::pair<int,bool>> seen;
+    PlacementFeedback f{std::chrono::steady_clock::now()+std::chrono::seconds(2),[&](const Placement& p){
+        require(seen.emplace(p.width,p.extra_routing_site).second,"duplicate blocked placement");
+        return p.width==1;
+    }};
+    auto p=placement::solve_pool(o,decisions,&f,[&](const z3::model& m){
+        Placement layout{{},{},m.eval(x).get_numeral_int()};
+        layout.extra_routing_site=m.eval(flip,true).is_true();
+        return layout;
+    });
+    require(p.width==1 && seen.size()==3,"same-width retry before wider tier");
+}
+
+void check_negotiation() {
+    Tracks grid(20,28,2,true,2);
+    // build_jobs supplies M0 sites; route_job lands on their device contacts.
+    Job fixed{"fixed",{{{2,2,1}},{{6,2,1}}},false,{}};
+    Job movable{"movable",{{{2,2,1},{2,8,1}},{{6,2,1},{6,8,1}}},false,{}};
+    make_spanning_tree(fixed);
+    make_spanning_tree(movable);
+    Job distant{"distant",{{{14,18,1}},{{18,18,1}}},false,{}};
+    make_spanning_tree(distant);
+    const auto solved=pathfinder(grid,{fixed,movable,distant},1);
+    require(solved[0].connected && solved[1].connected && solved[2].connected,"negotiated alternate M0 landings");
+    auto rival=fixed;
+    rival.name="rival";
+    const auto denied=pathfinder(grid,{fixed,rival},1);
+    require(denied[0].connected!=denied[1].connected,"mandatory shared contact must prevent acceptance");
+    auto blocked=grid;
+    Tracks::mark(blocked.blocked,grid.index({2,2,1}));
+    require(!pathfinder(blocked,{fixed},1).front().connected,"fixed physical obstacles must never become negotiable");
+
+    auto cut=[&](int t,const char* name) {
+        auto p=grid.physical({4,t,2});
+        return NetRoute{name,{},{{p,p}},{0,0,-1},true};
+    };
+    // Two distinct, adjacent VIA0 sites. The spacing halo alone conflicts.
+    std::vector<NegotiatedRoute> adjacent;
+    adjacent.emplace_back(cut(2,"first"),grid);
+    adjacent.emplace_back(cut(4,"second"),grid);
+    NegotiationCosts costs(grid.node_count());
+    for (const auto& route:adjacent) route.account(costs,1);
+    Congestion conflict(grid,costs,adjacent);
+    require(conflict.sites.size()==2 && conflict.pairs==1,"foreign VIA0 spacing in negotiated demand");
+    bool refused=false;
+    try {verify_negotiated_routes(grid,{cut(2,"first"),cut(4,"second")});}
+    catch (const std::logic_error&) {refused=true;}
+    require(refused,"final spacing check independent of historical costs");
+    adjacent[1].account(costs,-1);
+    auto k=grid.index({4,4,2});
+    costs.present=2;
+    ++costs.history[k];
+    require(costs.price(k,4)==24,"base times historical and present costs");
+}
+}
+int main() {check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

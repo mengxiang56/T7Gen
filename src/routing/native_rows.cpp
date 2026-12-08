@@ -1,0 +1,326 @@
+#include "routing/detail.hpp"
+#include "tech/tsmc7/block_contacts.hpp"
+#include "tech/tsmc7/native_contacts.hpp"
+#include "tech/tsmc7/sat_router.hpp"
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <iterator>
+#include <numeric>
+
+namespace stdgen::routing_detail {
+
+// Build all terminal sets before any signal is routed. Include a local
+// singleton when that net recurs elsewhere, even if it is not a cell pin.
+n7::SatGrid sat_grid(Tracks& grid,const std::vector<Job>& jobs,const Placement& p) {
+    n7::SatGrid out{};
+    out.rows=grid.physical_rows;out.width=n7::width(p);out.last_column=grid.last;out.plan_contacts=p.plan_contacts;
+    std::set<Node> seen;
+    std::vector<Node> pending;
+    for (const Job& job:jobs) {
+        n7::SatGrid::Net net{job.name,job.external,{}};
+        for (const auto& group:job.contacts) {
+            net.groups.emplace_back();
+            for (Node a:group) {
+                a.z=0;
+                if (Tracks::has(grid.blocked,grid.index(a))) continue;
+                Tracks::mark(grid.devices,grid.index(a));
+                net.groups.back().push_back(grid.index(a));
+                if (seen.insert(a).second) pending.push_back(a);
+            }
+        }
+        out.nets.push_back(std::move(net));
+    }
+    std::set<std::pair<int,int>> edges;
+    auto edge=[&](Node a,Node b) {
+        int i=grid.index(a),j=grid.index(b);edges.emplace(std::min(i,j),std::max(i,j));
+    };
+    for (size_t i=0;i<pending.size();++i) {
+        auto a=pending[i];
+        for (Node b:grid.neighbors(a)) {
+            if (Tracks::has(grid.blocked,grid.index(b))) continue;
+            if (std::abs(a.z-b.z)==2) {
+                Node cut{a.col,a.track,(a.z+b.z)/2};
+                seen.insert(cut);edge(a,cut);edge(cut,b);
+            } else edge(a,b);
+            if (seen.insert(b).second) pending.push_back(b);
+        }
+    }
+    out.edges.assign(edges.begin(),edges.end());
+    if (grid.cpo_pairs) for (auto pair:*grid.cpo_pairs)
+        out.cpo_pairs.push_back(pair);
+    for (auto a:seen) out.sites.emplace(grid.index(a),n7::SatGrid::Site{grid.physical(a),
+        n7::footprint(a.col,a.track,a.z,out.width,out.rows*n7::height)});
+    for (auto a:seen) {
+        int i=grid.index(a);
+        for (auto j:grid.halo(a,n7::NetRelation::Different)) {
+            if (int(j)<=i || !out.sites.count(j)) continue;
+            auto b=out.sites.at(j).point;
+            bool same=a.z==0 || ((a.z==2 || a.z==4) && grid.geometry_conflict(a,{b.col,b.y/18,b.z},n7::NetRelation::Same));
+            out.conflicts.push_back({i,int(j),1,int(same)});
+        }
+    }
+    return out;
+}
+
+} // namespace stdgen::routing_detail
+
+namespace stdgen {
+using namespace routing_detail;
+
+// Use the same union of strapped MD terminals and their outer/inner landing
+// choices as the planned multirow router. A mixed MP/MD terminal may escape
+// through a PO component in another row, so it imposes no mandatory MD here.
+std::vector<n7::DiffusionGroup> n7::block_diffusions(const Cell& cell,const Placement& block,const Config& cfg) {
+    auto row=block;
+    row.plan_contacts=row.gate_strap_access=true;
+    Config one=cfg;
+    one.rows=1;
+    std::set<std::string> members,present,external(cell.pins.begin(),cell.pins.end());
+    for (auto band:{&row.n,&row.p}) for (const auto& d:*band) {
+        members.insert(d.fet.name);
+        present.insert({d.fet.gate,d.fet.source,d.fet.drain});
+    }
+    for (const auto& d:cell.devices) if (!members.count(d.name))
+        external.insert({d.gate,d.source,d.drain});
+    Cell local{cell.name,{},{}};
+    std::set_intersection(present.begin(),present.end(),external.begin(),external.end(),
+                          std::back_inserter(local.pins));
+    std::vector<DiffusionGroup> out;
+    for (const auto& job:build_jobs(local,row,one,false)) {
+        if (rail(job.name)) continue;
+        for (const auto& group:job.contacts) {
+            if (std::any_of(group.begin(),group.end(),[](Node n){return n.col%2;})) continue;
+            DiffusionGroup g{job.name,{}};
+            for (auto n:group) g.sites.emplace_back(n.col,n.track);
+            out.push_back(std::move(g));
+        }
+    }
+    return out;
+}
+struct n7::RowRouteInputs {
+    RowGeometry devices;
+    std::vector<Job> jobs;
+    std::vector<CpoEndpoint> endpoints;
+};
+
+const std::vector<Job>& routing_detail::row_jobs(const n7::RowRouteInputs& prepared) {
+    return prepared.jobs;
+}
+
+static bool mandatory_double_mp(const n7::CpoEndpoint& end,const std::vector<Job>& jobs) {
+    std::array<bool,2> forced{!end.mp[0].empty(),!end.mp[1].empty()};
+    for (const auto& job:jobs) for (const auto& group:job.contacts) {
+        if (group.empty()) continue;
+        const int side=end.side(n7::y(group.front().track));
+        if (side>=0 && std::all_of(group.begin(),group.end(),[&](Node n){
+            return n.col%2 && n7::x(n.col)==end.axis && end.side(n7::y(n.track))==side;
+        })) forced[side]=true;
+    }
+    return forced[0] && forced[1];
+}
+
+std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell,const Placement& p,const Config& cfg,bool& cpo_rejected) {
+    cpo_rejected=false;
+    auto inputs=std::make_shared<RowRouteInputs>();
+    Config one=cfg;one.rows=1;
+    Cell local=cell;
+    std::set<std::string> pins(cell.pins.begin(),cell.pins.end());
+    std::map<std::string,std::vector<Access>> all;
+    for (int r=0;r<cfg.rows;++r) {
+        auto row=n7::row_view(p,r);
+        local.pins.clear();
+        std::set<std::string> present;
+        for (const auto* band:{&row.p,&row.n}) for (auto& d:*band)
+            present.insert({d.fet.source,d.fet.drain,d.fet.gate});
+        local.pins.assign(present.begin(),present.end());
+        if (!n7::supply_gates_connected(row)) return {};
+        for (auto job:build_jobs(local,row,one,false)) {
+            if (n7::rail(job.name)) {
+                // This group has its own physical rail anchor, not a global signal port.
+                job.name+="@"+std::to_string(r)+":"+std::to_string(all.size());
+            }
+            for (auto sites:job.contacts) {
+                if (sites.empty()) return {};
+                for (auto& n:sites) n.track=n7::global_track(r,n.track);
+                all[job.name].push_back(std::move(sites));
+            }
+        }
+    }
+    // Build PO components on the same row transforms and cut windows as GDS.
+    auto& devices=inputs->devices;
+    auto windows=gate_windows(p,cfg.rows);
+    for (int r=0;r<cfg.rows;++r) {
+        RowGeometry local_geometry;
+        draw(local_geometry,row_view(p,r),{});
+        append_device_row(devices,local_geometry,r,windows,p.fixed_cpo);
+    }
+    for (auto& [name,groups]:all) {
+        using Domain=std::tuple<int,int,int>;
+        std::map<Domain,size_t> first;
+        std::vector<size_t> parents(groups.size());
+        std::iota(parents.begin(),parents.end(),0);
+        auto root=[&](size_t i){while (parents[i]!=i) i=parents[i];return i;};
+        for (size_t i=0;i<groups.size();++i) {
+            std::set<Domain> domains;
+            for (auto n:groups[i]) if (n.col%2) {
+                for (auto [lo,hi]:conducting_spans(devices,17,x(n.col)))
+                    if (lo<y(n.track) && y(n.track)<hi) domains.emplace(n.col,lo,hi);
+            }
+            Access expanded;
+            for (auto n:groups[i]) if (!(n.col%2)) expanded.push_back(n);
+            for (auto domain:domains) {
+                auto [col,lo,hi]=domain;
+                // PO.L.4 limits continuous active poly to 10,000 nm.
+                if (hi-lo>20000) return {};
+                auto [it,fresh]=first.emplace(domain,i);
+                if (!fresh) parents[root(i)]=root(it->second);
+                for (int t=2;t<12*cfg.rows;t+=2) {
+                    int cy=y(t);
+                    if (!signal_track(t) || cy<=lo || cy>=hi) continue;
+                    // A selected split-row contact displaces its local mid-row
+                    // CPO by 8 nm. The final printed contour is checked again.
+                    int a=lo,b=hi;
+                    int mid=t/12*height+height/2;
+                    if (p.fixed_cpo.empty() && a==mid+16) a-=16;
+                    if (p.fixed_cpo.empty() && b==mid-16) b+=16;
+                    if (cy-a>=40 && b-cy>=40 && mp_clear(devices,x(col),cy))
+                        expanded.push_back({col,t,1});
+                }
+            }
+            groups[i]=std::move(expanded);
+        }
+        std::map<size_t,Access> merged;
+        for (size_t i=0;i<groups.size();++i) {
+            auto& g=merged[root(i)];g.insert(g.end(),groups[i].begin(),groups[i].end());
+        }
+        groups.clear();
+        for (auto& [_,sites]:merged) {
+            std::sort(sites.begin(),sites.end());
+            sites.erase(std::unique(sites.begin(),sites.end()),sites.end());
+            if (sites.empty()) return {};
+            groups.push_back(std::move(sites));
+        }
+    }
+    auto& jobs=inputs->jobs;
+    for (auto& [name,groups]:all) if (groups.size()>1 || pins.count(name)) {
+        jobs.push_back({name,std::move(groups),bool(pins.count(name)),{}});
+        make_spanning_tree(jobs.back());
+    }
+    for (const auto& name:pins)
+        if (!n7::rail(name) && name!="VBB" && name!="VPP" && !all.count(name)) return {};
+    inputs->endpoints=cpo_endpoints(devices,p);
+    for (const auto& end:inputs->endpoints) if (mandatory_double_mp(end,jobs)) {
+        cpo_rejected=true;
+        std::cout<<"CPO.R.7 mandatory double MP axis_nm="<<end.axis/2.0<<" cut_y_nm="<<end.cut_y/2.0<<std::endl;
+        return {};
+    }
+    return inputs;
+}
+std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared) {
+    if (!prepared) {
+        bool rejected=false;
+        prepared=prepare_row_route(cell,p,cfg,rejected);
+        if (cpo_rejected) *cpo_rejected=rejected;
+        if (!prepared) {
+            if (rejected && fallback) {fallback->status=SatStatus::Unsat;fallback->detail="mandatory double MP";}
+            return {};
+        }
+    }
+    const auto& devices=prepared->devices;
+    const auto& jobs=row_jobs(*prepared);
+    Tracks grid(n7::last_column(p),cfg.cpp/2,cfg.rows,true,cfg.max_metal_layer);
+    grid.static_m0_protection=cfg.static_m0_protection;
+    grid.variable_via0=!cfg.negotiated_routing;
+    grid.deadline=deadline;
+    grid.devices_layout=&p;
+    // Keep the actual 40 nm M2 end enclosure, including snapped VIA2 axes.
+    for (int z:{4,6}) {
+        if (z>=grid.levels) continue;
+        for (int c=0;c<=grid.last;c+=2) {
+            auto cut=n7::footprint(c,0,z,n7::width(p),cfg.rows*n7::height);
+            auto pad=n7::footprint(c,0,5,n7::width(p),cfg.rows*n7::height);
+            int center=(cut.left+cut.right)/2;
+            if (center-pad.left>=80 && pad.right-center>=80) continue;
+            for (int t=0;t<=grid.top;t+=2) Tracks::mark(grid.blocked,grid.index({c,t,z}));
+        }
+    }
+    // A minimum-area M2 pad must fit inside the cell.
+    if (grid.levels>5 && n7::width(p)<368)
+        for (int c=0;c<=grid.last;++c) for (int t=0;t<=grid.top;++t)
+            Tracks::mark(grid.blocked,grid.index({c,t,5}));
+    for (int t=0;t<=grid.top;++t) {
+        int cy=n7::y(t),h=cfg.rows*n7::height;
+        for (int c=0;c<=grid.last;c+=2) {
+            if (cy<120 || cy>h-120) Tracks::mark(grid.blocked,grid.index({c,t,2}));
+            // VIA1 needs 30 nm of M1 beyond either end of its 20 nm cut.
+            if (grid.levels>4 && (cy<80 || cy>h-80))
+                Tracks::mark(grid.blocked,grid.index({c,t,4}));
+        }
+    }
+    for (auto& job:jobs) for (auto& group:job.contacts) for (Node n:group) {
+        auto contact=n7::footprint(n.col,n.track,0,n7::width(p),cfg.rows*n7::height);
+        for (auto fixed:devices.boxes) if (fixed.layer==179 && fixed.mask==270 &&
+            n7::track_conflict(contact,fixed)) Tracks::mark(grid.blocked,grid.index({n.col,n.track,0}));
+    }
+    auto pairs=std::make_shared<std::set<std::pair<int,int>>>();
+    for (const auto& e:prepared->endpoints) {
+        std::array<std::set<int>,2> choices;
+        for (const auto& job:jobs) for (const auto& group:job.contacts) for (Node n:group) {
+            if (n7::x(n.col)!=e.axis || !(n.col%2)) continue;
+            int side=e.side(n7::y(n.track));
+            if (side<0) continue;
+            int v=grid.index({n.col,n.track,0});
+            if (!e.mp[1-side].empty()) Tracks::mark(grid.blocked,v);
+            else choices[side].insert(v);
+        }
+        for (int a:choices[0]) for (int b:choices[1]) pairs->emplace(std::minmax(a,b));
+    }
+    if (!pairs->empty()) grid.cpo_pairs=pairs;
+    BranchFailures failures;
+    if (std::getenv("STDGEN_TRACE_BRANCH_FAILURES")) grid.failures=&failures;
+    if (grid.failures) for (const auto& job:jobs) {
+        std::cout<<"branch-terminals net="<<job.name<<" groups_nm=";
+        for (const auto& group:job.contacts) {
+            for (size_t i=0;i<group.size();++i) {
+                if (i) std::cout<<'|';
+                std::cout<<n7::x(group[i].col)/2.0<<','<<n7::y(group[i].track)/2.0;
+            }
+            std::cout<<';';
+        }
+        if (job.external) std::cout<<"PORT";
+        std::cout<<'\n';
+    }
+    const int w=n7::width(p), h=cfg.rows*n7::height;
+    std::vector<NetRoute> result;
+    if (fallback) {
+        *fallback=solve_sat(sat_grid(grid,jobs,p),deadline);
+        if (fallback->status==SatStatus::Sat) return std::move(fallback->tracks);
+        return {};
+    }
+    if (cfg.negotiated_routing) {
+        // Ordinary VIA0 must clear the two external boundaries even during negotiation.
+        for (int t=0;t<=grid.top;t+=2) {
+            const auto via=n7::footprint(0,t,2,w,h);
+            if (via.bottom>=100 && via.top<=h-100) continue;
+            for (int c=0;c<=grid.last;c+=2) Tracks::mark(grid.blocked,grid.index({c,t,2}));
+        }
+        result=pathfinder(std::move(grid),jobs,seed);
+    } else {
+        result=run_population(std::move(grid),jobs,seed,true,exhausted);
+    }
+    for (const auto& [key,sample]:failures.edges) {
+        const auto& [net,i,j,reason]=key;
+        std::cout<<"branch-failure net="<<net<<" edge="<<i<<","<<j<<" reason="<<reason
+                 <<" count="<<sample.count;
+        if (sample.cuts) for (Node node:{sample.cuts->first,sample.cuts->second}) {
+            auto box=n7::footprint(node.col,node.track,node.z,w,h);
+            std::cout<<" cut="<<box.layer<<","<<box.mask<<","<<(box.left+box.right)/4.0
+                     <<","<<(box.bottom+box.top)/4.0;
+        }
+        std::cout<<'\n';
+    }
+    return result;
+}
+
+} // namespace stdgen

@@ -1,0 +1,37 @@
+[
+  {
+    "stage": "block_0",
+    "native_and_rebuilt_sha256": "a80f59bb67eefc958aa5bea265270244a3b830ea773df13efe4ea97b728e2813",
+    "bytes": 5574
+  },
+  {
+    "stage": "block_1",
+    "native_and_rebuilt_sha256": "7fff0b71e47c3aea7aa0f9cc3b547f1e5c00da06aad3d3d96612b67f09c1fb1e",
+    "bytes": 1954
+  },
+  {
+    "stage": "block_2",
+    "native_and_rebuilt_sha256": "c7bd609035a8ba21d83dadf3ef37b0fce8cd6f6e09ccd81a35f904fb346f7b73",
+    "bytes": 5761
+  },
+  {
+    "stage": "block_3",
+    "native_and_rebuilt_sha256": "ffba36cbb51151e0c31b119b22c8dbd0ed7f9057ff3c23a75d393ac6ee03c6a1",
+    "bytes": 5761
+  },
+  {
+    "stage": "block_4",
+    "native_and_rebuilt_sha256": "63d1369f5dc6ff14186bf732fa1d51130092311d729c450e6cc957fcec1f55c7",
+    "bytes": 5286
+  },
+  {
+    "stage": "assign_rows",
+    "native_and_rebuilt_sha256": "7be92a2a68b3a4b70fb58bcfcce8714ae0b84c2bd6fe7cc038888aa3015c9214",
+    "bytes": 27402
+  },
+  {
+    "stage": "global_placement",
+    "native_and_rebuilt_sha256": "6b72028e0a96e65087d0366da882eb81c8d43ac7f137e36f6ac9e697f2d34619",
+    "bytes": 11045
+  }
+]
