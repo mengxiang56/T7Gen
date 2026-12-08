@@ -25,8 +25,9 @@
 #include <string_view>
 
 namespace {
-// Config::getValue walks a dotted path; it returns the caller's default when
-// an object/key is absent, and uses nlohmann::json's native conversion otherwise.
+constexpr auto nm_limit = std::numeric_limits<std::int32_t>::max()/4;
+constexpr int cpp_nm = stdgen::n7::pitch/2;
+
 template<class T>
 T field(const nlohmann::json& root, const char* group, const char* key, T fallback) {
     auto parent = root.find(group);
@@ -39,21 +40,28 @@ stdgen::Config load_config(const char* path) {
     if (!input) throw std::runtime_error(std::string("cannot open JSON configuration: ") + path);
     nlohmann::json root;
     input >> root;
+    stdgen::Config c;
+    const auto technology = root.value("technology", std::string(c.technology));
+    if (technology != c.technology)
+        throw std::runtime_error("unknown technology: " + technology);
     auto integer = [&](const char* name) {return field(root, "para", name, 0);};
-    stdgen::Config c{field(root, "paths", "cdlPath", std::string{}),
-                     field(root, "paths", "outputPath", std::string{}),
-                     integer("NUM_ROWS"), integer("GS_RELAX"), integer("VT"), integer("LG"),
-                     integer("LEXT"), integer("CPP"), integer("TFIN"), integer("NPPN") == 1};
-    c.technology = root.value("technology", std::string("asap7"));
+    c.cdl = field(root, "paths", "cdlPath", std::string{});
+    c.output = field(root, "paths", "outputPath", std::string{});
+    c.rows = integer("NUM_ROWS");
+    if (c.rows < 1) throw std::runtime_error("NUM_ROWS must be positive");
+    if (std::int64_t(c.rows)*(stdgen::n7::height/2) > nm_limit)
+        throw std::runtime_error("cell height exceeds 32-bit GDS database coordinates");
+    const auto cpp=integer("CPP"), lg=integer("LG");
+    if ((cpp && cpp!=cpp_nm) || (lg && lg!=8))
+        throw std::runtime_error("H240 requires CPP=57 and LG=8");
     const int limit=c.max_generation_seconds;
     const auto seconds=field(root,"para","H240_SECONDS",nlohmann::json(c.max_generation_seconds));
-    const int minimum=c.rows>1 && c.technology=="tsmc7-h240-p57-svt" ? 0 : 1;
+    const int minimum=c.rows>1 ? 0 : 1;
     if (!seconds.is_number_integer() || seconds<minimum || seconds>limit)
         throw std::runtime_error("H240_SECONDS outside "+std::to_string(minimum)+".."+std::to_string(limit));
     c.seconds=seconds.get<int>();
-    if (c.technology=="tsmc7-h240-p57-svt")
-        c.h240_lef_kit=field(root,"paths","h240LefKit",std::string{});
-    if (c.rows>1 && c.technology=="tsmc7-h240-p57-svt") {
+    c.h240_lef_kit=field(root,"paths","h240LefKit",std::string{});
+    if (c.rows>1) {
         c.global_placer=field(root,"para","H240_GLOBAL_PLACER",c.global_placer);
         if (c.global_placer!="sa" && c.global_placer!="z3")
             throw std::runtime_error("unknown H240_GLOBAL_PLACER: "+c.global_placer);
@@ -93,13 +101,6 @@ stdgen::Config load_config(const char* path) {
     c.complex_channel=integer("H240_COMPLEX_SEARCH")!=0;
     c.library_neighbors = integer("H240_LIBRARY_NEIGHBORS") != 0;
     c.emit_route_alternatives = integer("H240_ROUTE_ALTERNATIVES") != 0;
-    if (c.technology != "asap7" && c.technology != "tsmc7-h240-p57-svt")
-        throw std::runtime_error("unknown technology: " + c.technology);
-    if (c.rows < 1) throw std::runtime_error("NUM_ROWS must be positive");
-    if (c.technology == "asap7" && c.cpp < 2) std::cerr << "MGen: nonpositive or sub-grid CPP produces degenerate physical geometry\n";
-    constexpr std::int64_t nm_limit = std::numeric_limits<std::int32_t>::max()/4;
-    if (216LL*c.rows + 27 + std::abs(static_cast<long long>(c.tfin)) > nm_limit)
-        throw std::runtime_error("cell height exceeds 32-bit GDS database coordinates");
     return c;
 }
 
@@ -122,14 +123,13 @@ void export_macro(const stdgen::Cell& cell,const stdgen::Config& cfg) {
     fs::copy_file(fs::path(dir)/"generated-macro.lef",stem.string()+".lef",fs::copy_options::overwrite_existing);
 }
 
-void print_layout(const stdgen::Placement& layout, const stdgen::Config& config) {
-    std::vector<std::vector<std::string>> sites(2 * config.rows,
+void print_layout(const stdgen::Placement& layout) {
+    std::vector<std::vector<std::string>> sites(2,
         std::vector<std::string>(layout.width + 1, "<blank>"));
     std::size_t field_width = 7;
     for (const auto* devices : {&layout.n, &layout.p}) {
         for (const auto& d : *devices) {
-            const bool p_top = bool(config.nppn) != bool(d.row % 2);
-            auto& stripe = sites.at(2 * d.row + (d.fet.pmos == p_top));
+            auto& stripe = sites.at(d.fet.pmos);
             stripe.at(d.x) = d.flipped ? d.fet.source : d.fet.drain;
             stripe.at(d.x + 1) = d.fet.gate;
             stripe.at(d.x + 2) = d.flipped ? d.fet.drain : d.fet.source;
@@ -145,7 +145,7 @@ void print_layout(const stdgen::Placement& layout, const stdgen::Config& config)
 
 int main(int argc, char** argv) {
     try {
-        if (argc < 3) throw std::runtime_error("usage: MGen CONFIG.json CELL_INDEX [debug]");
+        if (argc != 3) throw std::runtime_error("usage: MGen CONFIG.json CELL_INDEX");
         const std::string_view argument(argv[2]);
         std::size_t index{};
         const char* end = argument.data() + argument.size();
@@ -162,29 +162,21 @@ int main(int argc, char** argv) {
         });
         alarm(cfg.seconds);
         std::cout << cfg.cdl.string() << "\noutput at " << cfg.output.string() << '\n';
-        auto cells = stdgen::read_cdl(cfg.cdl,cfg.technology=="tsmc7-h240-p57-svt");
+        auto cells = stdgen::read_cdl(cfg.cdl);
         if (index >= cells.size())
             throw std::runtime_error("cell index outside input netlist");
         const auto& cell = cells[index];
         if (cell.name.empty() || std::filesystem::path(cell.name).filename() != cell.name)
             throw std::runtime_error("invalid cell name for GDS file");
         std::cout << cell.name << '\n';
-        if (cfg.technology == "tsmc7-h240-p57-svt") {
-            if ((cfg.cpp && cfg.cpp != 57) || (cfg.lg && cfg.lg != 8) || argc > 3)
-                throw std::runtime_error("H240 requires CPP=57, LG=8 and main GDS output");
-            cfg.cpp=57;
-            cfg.lg=8;
-            cfg.nppn=1;
-            stdgen::validate_n7(cell);
-            if (cfg.rows>1) {
-                // Placement has its own deadline. Allow all independent SAT
-                // attempts in the outer fail-safe, including timeout handoff.
-                if (cfg.sat_fallback && cfg.seconds)
-                    alarm(cfg.seconds + cfg.sat_top_k * (cfg.sat_seconds + 1) + 1);
-                stdgen::n7::generate_native_rows(cell,cfg);
-                if (!cfg.h240_lef_kit.empty()) export_macro(cell,cfg);
-                return 0;
-            }
+        stdgen::validate_n7(cell);
+        if (cfg.rows>1) {
+            // Allow all independent SAT attempts in the outer watchdog.
+            if (cfg.sat_fallback && cfg.seconds)
+                alarm(cfg.seconds + cfg.sat_top_k * (cfg.sat_seconds + 1) + 1);
+            stdgen::n7::generate_native_rows(cell,cfg);
+            if (!cfg.h240_lef_kit.empty()) export_macro(cell,cfg);
+            return 0;
         }
         std::vector<stdgen::NetRoute> routes;
         std::vector<stdgen::H240Candidate> candidates;
@@ -194,9 +186,8 @@ int main(int argc, char** argv) {
         std::vector<std::string> width_steps;
         // Small H240 cells keep the established small-order search. For larger
         // problems only commit to the fast placement if it also routes at bound.
-        if (cfg.technology=="tsmc7-h240-p57-svt" && cell.devices.size()>24) {
-            if ((cell.devices.size()/2ULL+2)*57+std::abs(static_cast<long long>(cfg.lext))+128 >
-                static_cast<unsigned long long>(std::numeric_limits<std::int32_t>::max()/4))
+        if (cell.devices.size()>24) {
+            if ((cell.devices.size()/2ULL+2)*cpp_nm+128 > nm_limit)
                 throw std::runtime_error("cell width exceeds 32-bit GDS database coordinates");
             for (bool rail_start:{false,true}) {
                 auto compact=stdgen::n7::paired_diffusion(cell,rail_start);
@@ -208,18 +199,16 @@ int main(int argc, char** argv) {
                 if (routed) break;
             }
         }
-        if (!routed && cfg.complex_channel && cfg.technology=="tsmc7-h240-p57-svt" && cell.devices.size()>24 &&
+        if (!routed && cfg.complex_channel && cell.devices.size()>24 &&
             stdgen::n7::diffusion_lower_bound(cell)>(int(cell.devices.size()/2)+2)*stdgen::n7::pitch) {
             routed=stdgen::n7::search_channel(cell,cfg,layout,routes,cfg.save_width_steps ? &width_steps : nullptr);
             if (routed && alternatives) alternatives->push_back({layout,routes,int(stdgen::n7::TopMetal(routes,stdgen::n7::width(layout)).bars.size())});
         }
         if (!routed) layout=stdgen::place(cell,cfg);
-        const auto magnitude = [](int n) {return std::abs(static_cast<long long>(n));};
-        const auto x_extent = (layout.width / 2LL + 2) * magnitude(cfg.cpp)
-                            + magnitude(cfg.lg) + magnitude(cfg.lext) + 120;
-        if (x_extent > std::numeric_limits<std::int32_t>::max()/4)
+        const auto x_extent = (layout.width / 2LL + 2) * cpp_nm + 128;
+        if (x_extent > nm_limit)
             throw std::runtime_error("cell width exceeds 32-bit GDS database coordinates");
-        if (cfg.technology == "tsmc7-h240-p57-svt" && !routed) {
+        if (!routed) {
             routes = stdgen::route_h240(cell, layout, cfg, alternatives);
         }
         for (const auto* devices : {&layout.n, &layout.p}) {
@@ -233,70 +222,65 @@ int main(int argc, char** argv) {
                           << " - " << adjacent(d.x - 2) << " - " << adjacent(d.x + 2) << '\n';
             }
         }
-        std::cout << "Cell width: " << (layout.reported_width < 0 ? layout.width : layout.reported_width) << "\n---SdcPlacement::printResult() : "
-                  << cell.name << '\n';
-        print_layout(layout, cfg);
-        if (cfg.technology == "asap7") routes = stdgen::route(cell, layout, cfg);
+        std::cout << "Cell width: " << (layout.reported_width < 0 ? layout.width : layout.reported_width)
+                  << "\nPlacement: " << cell.name << '\n';
+        print_layout(layout);
         bool failed = false;
         for (std::size_t i = 0; i < routes.size(); ++i) {
             std::cout << i << " : " << routes[i].name << " - " << int(routes[i].connected) << '\n';
             failed |= !routes[i].connected;
         }
         if (failed) std::cout << "############Failed!\n";
-        // The original treats outputPath as a literal filename prefix (a trailing slash is significant).
+        // outputPath is a literal filename prefix, including any trailing slash.
         const auto output = cfg.output.string() + cell.name + ".gds2";
-        if (cfg.technology == "tsmc7-h240-p57-svt") {
-            if (failed) return 255;
-            stdgen::write_n7(output, cell, layout, routes);
-            if (cfg.emit_route_alternatives) {
-                auto prefix=cfg.output.string()+cell.name;
-                // Publish the list only after writing every named file.
-                std::string manifest;
-                for (size_t i=0;i<candidates.size();++i) {
-                    auto& c=candidates[i];
-                    int sites=stdgen::n7::width(c.placement)/stdgen::n7::pitch;
-                    std::string id=i ? "w"+std::to_string(sites)+"-"+std::to_string(i) : "primary";
-                    auto emit=[&](const std::string& label,bool written=false) {
-                        std::string suffix=label=="primary" ? "" : "."+label;
-                        if (!written) stdgen::write_n7(prefix+suffix+".gds2",cell,c.placement,c.routes);
-                        manifest+=std::to_string(sites)+" "+label+" "+std::to_string(c.jumps)+"\n";
-                    };
-                    emit(id,i==0);
-                    if (c.jumps==1) {
-                        auto pins=stdgen::n7::pin_landings(c.placement,c.routes);
-                        for (size_t j=0;j<pins.size();++j) {
-                            c.placement.pin_landing=pins[j];
-                            emit(id+".m2pin-"+std::to_string(j+1));
-                        }
-                        c.placement.pin_landing={};
+        if (failed) return 255;
+        stdgen::write_n7(output, cell, layout, routes);
+        if (cfg.emit_route_alternatives) {
+            auto prefix=cfg.output.string()+cell.name;
+            // Publish the list only after writing every named file.
+            std::string manifest;
+            for (size_t i=0;i<candidates.size();++i) {
+                auto& c=candidates[i];
+                int sites=stdgen::n7::width(c.placement)/stdgen::n7::pitch;
+                std::string id=i ? "w"+std::to_string(sites)+"-"+std::to_string(i) : "primary";
+                auto emit=[&](const std::string& label,bool written=false) {
+                    std::string suffix=label=="primary" ? "" : "."+label;
+                    if (!written) stdgen::write_n7(prefix+suffix+".gds2",cell,c.placement,c.routes);
+                    manifest+=std::to_string(sites)+" "+label+" "+std::to_string(c.jumps)+"\n";
+                };
+                emit(id,i==0);
+                if (c.jumps==1) {
+                    auto pins=stdgen::n7::pin_landings(c.placement,c.routes);
+                    for (size_t j=0;j<pins.size();++j) {
+                        c.placement.pin_landing=pins[j];
+                        emit(id+".m2pin-"+std::to_string(j+1));
                     }
-                    if (c.placement.metal_style!=stdgen::H240MetalStyle::Compact) {
-                        c.placement.metal_style=stdgen::H240MetalStyle::Compact;
-                        emit(i ? id+".compact" : "compact");
-                    }
-                    c.placement.metal_style=stdgen::H240MetalStyle::ExtendedPins;
-                    emit(i ? id+".extended" : "extended");
-                    if (c.jumps==1) {
-                        c.placement.metal_style=stdgen::H240MetalStyle::Compact;
-                        const std::pair<int,const char*> tracks[]={
-                            {200,".lower"},{280,".upper"},{120,".outer-lower"},{360,".outer-upper"}};
-                        for (auto [center,suffix]:tracks) {
-                            c.placement.isolated_m2_y=center;
-                            emit(id+suffix);
-                        }
+                    c.placement.pin_landing={};
+                }
+                if (c.placement.metal_style!=stdgen::H240MetalStyle::Compact) {
+                    c.placement.metal_style=stdgen::H240MetalStyle::Compact;
+                    emit(i ? id+".compact" : "compact");
+                }
+                c.placement.metal_style=stdgen::H240MetalStyle::ExtendedPins;
+                emit(i ? id+".extended" : "extended");
+                if (c.jumps==1) {
+                    c.placement.metal_style=stdgen::H240MetalStyle::Compact;
+                    const std::pair<int,const char*> tracks[]={
+                        {200,".lower"},{280,".upper"},{120,".outer-lower"},{360,".outer-upper"}};
+                    for (auto [center,suffix]:tracks) {
+                        c.placement.isolated_m2_y=center;
+                        emit(id+suffix);
                     }
                 }
-                std::ofstream list(prefix+".candidates");
-                list.exceptions(std::ios::failbit|std::ios::badbit);
-                list<<manifest;
-                for (const auto& step:width_steps) list<<step;
-                list.close();
             }
-            if (!cfg.h240_lef_kit.empty()) export_macro(cell,cfg);
-            return 0;
+            std::ofstream list(prefix+".candidates");
+            list.exceptions(std::ios::failbit|std::ios::badbit);
+            list<<manifest;
+            for (const auto& step:width_steps) list<<step;
+            list.close();
         }
-        stdgen::write_gds(output, cell, layout, cfg, routes, argc > 3 || failed);
-        return failed ? 255 : 0;
+        if (!cfg.h240_lef_kit.empty()) export_macro(cell,cfg);
+        return 0;
     } catch (const std::exception& e) {
         std::cerr << "MGen: " << e.what() << '\n';
         return 1;

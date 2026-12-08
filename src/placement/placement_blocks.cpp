@@ -21,14 +21,12 @@ namespace stdgen {
 namespace {
 using placement::is_supply;
 
-// Partition the cell into ordered lists of device indices, one per electrical block.
-// SdcPlacement::disperseTransistors walks the drain/source graph, excluding
-// power rails and excluding gate neighbors. Gates still participate in HPWL.
-std::vector<std::vector<size_t>> components(const Cell& cell) {
+// Partition a single row by transistor drain/source connectivity.
+std::vector<std::vector<size_t>> single_row_components(const Cell& cell) {
     std::map<std::string, std::vector<size_t>> incident;
     for (size_t i = 0; i < cell.devices.size(); ++i) {
         const auto& device = cell.devices[i];
-        for (const auto* net : {&device.drain, &device.source, &device.bulk})
+        for (const auto* net : {&device.drain, &device.source})
             if (!is_supply(*net)) incident[*net].push_back(i);
     }
     std::vector<bool> seen(cell.devices.size());
@@ -63,19 +61,6 @@ std::vector<Placement> partial_placement(const Cell& cell, const std::vector<siz
         part.devices.push_back(fet);
     }
     return placement::local_candidates(part,cell,config,feedback,index);
-}
-
-std::vector<std::string> net_order(const Cell& cell) {
-    std::set<std::string> present;
-    std::vector<std::string> ordered;
-    auto add = [&](const std::string& net) {
-        if (present.insert(net).second) ordered.push_back(net);
-    };
-    for (const auto& pin : cell.pins) add(pin);
-    for (const auto& d : cell.devices) {
-        add(d.drain); add(d.gate); add(d.source); add(d.bulk);
-    }
-    return ordered;
 }
 
 using BlockOrder=std::vector<std::vector<size_t>>;
@@ -118,7 +103,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
     for (size_t i=0;i<groups.size();++i) row.push_back(row_var("cpm_"+std::to_string(i)));
     for (const auto& side : devices)
         for (const auto& [device,r] : side) opt.add(r==row[group_of[device-cell.devices.data()]]);
-    const auto nets=net_order(cell);
+    const auto nets=placement::net_order(cell);
     using RowValues=std::array<std::vector<z3::expr>,2>;
     std::vector<RowValues> counts(nrows);
     for (const auto& name : nets)
@@ -528,9 +513,9 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
                            const placement::BlockAlternatives& alternatives, const std::vector<int>& rows,
                            int nrows,const PlacementFeedback* feedback,const Config& config,
                            unsigned order_limit,OrderSearch& search) {
-    if (feedback && nrows>1 && config.technology=="tsmc7-h240-p57-svt" && config.global_placer=="sa")
+    if (feedback && nrows>1 && config.global_placer=="sa")
         return placement::route_sa(cell,alternatives,rows,config,*feedback,order_limit,search.submitted);
-    if (config.complex_channel && config.technology=="tsmc7-h240-p57-svt" && config.rows==1 &&
+    if (config.complex_channel && config.rows==1 &&
         cell.devices.size()>24 && blocks.size()>=5 && blocks.size()<=14) {
         auto result=n7::order_blocks(blocks);
         std::cout<<"H240 subset placement: "<<blocks.size()<<" blocks, "<<n7::width(result)/2<<" nm"<<std::endl;
@@ -539,31 +524,9 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
     z3::context ctx;
     z3::optimize opt(ctx);
     const int max_x = static_cast<int>(cell.devices.size()*3 / nrows) + 6;
-    // The original net index follows the input pins, then newly encountered terminals.
+    const auto ordered_nets = placement::net_order(cell);
     std::unordered_map<std::string,int> net_ids;
-    auto grow = [](auto& table) {
-        if (table.size()+1 >= table.bucket_count()) table.rehash(table.bucket_count()*2);
-    };
-    for (const auto& net : net_order(cell)) {
-        grow(net_ids);
-        net_ids.emplace(net,static_cast<int>(net_ids.size()));
-    }
-    // The constructor first inserts the blank (null pointer), then walks the
-    // input cell's string table to build the pointer-keyed table used by setHPWL.
-    // The null key is fixed. For later cells, rebuild the other keys from the
-    // CDL allocation history. The startup heap for the first cell is unknown.
-    std::unordered_map<std::string,std::size_t> parsed_keys;
-    if (cell.source_index != 0)
-        parsed_keys.insert(cell.parsed_nets.begin(), cell.parsed_nets.end());
-    std::unordered_map<std::size_t,std::string> hpwl_order;
-    grow(hpwl_order);
-    hpwl_order.emplace(0,"");
-    for (const auto& [net,id] : net_ids) {
-        grow(hpwl_order);
-        const auto found = parsed_keys.find(net);
-        const auto key = found == parsed_keys.end() ? static_cast<std::size_t>(id+1) : found->second;
-        hpwl_order.emplace(key,net);
-    }
+    for (const auto& net : ordered_nets) net_ids.emplace(net,static_cast<int>(net_ids.size()));
     net_ids.emplace("",-1);
     const auto width = ctx.int_const("cell_width");
     std::vector<BlockVar> vars;
@@ -611,7 +574,7 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
     const int fixed_width_nm=config.fixed_width_nm;
     if (fixed_width_nm) opt.add(width==2*(fixed_width_nm/57-2));
     for (const auto& b : vars) opt.add(width>=b.x+b.extent);
-    if (feedback && nrows>1 && config.technology=="tsmc7-h240-p57-svt") {
+    if (feedback && nrows>1) {
         // Automatic 3+-row generation reserves four extra sites after placement.
         const int extra_columns=!fixed_width_nm && nrows>=3 ? 8 : 0;
         opt.add(width%2==0);
@@ -620,12 +583,9 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
     if (!fixed_width_nm) opt.minimize(width);
     const auto wire = ctx.int_const("horizontal_wl");
     auto hpwl = ctx.int_val(0);
-    for (const auto& entry : hpwl_order) {
-        const auto& net = entry.second;
+    for (const auto& net : ordered_nets) {
         if (net.empty() || is_supply(net)) continue;
         const auto& pins = locations[net];
-        // The original materializes the net index before its HPWL variables.
-        const auto net_index = ctx.int_val(net_ids.at(net));
         auto lo = ctx.int_const((net+"_lb").c_str()), hi = ctx.int_const((net+"_rb").c_str());
         auto length = ctx.int_const((net+"nhwl").c_str());
         opt.add(lo >= 0); opt.add(hi <= max_x); opt.add(lo <= hi); opt.add(length == hi-lo);
@@ -734,16 +694,11 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
 Placement place(const Cell& cell, const Config& config,const PlacementFeedback* feedback) {
     if (config.rows < 1) throw std::runtime_error("NUM_ROWS must be positive");
     if (cell.devices.empty()) throw std::runtime_error("cell has no active MOS devices");
-    for (const auto& d : cell.devices) {
-        if (config.technology=="asap7" && d.bulk != (d.pmos ? "VDD" : "VSS"))
-            std::cerr << "stdgen: body " << d.bulk << " on " << d.name
-                      << " is represented by the template " << (d.pmos ? "VDD" : "VSS") << " well tie\n";
-    }
     Z3_global_param_set("opt.enable_sat","true");
     Z3_global_param_set("timeout",feedback && config.seconds==0 ? "0" : "5000000");
     Z3_global_param_set("model","true");
-    const bool multi_h240=config.rows>1 && config.technology=="tsmc7-h240-p57-svt";
-    auto groups = multi_h240 ? placement::components_for_h240(cell) : components(cell);
+    const bool multi_h240=config.rows>1;
+    auto groups = multi_h240 ? placement::components_for_h240(cell) : single_row_components(cell);
     std::cout << "Partitioning------ \n";
     for (const auto& group : groups) {
         for (auto index : group) std::cout << index << ' ';
@@ -751,13 +706,11 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     }
     std::cout << "disperseTransistors to " << groups.size() << std::endl;
     if (feedback) std::cout<<"eligible_rows="<<std::min(groups.size(),size_t(config.rows))<<" requested_rows="<<config.rows<<std::endl;
-    if (feedback && config.technology=="tsmc7-h240-p57-svt" && groups.size()<size_t(config.rows))
+    if (feedback && groups.size()<size_t(config.rows))
         throw std::runtime_error("insufficient electrical blocks for occupied rows: requested "+
             std::to_string(config.rows)+", available "+std::to_string(groups.size()));
-    if (!multi_h240 && groups.size() == 1) {
-        if (feedback) return placement::solve_single_block(cell,nullptr,nullptr,feedback,true);
-        return placement::solve_local(cell, true);
-    }
+    if (!multi_h240 && groups.size() == 1)
+        return placement::solve_single_block(cell,nullptr,feedback,true);
     std::vector<std::vector<Placement>> candidates;
     for (const auto& group : groups) {
         if (feedback) std::cout<<"local block "<<candidates.size()<<" devices="<<group.size()<<std::endl;

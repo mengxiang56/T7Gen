@@ -18,8 +18,8 @@ struct Later {
     }
 };
 
-// connectPinSets (0x492ae0) visits a grid point at its first enqueue. The
-// native pairing heap prefers higher g for equal f and has no coordinate tie.
+// In single-row search, each point is visited on its first enqueue.
+// The pairing heap prefers higher g for equal f.
 template<class Goal,class Estimate>
 std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& starts,
                                           Goal goal,Estimate estimate,const std::set<Node>& in_use) {
@@ -160,8 +160,8 @@ std::optional<std::pair<int,Node>> cut_victim(const CutWitness& witness,size_t f
 
 // Each physical terminal is a set of equivalent z=0 landing sites. Upon
 // connecting two sets, retain both sets AND the completed metal as future
-// branch points (SimpleRouter::updateSet at 0x491e60). A diffusion/gate can
-// therefore acquire more than one contact without an unnecessary metal wire.
+// branch points. A diffusion or gate can acquire more than one contact
+// without an unnecessary metal wire.
 std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
                                   const std::vector<std::size_t>& link_order,BranchCutCheck* check) {
     struct Component {
@@ -200,7 +200,7 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
             std::swap(src,dst);
         auto& source=groups[src]; auto& target=groups[dst];
         const bool to_port=target.virtual_pin;
-        auto goal=[&](Node a){return to_port ? a.z==(tracks.n7 ? 3 : 5) : target.members.count(a)!=0;};
+        auto goal=[&](Node a){return to_port ? a.z==3 : target.members.count(a)!=0;};
         long long x=0,y=0,z=0;
         for (Node b:target.sites) {x+=b.col; y+=b.track; z+=level(b);}
         const int count=static_cast<int>(target.sites.size());

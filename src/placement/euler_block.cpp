@@ -178,7 +178,7 @@ public:
         }
     }
 
-    std::vector<Placement> run(const Cell& whole,const Config& config,Clock::time_point check_end) {
+    std::vector<Placement> run(const Cell& whole,Clock::time_point check_end) {
         int minimum=2*int(std::max(edges[0].size(),edges[1].size()));
         size_t limit=0;
         // Widen in half-CPP columns, up to a fully disconnected ordering.
@@ -201,7 +201,7 @@ public:
             Placement p{{},{},entry.first[0]};
             for (int s:{0,1}) for (const auto& site:order[s])
                 (s ? p.p : p.n).push_back({*edges[s][site.step.edge].fet,site.x,site.step.flipped});
-            auto groups=n7::block_diffusions(whole,p,config);
+            auto groups=n7::block_diffusions(whole,p);
             try {
                 if (!n7::block_contacts_feasible(groups,check_end)) continue;
             } catch (const n7::ContactCheckInconclusive&) {
@@ -216,11 +216,11 @@ public:
 };
 }
 
-std::vector<Placement> euler_candidates(const Cell& part,const Cell& whole,const Config& config,
+std::vector<Placement> euler_candidates(const Cell& part,const Cell& whole,
                                         Clock::time_point deadline) {
     auto now=Clock::now();
     if (part.devices.empty() || deadline<=now) return {};
     EulerSearch search(part,now+(deadline-now)/2);
-    return search.run(whole,config,deadline);
+    return search.run(whole,deadline);
 }
 }

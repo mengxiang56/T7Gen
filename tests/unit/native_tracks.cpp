@@ -45,7 +45,7 @@ void check_cpo_endpoints() {
 
 void check_cpo_alternative() {
     Placement p{};p.width=16;
-    Tracks grid(last_column(p),28,2,true,2);
+    Tracks grid(last_column(p),2,2);
     int hi=global_track(1,2);
     const int a=grid.index({3,2,0}),b=grid.index({3,hi,0});
     auto forbidden=std::make_shared<std::set<std::pair<int,int>>>();
@@ -77,7 +77,7 @@ void check_cpo_alternative() {
 
 void check_boundary_cpo_screen() {
     Placement p{};p.width=6;
-    Config cfg{};cfg.rows=2;cfg.cpp=57;cfg.nppn=1;cfg.technology="tsmc7-h240-p57-svt";
+    Config cfg{};cfg.rows=2;
     Cell cell{"fixture",{},{}};
     for (int r:{0,1}) for (bool high:{false,true}) for (int i=0;i<3;++i) {
         auto prefix=std::to_string(r)+(high?"p":"n");
@@ -227,7 +227,7 @@ void check_saved_offset_domains() {
             "saved upper row: 20 cuts and 21 VIA0 must admit one joint plan");
 }
 void check_joint_cut_reselection() {
-    Tracks grid(24,28,2,true,2);
+    Tracks grid(24,2,2);
     Job flexible{"flex",{{{4,2,0},{4,4,0}},{{8,2,0},{8,4,0}}},false,{}};
     Job fixed{"fixed",{{{2,2,0}},{{10,2,0}}},false,{}};
     for (auto job:{&flexible,&fixed}) {
@@ -275,7 +275,7 @@ void check_joint_cut_reselection() {
 }
 void check_grid() {
     for (int rows:{2,3,4}) for (int cap:{2,3,4,5}) {
-        Tracks grid(20,28,rows,true,cap);
+        Tracks grid(20,rows,cap);
         for (int r=0;r<rows;++r) for (int t:{2,4,6,8}) {
             int g=global_track(r,t);
             require(local_track(g)==t && signal_track(g),"mirrored device landing");
@@ -392,7 +392,7 @@ void check_native_contacts() {
     for (auto& device:tied.n) device.fet.source=device.fet.drain="VSS";
     Cell input{"two_row_gate",{"D"},{}};
     Config cfg{};
-    cfg.technology="tsmc7-h240-p57-svt";cfg.rows=2;cfg.cpp=57;cfg.negotiated_routing=false;
+    cfg.rows=2;cfg.negotiated_routing=false;
     auto routes=route_whole(input,tied,cfg,1,std::chrono::steady_clock::now()+std::chrono::seconds(5));
     auto gate=std::find_if(routes.begin(),routes.end(),[](const NetRoute& n){return n.name=="D";});
     require(gate!=routes.end() && gate->connected && gate->terminals.size()==1,
@@ -516,7 +516,7 @@ void check_cut_spacing() {
     Rectangle l{51,255,0,0,40,40},r{51,255,227,0,267,40};
     require(track_conflict(l,r,R::Same),"93.5 nm same color VIA1");
     ++r.left;++r.right;require(!track_conflict(l,r,R::Same),"94 nm same color VIA1");
-    Tracks grid(32,28,2,true,2);
+    Tracks grid(32,2,2);
     const Node source{4,2,2}, neighbor{4,4,2};
     for (auto relation:{R::Same,R::Different,R::Same}) {
         Tracks::Bits bits(grid.blocked.size());
@@ -531,7 +531,7 @@ void check_upper_branches() {
         bool horizontal=cap%2==0;
         int cut_level=2*cap+1;
         auto attempt=[&](int permitted) {
-            Tracks tracks(30,28,4,true,permitted);
+            Tracks tracks(30,4,permitted);
             for (int t=0;t<=tracks.top;++t) for (int c=0;c<=tracks.last;++c) {
                 if ((horizontal ? c : t)!=15) continue;
                 for (int z=0;z<std::min(cut_level,tracks.levels);++z)
@@ -570,7 +570,7 @@ void check_feedback() {
 }
 
 void check_negotiation() {
-    Tracks grid(20,28,2,true,2);
+    Tracks grid(20,2,2);
     // build_jobs supplies M0 sites; route_job lands on their device contacts.
     Job fixed{"fixed",{{{2,2,1}},{{6,2,1}}},false,{}};
     Job movable{"movable",{{{2,2,1},{2,8,1}},{{6,2,1},{6,8,1}}},false,{}};

@@ -14,10 +14,6 @@ int main() {
     // Reconstruct the two diffusion chains and pass them through the same
     // terminal-group builder used by route_whole. All three nets have
     // multiple physical groups even without a signal port declaration.
-    stdgen::Config cfg{};
-    cfg.rows=2;
-    cfg.nppn=1;
-    cfg.technology="tsmc7-h240-p57-svt";
     stdgen::Cell cell{"projection",{},{}};
     stdgen::Placement block{{},{},30};
     for (bool upper:{false,true}) {
@@ -30,7 +26,7 @@ int main() {
             (upper ? block.p : block.n).push_back({fet,22+2*i,false});
         }
     }
-    auto extracted=block_diffusions(cell,block,cfg);
+    auto extracted=block_diffusions(cell,block);
     if (extracted.size()!=6 || block_contacts_feasible(extracted,deadline))
         throw std::logic_error("measured device chains escaped block filtering");
     unsigned legal=0;

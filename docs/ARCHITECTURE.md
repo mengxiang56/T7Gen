@@ -1,6 +1,6 @@
 # MGen 架构与模块说明
 
-MGen 是基于 StdGen 重构演进的 C++17 标准单元版图生成器，当前工程面向 **TSMC 7nm（H240/P57、两鳍 SVT）** 下的多行大单元与标准单元融合大 Pattern 自动版图生成，同时保留 ASAP7 回归通路用于原版等价对照。
+MGen 是 **TSMC 7nm（H240/P57、两鳍 SVT）** 专用的 C++17 标准单元与融合大单元版图生成器，支持单行和多行自动生成。活跃工程已移除历史工艺的生成与回归通路。
 
 ---
 
@@ -8,12 +8,12 @@ MGen 是基于 StdGen 重构演进的 C++17 标准单元版图生成器，当前
 
 ```text
 StdGen/
-├── CMakeLists.txt                # 顶层构建与安装配置（产物 MGen / StdGen / 7 个单测）
+├── CMakeLists.txt                # 顶层构建与安装配置（产物 MGen / StdGen / 5 个 H240 单测）
 ├── src/
 │   ├── core.hpp                  # 核心数据类型（Cell, Placement, Config, NetRoute）与顶层接口
 │   ├── model_pool.hpp            # Z3 模型与搜索池辅助
-│   ├── io/                       # CLI 入口、CDL 解析存储、GDSII 写图
-│   ├── placement/                # 分块、块内布局、行分配、全局拼接
+│   ├── io/                       # CLI 入口、GDSII 写图
+│   ├── placement/                # CDL 解析、分块、块内布局、行分配、全局拼接
 │   ├── routing/                  # 内部头 + 5 个高内聚布线编译单元（静态库 mgen-routing）
 │   └── tech/tsmc7/               # H240/P57 物理规则、接点着色、切口、CPO.R.7、多行与 SAT 桥接
 ├── runtime/
@@ -21,11 +21,10 @@ StdGen/
 │   └── h240_lef/                 # 随可执行文件部署的 LEF 导出与公共模块
 ├── qualification/
 │   └── h240/                     # 正式 MDRC 全库 1,122 邻居验收流水线（catalog_flow、Tcl、配置）
-├── tools/                        # 行数扫描 row_sweep、LVS 评估 evaluate_rows、reproduce.sh、受控库打包
+├── tools/                        # 行数扫描 row_sweep、LVS 评估 evaluate_rows、受控库打包
 ├── tests/
-│   ├── unit/                     # 7 个 C++ 单元测试源码与夹具数据
-│   ├── regression/               # Python 回归脚本（matrix, circuit, placement_models 等）
-│   └── fixtures/                 # 活跃 golden fixtures（original, three-row, h240_nand2）
+│   ├── unit/                     # 5 个 H240 C++ 单元测试源码与夹具数据
+│   └── fixtures/                 # H240 NAND2 冒烟夹具
 ├── third_party/                  # nlohmann/json
 ├── docs/                         # 当前真源架构文档与 MDRC 手册
 ├── archive/
@@ -43,14 +42,14 @@ StdGen/
 
 ## 2. 生成流水线与算法扩展点
 
-H240 多行按整颗网表区分栅与扩散的角色。ASAP7 与 H240 单行沿用原有扩散连通分块与局部布局路径。
+H240 单行沿源漏扩散网分块并执行局部布局。多行按整颗网表区分栅与扩散的角色。Z3 布局按 CDL 端口和器件端子的首次出现顺序建立网络索引。
 
 | 阶段 | 当前实现位置 | 输入 / 输出与扩展方式 |
 |---|---|---|
 | 1. 晶体管分块 | `src/placement/{placement_blocks,h240_blocks}.cpp` | H240 多行沿纯信号扩散网合块并保留等价并联指；单侧超过 8 管时按共栅与共享扩散分组。切开的网按各行 G/D/S 端子数计价。 |
 | 2. 块内布局 | `src/placement/{single_block,euler_block}.cpp` | `local_candidates` 对 H240 多行按宽度、扩散断口、共栅数与水平跨度排序，保留最多 4 种宽度与端面组合。每个候选按整颗网表检查跨块扩散接入。每侧至多 4 管的小块及 DFS 无解的块走限时 Z3。行分配使用各块最窄候选，SA 拼接可切换全部局部候选。块内最多搜索 192,000 个 DFS 节点，DFS 与 Z3 共用不超过 60 秒且不超过剩余总预算四分之一的块预算。 |
 | 3. 块级行分配 | `src/placement/placement_blocks.cpp` (`assign_rows`) | 输入分块结果 → 输出各块行号与预算配额。 |
-| 4. 块级全局拼接 | `src/placement/placement_blocks.cpp` (`global_placement`) | 输入各块局部布局与行号 → 产出整单元器件摆位并通过 `PlacementFeedback::try_route` 对接布线器。H240 多行反馈默认使用 `src/placement/sa_global.cpp`，在固定行分配下退火搜索块序、翻转、局部候选和整站点行偏移；按共扩散、真实共栅、四轨截线负载和线长评分，再用 OD 预算和布线输入实印预筛精排。`para.H240_GLOBAL_PLACER="z3"` 可切回原拼接器。ASAP7 沿用原路径。 |
+| 4. 块级全局拼接 | `src/placement/placement_blocks.cpp` (`global_placement`) | 输入各块局部布局与行号 → 产出整单元器件摆位并通过 `PlacementFeedback::try_route` 对接布线器。H240 多行反馈默认使用 `src/placement/sa_global.cpp`，在固定行分配下退火搜索块序、翻转、局部候选和整站点行偏移。按共扩散、真实共栅、四轨截线负载和线长评分，再用 OD 预算和布线输入实印预筛精排。`para.H240_GLOBAL_PLACER="z3"` 可选用 Z3 拼接器。 |
 | 5. 内部布线 | `src/routing/{detail.hpp, jobs_grid, net_route, search, native_rows, h240_single}.cpp` | 统一封装为静态库 `mgen-routing`。包含网格/MST、A* 与增量切口冲突修复、协商/种群重布、H240 多行整单元调度（含限时 SAT 兜底）及单行搜索。 |
 | 6. 物理检查与写图 | `src/tech/tsmc7/{multirow, row_access, native_contacts, cuts, gate_coloring, layout}.*` 与 `src/io/gds.cpp` | 负责 H240 实印几何生成、供电轨检查、OD 预算、CPO.R.7 端点/边界 PODE 复核、GDSII 写出及 `runtime/h240_lef` 自动导出 LEF。 |
 

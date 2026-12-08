@@ -19,8 +19,7 @@ namespace stdgen::n7 { struct SatGrid; }
 
 namespace stdgen::routing_detail {
 
-// GraphBuilder::setAdjUnidrection (0x473d60): five interior H tracks per row,
-// V tracks on even half-CPP columns. The search graph uses metal levels only.
+// The search graph uses horizontal and vertical metal levels.
 // Intermediate cut levels 2 and 4 are expanded when storing the result.
 struct Node {
     int col, track, z;
@@ -41,7 +40,7 @@ struct Job {
     Node virtual_site{0,0,7};
 };
 
-using Row = std::map<int,std::pair<std::string,int>>;
+using Row = std::map<int,std::string>;
 
 // One observation per failed branch attempt. Keep counts per tree edge and reason.
 struct BranchFailures {
@@ -68,9 +67,8 @@ struct NegotiationCosts {
 class Tracks {
 public:
     using Bits=std::vector<std::uint64_t>;
-    Tracks(int columns,int pitch,int rows,bool h240=false,int cap=2);
-    int last,step,top;
-    bool n7;
+    Tracks(int columns,int rows,int cap=2);
+    int last,top;
     int physical_rows,levels;
     std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::time_point::max();
     bool expired() const {return physical_rows && std::chrono::steady_clock::now()>=deadline;}
@@ -165,9 +163,9 @@ struct Congestion {
     std::vector<size_t> compatible(const std::vector<NegotiatedRoute>& routes) const;
 };
 
-Row row_columns(const std::vector<Placed>& devices, int row,bool h240=false);
+Row row_columns(const std::vector<Placed>& devices);
 void make_spanning_tree(Job& job);
-std::vector<Job> build_jobs(const Cell& cell, const Placement& p, const Config& cfg,bool build_tree=true);
+std::vector<Job> build_jobs(const Cell& cell, const Placement& p, bool build_tree=true);
 int level(Node n);
 int distance(Node a,Node b);
 void record_cut_node(CutRows& rows,Node n,int owner);
@@ -186,8 +184,8 @@ std::vector<NetRoute> pathfinder(Tracks grid,const std::vector<Job>& jobs,unsign
 
 std::vector<NetRoute> run_population(Tracks grid, std::vector<Job> jobs, unsigned long seed,
                                      bool probe, bool* exhausted=nullptr);
-std::vector<NetRoute> search_routes(const Cell& cell, const Placement& placement, const Config& config,
-                                    bool probe, unsigned variant=0, const std::vector<Job>* assigned=nullptr);
+std::vector<NetRoute> search_routes(const Cell& cell, const Placement& placement, bool probe,
+                                     unsigned variant=0, const std::vector<Job>* assigned=nullptr);
 
 n7::SatGrid sat_grid(Tracks& grid, const std::vector<Job>& jobs, const Placement& p);
 const std::vector<Job>& row_jobs(const n7::RowRouteInputs& prepared);

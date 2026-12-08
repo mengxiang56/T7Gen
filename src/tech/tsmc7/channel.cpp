@@ -322,7 +322,7 @@ bool search_channel(const Cell& cell,const Config& cfg,Placement& result,std::ve
         if (ms<=0) return false;
         ++tested;
         p.plan_contacts=true;p.flexible_contacts=true;
-        auto nets=route_channel(p,channel_contacts(cell,p,cfg),std::min<long>(ms,6000),&conflicts);
+        auto nets=route_channel(p,channel_contacts(cell,p),std::min<long>(ms,6000),&conflicts);
         if (nets.empty()) return false;
         best=width(p);result=p;routes=std::move(nets);
         end=refinement_end;

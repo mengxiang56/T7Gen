@@ -71,11 +71,9 @@ using namespace routing_detail;
 // Use the same union of strapped MD terminals and their outer/inner landing
 // choices as the planned multirow router. A mixed MP/MD terminal may escape
 // through a PO component in another row, so it imposes no mandatory MD here.
-std::vector<n7::DiffusionGroup> n7::block_diffusions(const Cell& cell,const Placement& block,const Config& cfg) {
+std::vector<n7::DiffusionGroup> n7::block_diffusions(const Cell& cell,const Placement& block) {
     auto row=block;
     row.plan_contacts=row.gate_strap_access=true;
-    Config one=cfg;
-    one.rows=1;
     std::set<std::string> members,present,external(cell.pins.begin(),cell.pins.end());
     for (auto band:{&row.n,&row.p}) for (const auto& d:*band) {
         members.insert(d.fet.name);
@@ -87,7 +85,7 @@ std::vector<n7::DiffusionGroup> n7::block_diffusions(const Cell& cell,const Plac
     std::set_intersection(present.begin(),present.end(),external.begin(),external.end(),
                           std::back_inserter(local.pins));
     std::vector<DiffusionGroup> out;
-    for (const auto& job:build_jobs(local,row,one,false)) {
+    for (const auto& job:build_jobs(local,row,false)) {
         if (rail(job.name)) continue;
         for (const auto& group:job.contacts) {
             if (std::any_of(group.begin(),group.end(),[](Node n){return n.col%2;})) continue;
@@ -123,7 +121,6 @@ static bool mandatory_double_mp(const n7::CpoEndpoint& end,const std::vector<Job
 std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell,const Placement& p,const Config& cfg,bool& cpo_rejected) {
     cpo_rejected=false;
     auto inputs=std::make_shared<RowRouteInputs>();
-    Config one=cfg;one.rows=1;
     Cell local=cell;
     std::set<std::string> pins(cell.pins.begin(),cell.pins.end());
     std::map<std::string,std::vector<Access>> all;
@@ -135,7 +132,7 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
             present.insert({d.fet.source,d.fet.drain,d.fet.gate});
         local.pins.assign(present.begin(),present.end());
         if (!n7::supply_gates_connected(row)) return {};
-        for (auto job:build_jobs(local,row,one,false)) {
+        for (auto job:build_jobs(local,row,false)) {
             if (n7::rail(job.name)) {
                 // This group has its own physical rail anchor, not a global signal port.
                 job.name+="@"+std::to_string(r)+":"+std::to_string(all.size());
@@ -229,7 +226,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
     }
     const auto& devices=prepared->devices;
     const auto& jobs=row_jobs(*prepared);
-    Tracks grid(n7::last_column(p),cfg.cpp/2,cfg.rows,true,cfg.max_metal_layer);
+    Tracks grid(n7::last_column(p),cfg.rows,cfg.max_metal_layer);
     grid.static_m0_protection=cfg.static_m0_protection;
     grid.variable_via0=!cfg.negotiated_routing;
     grid.deadline=deadline;

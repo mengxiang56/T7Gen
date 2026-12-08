@@ -171,7 +171,7 @@ def main():
         p.error('multirow runs require --seconds in 0..3600')
     args.generator = args.generator.resolve(strict=True)
     config = json.loads(args.config.read_text())
-    if config.get('technology') != 'tsmc7-h240-p57-svt':
+    if config.get('technology', 'tsmc7-h240-p57-svt') != 'tsmc7-h240-p57-svt':
         p.error('expected an H240 technology configuration')
     base = args.config.resolve().parent
     for key in ('h240LefKit', 'h240FixedDevices', 'h240FixedCpo'):
@@ -187,7 +187,7 @@ def main():
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     (root/'single.cdl').write_text(record[0]+'\n')
-    # Preserve the original library and selected index for placement tie-breaking.
+    # Use the supplied library and cell index for each row count.
     (root/'source.cdl').write_bytes(source.read_bytes())
     config['paths']['cdlPath'] = '../source.cdl'
     with ThreadPoolExecutor(max_workers=min(4,len(counts))) as pool:

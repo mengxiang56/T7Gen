@@ -16,19 +16,15 @@ void require(bool ok,const char* message) {
 Config h240(int rows=2) {
     Config cfg{};
     cfg.rows=rows;
-    cfg.nppn=1;
-    cfg.cpp=57;
-    cfg.technology="tsmc7-h240-p57-svt";
     return cfg;
 }
 void rail_loads() {
     const auto path=std::filesystem::path(__FILE__).parent_path()/"data/rail_diffusions.cdl";
-    const auto cells=read_cdl(path,true);
+    const auto cells=read_cdl(path);
     const auto& cell=cells.at(0);
     validate_n7(cell);
     require(cell.devices.size()==4 && !cell.filtered_devices,"missing active MOS");
     require(cells.at(1).filtered_devices==3,"dummy, body or opposite-rail diffusion admitted");
-    require(read_cdl(path).at(0).filtered_devices==4,"changed legacy CDL filtering");
     Placement layout{{},{},4};
     for (const auto& f:cell.devices) {
         auto& band=f.pmos ? layout.p : layout.n;
@@ -75,8 +71,8 @@ void partitions() {
     for (const auto& f:cut.devices) {
         Placement part{{},{},2};
         (f.pmos ? part.p : part.n).push_back({f,0,false});
-        require(n7::block_diffusions(Cell{"only",{}, {f}},part,h240()).empty(),"unexpected internal pad");
-        const auto pads=n7::block_diffusions(cut,part,h240());
+        require(n7::block_diffusions(Cell{"only",{}, {f}},part).empty(),"unexpected internal pad");
+        const auto pads=n7::block_diffusions(cut,part);
         require(pads.size()==1 && pads.front().net=="joint","lost external diffusion at block boundary");
     }
 
@@ -176,10 +172,10 @@ void euler() {
         require(faces.insert(face).second,"duplicate width/end face");
         require(names.size()==part.devices.size() && p.n.size()==6 && p.p.size()==2,"missing device");
         require(equivalent==std::vector<std::string>{"M0","M1","M2"},"parallel symmetry broken incorrectly");
-        require(n7::block_contacts_feasible(n7::block_diffusions(whole,p,cfg),end),"infeasible Euler result");
+        require(n7::block_contacts_feasible(n7::block_diffusions(whole,p),end),"infeasible Euler result");
     }
     part.devices.resize(6);
-    auto single=placement::euler_candidates(part,whole,cfg,end);
+    auto single=placement::euler_candidates(part,whole,end);
     require(!single.empty() && single.front().p.empty(),"missing unilateral Euler layout");
 }
 
@@ -323,14 +319,13 @@ void contact_filter() {
             (p ? tight.p : tight.n).push_back({f,2*i,false});
         }
     }
-    const auto cfg=h240();
     auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);
-    require(!n7::block_contacts_feasible(n7::block_diffusions(cell,tight,cfg),end),
+    require(!n7::block_contacts_feasible(n7::block_diffusions(cell,tight),end),
             "tight MD conflict fixture is feasible");
-    auto candidates=placement::euler_candidates(cell,cell,cfg,end);
+    auto candidates=placement::euler_candidates(cell,cell,end);
     require(!candidates.empty(),"failed to recover from tight MD conflict");
     for (const auto& p:candidates)
-        require(n7::block_contacts_feasible(n7::block_diffusions(cell,p,cfg),end),"accepted infeasible MD layout");
+        require(n7::block_contacts_feasible(n7::block_diffusions(cell,p),end),"accepted infeasible MD layout");
 }
 }
 int main() {

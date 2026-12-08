@@ -4,5 +4,5 @@
 
 namespace stdgen::placement {
 bool is_supply(const std::string&);
-Placement solve_local(const Cell&, bool dump_smt);
+std::vector<std::string> net_order(const Cell&);
 }

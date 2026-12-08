@@ -48,8 +48,6 @@ add_executable(stdgen-rebuilt
   ${tsmc7}/row_access.cpp)
 target_link_libraries(stdgen-rebuilt PRIVATE mgen-local-placement)
 
-add_executable(routing-capacity-check EXCLUDE_FROM_ALL tests/unit/routing_capacity.cpp)
-add_executable(routing-ties-check EXCLUDE_FROM_ALL tests/unit/routing_ties.cpp)
 add_executable(gate-coloring-check EXCLUDE_FROM_ALL tests/unit/gate_coloring.cpp)
 add_executable(h240-metal-access-check EXCLUDE_FROM_ALL tests/unit/h240_metal_access.cpp)
 add_executable(h240-native-tracks-check EXCLUDE_FROM_ALL tests/unit/native_tracks.cpp ${tsmc7}/row_access.cpp)
@@ -59,7 +57,7 @@ add_executable(h240-placement-check EXCLUDE_FROM_ALL tests/unit/h240_placement.c
 target_link_libraries(h240-placement-check PRIVATE mgen-local-placement)
 
 foreach(target h240-sat-router mgen-routing stdgen-rebuilt mgen-local-placement h240-placement-check
-               routing-capacity-check routing-ties-check gate-coloring-check
+               gate-coloring-check
                h240-metal-access-check h240-native-tracks-check h240-block-contacts-check)
   target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -67,7 +65,7 @@ endforeach()
 foreach(target stdgen-rebuilt mgen-local-placement h240-placement-check h240-native-tracks-check h240-block-contacts-check)
   target_include_directories(${target} PRIVATE ${Z3_INCLUDE_DIR})
 endforeach()
-foreach(target routing-capacity-check routing-ties-check h240-native-tracks-check h240-block-contacts-check)
+foreach(target h240-native-tracks-check h240-block-contacts-check)
   target_link_libraries(${target} PRIVATE mgen-routing)
 endforeach()
 target_link_libraries(h240-native-tracks-check PRIVATE ${Z3_LIBRARY})

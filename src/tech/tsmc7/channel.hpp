@@ -6,7 +6,7 @@ struct ChannelNet {
     bool pin;
     std::vector<std::vector<std::pair<int,int>>> contacts;
 };
-std::vector<ChannelNet> channel_contacts(const Cell&,const Placement&,const Config&);
+std::vector<ChannelNet> channel_contacts(const Cell&,const Placement&);
 bool search_channel(const Cell&,const Config&,Placement&,std::vector<NetRoute>&,std::vector<std::string>* steps=nullptr,
                     int initial_seconds=220,int refine_seconds=525);
 std::vector<NetRoute> route_channel(Placement&,const std::vector<ChannelNet>&,unsigned milliseconds,std::vector<int>* conflicts=nullptr,int max_m2_nets=-1,

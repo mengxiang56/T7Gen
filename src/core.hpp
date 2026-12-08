@@ -12,8 +12,8 @@
 namespace stdgen {
 struct Config {
     std::filesystem::path cdl, output;
-    int rows, gs_relax, vt, lg, lext, cpp, tfin, nppn;
-    std::string technology = "asap7";
+    int rows = 0;
+    static constexpr char technology[] = "tsmc7-h240-p57-svt";
     bool emit_route_alternatives = false;
     bool complex_channel = false;
     bool save_width_steps = false;
@@ -42,9 +42,6 @@ struct Cell {
     std::string name;
     std::vector<std::string> pins;
     std::vector<Fet> devices;
-    std::size_t source_index = 0;
-    // Net names in CDL discovery order with estimated original Net_P address offsets.
-    std::vector<std::pair<std::string, std::size_t>> parsed_nets = {};
     std::size_t filtered_devices = 0;
 };
 
@@ -89,10 +86,10 @@ struct Placement {
     std::array<int,2> gap_strap{{-1,-1}}; // optional in-row MP across two facing PODEs
 };
 
-// Physical coordinates use integer nm, matching the recovered writer's drawing units.
-// z=0 is a device contact, 1 the horizontal metal, 2 the via,
-// 3 the vertical metal, 4 the via to the pin metal, 5 the external pin metal.
-struct Point { int x, y, z; int col = -1; }; // logical half-CPP column, also for degenerate physical pitches
+// Routing coordinates encode the column and track. H240 drawing uses the
+// column and track to recover precise half-nanometre geometry.
+// z=0 is a device contact, then odd levels are metals and even levels are vias.
+struct Point { int x, y, z; int col = -1; };
 struct NetRoute {
     std::string name;
     std::vector<Point> terminals;
@@ -101,14 +98,13 @@ struct NetRoute {
     bool connected = true;
     std::vector<std::vector<Point>> paths{};  // individual A* branches, including drawn via levels
 };
-std::vector<Cell> read_cdl(const std::filesystem::path&,bool local_shorts=false);
+std::vector<Cell> read_cdl(const std::filesystem::path&);
 struct PlacementFeedback {
     std::chrono::steady_clock::time_point deadline;
     std::function<bool(const Placement&)> try_route;
     std::function<std::optional<Placement>()> finish_seed_batch{};
 };
 Placement place(const Cell&, const Config&, const PlacementFeedback* = nullptr);
-std::vector<NetRoute> route(const Cell&, const Placement&, const Config&);
 struct H240Candidate {
     Placement placement;
     std::vector<NetRoute> routes;
@@ -117,7 +113,5 @@ struct H240Candidate {
 std::vector<NetRoute> route_h240(const Cell&, Placement&, const Config&, std::vector<H240Candidate>* = nullptr, bool probe_minimum = false);
 void validate_n7(const Cell&);
 void write_n7(const std::filesystem::path&, const Cell&, const Placement&, const std::vector<NetRoute>&);
-void write_gds(const std::filesystem::path&, const Cell&, const Placement&,
-               const Config&, const std::vector<NetRoute>&, bool debug);
 }
 

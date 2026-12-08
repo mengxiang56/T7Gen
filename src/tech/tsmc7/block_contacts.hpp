@@ -13,7 +13,7 @@ struct DiffusionGroup {
     std::string net;
     std::vector<std::pair<int,int>> sites; // half-CPP column, row-local M0 track
 };
-std::vector<DiffusionGroup> block_diffusions(const Cell&,const Placement&,const Config&);
+std::vector<DiffusionGroup> block_diffusions(const Cell&,const Placement&);
 bool block_contacts_feasible(const std::vector<DiffusionGroup>&,
                              std::chrono::steady_clock::time_point deadline);
 }

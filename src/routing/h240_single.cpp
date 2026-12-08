@@ -60,21 +60,21 @@ static void remember_route(WidthChoices& feasible,const Placement& p,
 }
 
 static std::vector<Placement> contact_variants(const Placement& order) {
-    auto low=row_columns(order.n,0,true),high=row_columns(order.p,0,true);
+    auto low=row_columns(order.n),high=row_columns(order.p);
     std::vector<Placement> variants;
     Placement base=order;
     base.flexible_contacts=true;
     base.plan_contacts=true;
     base.gate_strap_access=true;
     for (int c=2;c<order.width;c+=2) {
-        if (low.count(c) && high.count(c) && low.at(c).first!=high.at(c).first) continue;
+        if (low.count(c) && high.count(c) && low.at(c)!=high.at(c)) continue;
         for (int nc:{c-2,c,c+2}) for (int pc:{c-2,c,c+2}) {
             if (low.count(c)!=(nc==c) || high.count(c)!=(pc==c)) continue;
             if (!low.count(nc) || !high.count(pc)) continue;
-            const auto& net=low.at(nc).first;
-            if (net=="VSS" || net=="VDD" || net!=high.at(pc).first) continue;
-            if (nc!=c && high.count((nc+c)/2) && high.at((nc+c)/2).first!=net) continue;
-            if (pc!=c && low.count((pc+c)/2) && low.at((pc+c)/2).first!=net) continue;
+            const auto& net=low.at(nc);
+            if (net=="VSS" || net=="VDD" || net!=high.at(pc)) continue;
+            if (nc!=c && high.count((nc+c)/2) && high.at((nc+c)/2)!=net) continue;
+            if (pc!=c && low.count((pc+c)/2) && low.at((pc+c)/2)!=net) continue;
             auto joined=base;
             joined.md_bridge=c;
             joined.bridge_source_n=nc;
@@ -87,8 +87,8 @@ static std::vector<Placement> contact_variants(const Placement& order) {
         const auto& row=top ? high : low;
         for (int c=2;c<order.width;c+=2)
             if (!row.count(c) && row.count(c-2) && row.count(c+2) &&
-                row.at(c-2).first==row.at(c+2).first &&
-                row.at(c-2).first!="VDD" && row.at(c-2).first!="VSS") gaps[top].push_back(c);
+                row.at(c-2)==row.at(c+2) &&
+                row.at(c-2)!="VDD" && row.at(c-2)!="VSS") gaps[top].push_back(c);
         gaps[top].push_back(-1);
     }
     for (int n:gaps[0]) for (int p:gaps[1]) {
@@ -103,8 +103,8 @@ static std::vector<Placement> contact_variants(const Placement& order) {
 // branches. A mixed diffusion/gate group (a local strap) keeps its options;
 // its actual contacts are checked again with the completed route.
 template<class Evaluate>
-static void route_gate_patterns(const Cell& cell, Placement p,const Config& cfg,Evaluate&& evaluate,int quota) {
-    auto jobs=build_jobs(cell,p,cfg);
+static void route_gate_patterns(const Cell& cell, Placement p,Evaluate&& evaluate,int quota) {
+    auto jobs=build_jobs(cell,p);
     std::map<int,int> allowed;
     for (const auto& job:jobs) for (const auto& group:job.contacts) {
         if (group.empty()) return;
@@ -153,14 +153,14 @@ static void route_gate_patterns(const Cell& cell, Placement p,const Config& cfg,
         for (int track:{-1,2,8,4,6}) {
             p.m2_jumps=track>=0;p.jump_track=std::max(0,track);
             for (unsigned seed=0;seed<2;++seed)
-                evaluate(p,search_routes(cell,p,cfg,true,seed,&fixed));
+                evaluate(p,search_routes(cell,p,true,seed,&fixed));
         }
     };
     choose(choose,0);
 }
 
 template<class Evaluate>
-static void search_widths(const Cell& cell,const Config& config,int ceiling,
+static void search_widths(const Cell& cell,int ceiling,
                           const WidthChoices& feasible,Evaluate&& evaluate) {
     int lower=n7::diffusion_lower_bound(cell);
     // The preceding probes supply an upper bound. Revisit compact orders even
@@ -205,11 +205,11 @@ static void search_widths(const Cell& cell,const Config& config,int ceiling,
             ++inspected;
             if (inspected<=16 && w<=upper) {
                 auto patterned=order;patterned.plan_contacts=true;patterned.flexible_contacts=true;
-                route_gate_patterns(cell,patterned,config,evaluate,4);
+                route_gate_patterns(cell,patterned,evaluate,4);
             }
             for (auto candidate:contact_variants(order)) {
                 if (w<=upper && w<=13*n7::pitch && !n7::long_od_gaps(candidate)) {
-                    auto tree=n7::route_trunks(candidate,build_jobs(cell,candidate,config));
+                    auto tree=n7::route_trunks(candidate,build_jobs(cell,candidate));
                     if (tree) evaluate(candidate,std::move(*tree));
                 }
                 for (int track:{-1,2,8,4,6}) {
@@ -220,14 +220,14 @@ static void search_widths(const Cell& cell,const Config& config,int ceiling,
                         candidate.gate_strap_access=gate_access;
                         int seed_count=track<0 && w<=upper ? 3 : 1;
                         for (int seed=0;seed<seed_count;++seed) {
-                            auto trial=search_routes(cell,candidate,config,true,seed);
+                            auto trial=search_routes(cell,candidate,true,seed);
                             if (track<0 && std::all_of(trial.begin(),trial.end(),[](const auto& n){return n.connected;})) {
                                 std::vector<const NetRoute*> owners;
                                 for (auto& net:trial) owners.push_back(&net);
                                 auto window=n7::contact_window(owners,n7::last_column(candidate),candidate.md_bridge);
                                 auto fixed=candidate;
                                 fixed.cmd_sites=std::move(window.sites);
-                                evaluate(fixed,search_routes(cell,fixed,config,true,seed));
+                                evaluate(fixed,search_routes(cell,fixed,true,seed));
                             }
                             evaluate(candidate,std::move(trial));
                             // The two sides of a 57 nm opening are coupled.
@@ -240,7 +240,7 @@ static void search_widths(const Cell& cell,const Config& config,int ceiling,
                                     fixed.cmd_sites.assign(n7::last_column(candidate)/2+1,-1);
                                     fixed.cmd_sites[c/2-1]=side;fixed.cmd_sites[c/2]=3;
                                     fixed.cmd_sites[c/2+1]=3-side;
-                                    evaluate(fixed,search_routes(cell,fixed,config,true,seed));
+                                    evaluate(fixed,search_routes(cell,fixed,true,seed));
                                 }
                             }
                         }
@@ -256,9 +256,9 @@ static void search_widths(const Cell& cell,const Config& config,int ceiling,
 }
 } // namespace
 
-std::vector<n7::ChannelNet> n7::channel_contacts(const Cell& cell,const Placement& order,const Config& config) {
+std::vector<n7::ChannelNet> n7::channel_contacts(const Cell& cell,const Placement& order) {
     std::vector<ChannelNet> nets;
-    for (const auto& job:build_jobs(cell,order,config,false)) {
+    for (const auto& job:build_jobs(cell,order,false)) {
         ChannelNet net{job.name,job.external,{}};
         for (const auto& group:job.contacts) {
             net.contacts.emplace_back();
@@ -375,7 +375,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         return finished();
     };
     auto try_layout = [&](const Placement& candidate,bool probe=false) {
-        auto trial=search_routes(cell,candidate,config,probe);
+        auto trial=search_routes(cell,candidate,probe);
         if (!candidate.plan_contacts) return evaluate(candidate,std::move(trial));
         std::vector<const NetRoute*> active;
         for (const auto& net:trial) if (net.connected) active.push_back(&net);
@@ -383,14 +383,14 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         if (evaluate(candidate,std::move(trial))) return true;
         auto fixed=candidate;
         fixed.cmd_sites=std::move(window.sites);
-        return evaluate(fixed,search_routes(cell,fixed,config,true));
+        return evaluate(fixed,search_routes(cell,fixed,true));
     };
     const int lower_bound=n7::diffusion_lower_bound(cell);
     if (probe_minimum) {
         if (n7::width(primary)!=lower_bound) return {};
         auto probe_buses=[&](Placement order) {
             order.flexible_contacts=true;
-            n7::route_buses(order,build_jobs(cell,order,config,false),evaluate);
+            n7::route_buses(order,build_jobs(cell,order,false),evaluate);
         };
         probe_buses(primary);
         probe_buses(mirror);
@@ -413,7 +413,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
     if (!probe_minimum || feasible.empty()) {
         for (auto start:{primary,mirror}) {
             start.plan_contacts=true;start.flexible_contacts=true;
-            route_gate_patterns(cell,start,config,evaluate,16);
+            route_gate_patterns(cell,start,evaluate,16);
         }
     }
     if (probe_minimum && feasible.empty()) {
@@ -428,12 +428,12 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         for (const auto* order : orientations) {
             if (!best.first && !best.second) break;
             auto candidate = *order;
-            const auto lower = row_columns(order->n,0,true), upper = row_columns(order->p,0,true);
+            const auto lower = row_columns(order->n), upper = row_columns(order->p);
             for (int col=0;col<=order->width && (best.first || best.second);col+=2) {
                 for (int track : {4,6}) {
                     const auto& stripe = track==4 ? lower : upper;
                     auto contact = stripe.find(col);
-                    if (contact==stripe.end() || !active.count(contact->second.first)) continue;
+                    if (contact==stripe.end() || !active.count(contact->second)) continue;
                     candidate.inner_access_col = col;
                     candidate.inner_access_track = track;
                     if (try_layout(candidate,separated)) break;
@@ -459,9 +459,9 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         auto probe_contacts = [&](Placement order) {
             if (try_layout(order,true)) return;
             for (int track : {4,6}) {
-                const auto stripe=row_columns(track==4 ? order.n : order.p,0,true);
+                const auto stripe=row_columns(track==4 ? order.n : order.p);
                 for (const auto& [col,contact]:stripe) {
-                    if (col%2 || contact.first=="VDD" || contact.first=="VSS") continue;
+                    if (col%2 || contact=="VDD" || contact=="VSS") continue;
                     auto candidate=order;
                     candidate.inner_access_col=col;
                     candidate.inner_access_track=track;
@@ -485,10 +485,10 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
                     }
                     order.md_bridge=-1;
                     if (try_layout(order,true)) break;
-                    const auto n=row_columns(order.n,0,true),p=row_columns(order.p,0,true);
+                    const auto n=row_columns(order.n),p=row_columns(order.p);
                     for (const auto& [col,sd]:n) {
-                        if (col%2 || !p.count(col) || p.at(col).first!=sd.first ||
-                            sd.first=="VSS" || sd.first=="VDD") continue;
+                        if (col%2 || !p.count(col) || p.at(col)!=sd ||
+                            sd=="VSS" || sd=="VDD") continue;
                         order.md_bridge=col;
                         if (try_layout(order,true)) break;
                     }
@@ -542,7 +542,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
             if (clean()) break;
         }
     }
-    if (!probe_minimum) search_widths(cell,config,n7::width(layout),feasible,evaluate);
+    if (!probe_minimum) search_widths(cell,n7::width(layout),feasible,evaluate);
     else std::cout<<"H240 diffusion width lower bound: "<<lower_bound/2<<" nm\n";
     for (auto& [w,patterns]:family_fallbacks) {
         if (!feasible.empty() && w>feasible.begin()->first) break;

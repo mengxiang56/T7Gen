@@ -1,5 +1,6 @@
 #include "model_pool.hpp"
 #include "placement/single_block.hpp"
+#include "placement/placement_internal.hpp"
 #include "placement/euler_block.hpp"
 #include "tech/tsmc7/block_contacts.hpp"
 #include "tech/tsmc7/grid.hpp"
@@ -13,63 +14,6 @@ namespace stdgen::placement {
 namespace {
 using z3::expr;
 using Ids = std::unordered_map<std::string,int>;
-
-// ini(StdCell*) walks the string-keyed net table. The reference libstdc++
-// rehashes before an insertion fills the last bucket (1 -> 2 -> 5 -> 11 ...).
-template<class Map>
-void grow_net_table(Map& table) {
-    if (table.size()+1 >= table.bucket_count()) table.rehash(table.bucket_count()*2);
-}
-
-std::size_t native_chunk(std::size_t bytes) {
-    // x86-64 glibc rounds an in-use request up to a 16-byte boundary.
-    return std::max<std::size_t>(32, (bytes + 8 + 15) & ~std::size_t(15));
-}
-
-Ids number_nets(const Cell& cell, std::vector<std::string>& wirelength_order) {
-    Ids ids;
-    std::vector<std::size_t> keys;
-    std::size_t next_offset = 0;
-    const bool fresh = cell.source_index == 0;
-    auto insert = [&](const std::string& name) {
-        if (ids.count(name)) return;
-        const auto old_buckets = ids.bucket_count();
-        grow_net_table(ids);
-        keys.push_back(fresh ? next_offset : keys.size());
-        ids.emplace(name,static_cast<int>(ids.size()));
-        if (fresh) {
-            // Net_P, its hash node, and the old libstdc++ string representation.
-            next_offset += native_chunk(0x48) + native_chunk(32) + native_chunk(24 + name.size() + 1);
-            if (ids.bucket_count() != old_buckets)
-                next_offset += native_chunk(8 * ids.bucket_count());
-        }
-    };
-    if (!fresh && !cell.parsed_nets.empty()) {
-        for (const auto& [name,offset] : cell.parsed_nets) {
-            insert(name);
-            keys.back() = offset;
-        }
-    } else {
-        for (const auto& pin : cell.pins) insert(pin);
-        for (const auto& fet : cell.devices) {
-            // FINFET_P and its four Pin_sdg objects precede first-seen device nets.
-            if (fresh) next_offset += native_chunk(0x70) + 4 * native_chunk(0x48);
-            for (const auto* pin : {&fet.drain,&fet.gate,&fet.source,&fet.bulk}) insert(*pin);
-        }
-    }
-    // ini() uses Net_P addresses as keys in a second hash table. The first
-    // cell's durable parser allocations give a relative address estimate.
-    // For later cells ParserStorage accounts for reused parser allocations.
-    std::unordered_map<std::size_t,std::string> by_allocation;
-    int id = 0;
-    for (auto& net : ids) {
-        grow_net_table(by_allocation);
-        by_allocation.emplace(keys[net.second],net.first);
-        net.second = id++;
-    }
-    for (const auto& entry : by_allocation) wirelength_order.push_back(entry.second);
-    return ids;
-}
 
 struct Vars {
     const Fet& fet;
@@ -249,17 +193,16 @@ void exclude_dead_diffusions(z3::optimize& opt,const std::vector<Vars>& vars,con
 
 }
 
-Placement solve_single_block(const Cell& cell, ModelObserver observer, const Cell* whole_cell, const PlacementFeedback* feedback, bool enumerate, const Config* block_config,size_t block_index) {
+Placement solve_single_block(const Cell& cell, const Cell* whole_cell, const PlacementFeedback* feedback, bool enumerate, bool check_block_contacts,size_t block_index) {
     if (cell.devices.empty()) throw std::runtime_error("no devices in "+cell.name);
     z3::context c;
     z3::optimize opt(c);
     auto width = c.int_const("cell_width");
-    // Hold constants shared by the reference solver setup and the RPC rules.
     const auto allow_fin_step = c.bool_val(true);
-    const auto minimum_break = c.int_val(2), different_net_break = c.int_val(4);
     const Cell& netlist = whole_cell ? *whole_cell : cell;
-    std::vector<std::string> wirelength_order;
-    const auto ids = number_nets(netlist,wirelength_order);
+    const auto wirelength_order = net_order(netlist);
+    Ids ids;
+    for (const auto& net : wirelength_order) ids.emplace(net,static_cast<int>(ids.size()));
     const int n = std::count_if(cell.devices.begin(),cell.devices.end(),[](const Fet& f){return !f.pmos;});
     const int bound = std::max(n,static_cast<int>(cell.devices.size())-n)*6-3;
     std::vector<Vars> vars;
@@ -285,7 +228,6 @@ Placement solve_single_block(const Cell& cell, ModelObserver observer, const Cel
             opt.add(gate_rule.simplify());
         }
     horizontal_length(opt,netlist,ids,vars,bound,wirelength_order);
-    if (observer) observer(opt);
     remaining(opt,feedback);
     z3::expr_vector decisions(c);
     for (const auto& a:vars) { decisions.push_back(a.x); decisions.push_back(a.flip); }
@@ -299,11 +241,11 @@ Placement solve_single_block(const Cell& cell, ModelObserver observer, const Cel
         std::sort(row->begin(),row->end(),[](const Placed& a,const Placed& b){return a.x<b.x;});
     return result;
     };
-    if (!block_config) return solve_pool(opt,decisions,enumerate ? feedback : nullptr,read);
+    if (!check_block_contacts) return solve_pool(opt,decisions,enumerate ? feedback : nullptr,read);
     unsigned rejects=0;
     std::vector<n7::DiffusionGroup> contacts;
     PlacementFeedback local{feedback->deadline,[&](const Placement& p) {
-        contacts=n7::block_diffusions(netlist,p,*block_config);
+        contacts=n7::block_diffusions(netlist,p);
         if (n7::block_contacts_feasible(contacts,feedback->deadline)) return true;
         std::cout<<"local MD/CM0 rejected block="<<block_index<<" candidate="<<++rejects
                  <<" diffusion_groups="<<contacts.size()<<" columns="<<p.width<<std::endl;
@@ -315,8 +257,8 @@ Placement solve_single_block(const Cell& cell, ModelObserver observer, const Cel
 }
 std::vector<Placement> local_candidates(const Cell& part,const Cell& whole,const Config& config,
                                         const PlacementFeedback* feedback,size_t block_index) {
-    if (config.rows<=1 || config.technology!="tsmc7-h240-p57-svt")
-        return {solve_single_block(part,nullptr,&whole,feedback)};
+    if (config.rows<=1)
+        return {solve_single_block(part,&whole,feedback)};
     using Clock=std::chrono::steady_clock;
     const auto now=Clock::now();
     auto end=now+std::chrono::seconds(60);
@@ -324,10 +266,10 @@ std::vector<Placement> local_candidates(const Cell& part,const Cell& whole,const
     const size_t p=std::count_if(part.devices.begin(),part.devices.end(),[](const Fet& f){return f.pmos;});
     if (std::max(p,part.devices.size()-p)>4) {
         const auto dfs_end=now+(end-now)/2;
-        auto candidates=euler_candidates(part,whole,config,dfs_end);
+        auto candidates=euler_candidates(part,whole,dfs_end);
         if (!candidates.empty()) return candidates;
     }
     PlacementFeedback bounded{end,{}};
-    return {solve_single_block(part,nullptr,&whole,&bounded,false,&config,block_index)};
+    return {solve_single_block(part,&whole,&bounded,false,true,block_index)};
 }
 }

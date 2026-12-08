@@ -408,7 +408,7 @@ class Population {
             ++connected;
             cost+=pool[id-1].wire_cost;
         }
-        if (grid.n7 && !grid.physical_rows) {
+        if (!grid.physical_rows) {
             std::vector<const NetRoute*> owners;
             for (auto id : member.genes) if (id) owners.push_back(&pool[id-1].route);
             const auto plan=n7::plan_cuts(owners,n7::x(grid.last)+n7::pitch,grid.stagger);
@@ -600,8 +600,7 @@ public:
     }
     std::vector<NetRoute> run(bool probe,bool* exhausted=nullptr) {
         if (jobs.empty()) return {};
-        // main 0x415fe3, GARouter::run 0x46fa10. The original dispatches
-        // population tasks to workers; serial evaluation makes a seed repeatable.
+        // Serial population evaluation makes a seed repeatable.
         const std::size_t population_size=grid.physical_rows ? 16 : probe ? 48 : 1000;
         const int max_generations=grid.physical_rows ? 12 : probe ? 1 : 5000;
         std::vector<Candidate> population(population_size,
@@ -724,9 +723,8 @@ std::vector<NetRoute> run_population(Tracks grid, std::vector<Job> jobs, unsigne
     return population.run(probe,exhausted);
 }
 
-std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,const Config& config,bool probe,unsigned variant,const std::vector<Job>* assigned) {
-    if (config.rows<1 || config.rows>(std::numeric_limits<int>::max()-36)/216 ||
-        placement.width<0 || placement.width>(std::numeric_limits<int>::max()-54)/27)
+std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,bool probe,unsigned variant,const std::vector<Job>* assigned) {
+    if (placement.width<0 || placement.width>(std::numeric_limits<int>::max()-2*n7::pitch)/(n7::pitch/2))
         throw std::overflow_error("routing grid dimensions outside supported range");
     auto seed=static_cast<unsigned long>(std::chrono::system_clock::now().time_since_epoch().count());
     if (const char* replay=std::getenv("STDGEN_SEED")) {
@@ -737,20 +735,13 @@ std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,
     }
     seed+=variant;
     if (!probe) std::cout<<"GA seed: "<<seed<<'\n';
-    const bool h240=config.technology=="tsmc7-h240-p57-svt";
-    Tracks tracks(h240 ? n7::last_column(placement) : placement.width,config.cpp/2,config.rows,h240);
+    Tracks tracks(n7::last_column(placement),1);
     tracks.m2_jumps=placement.m2_jumps;
     tracks.jump_track=placement.jump_track;
     tracks.stagger=placement.flexible_contacts;
     tracks.bridge=placement.md_bridge;
     tracks.plan_contacts=placement.plan_contacts;
-    return run_population(std::move(tracks),assigned ? *assigned : build_jobs(cell,placement,config),seed,probe);
+    return run_population(std::move(tracks),assigned ? *assigned : build_jobs(cell,placement),seed,probe);
 }
 
 } // namespace stdgen::routing_detail
-
-namespace stdgen {
-std::vector<NetRoute> route(const Cell& cell,const Placement& placement,const Config& config) {
-    return routing_detail::search_routes(cell,placement,config,false);
-}
-} // namespace stdgen
