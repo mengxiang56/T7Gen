@@ -20,7 +20,10 @@ using Bounds=RouteDiagnostics::Failure;
 std::set<size_t> active_nets(const Tracks& grid,const std::vector<Job>& jobs,
         const std::vector<NetRoute>& routes,const RouteDiagnostics& diagnostics,Bounds& area) {
     std::set<size_t> active,blockers;
-    for (size_t i=0;i<jobs.size();++i) if (!routes[i].connected) {
+    for (size_t i=0;i<jobs.size();++i) {
+        // A port without an M1 pin is incomplete even if its device tree
+        // is connected. Only internal nets can freeze a missing pin.
+        if (routes[i].connected && (!jobs[i].external || routes[i].pin.z==3)) continue;
         active.insert(i);
         auto f=diagnostics.nets.find(jobs[i].name);
         if (f!=diagnostics.nets.end()) {

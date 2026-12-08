@@ -159,6 +159,11 @@ def solve(q):
             return result
         bottoms,tops=ends(ordered,True),ends(reversed(ordered),False)
         for a in vs:
+            # Frozen population pins keep their raw M1 site until the merged
+            # route is shaped and audited. Their metal still blocks other nets.
+            index=fixed_sites.get(a)
+            if index in frozen and fixed_pins[index]==a:
+                continue
             available=[z3.And(free,z3.ULE(bottoms[a],k-80),z3.UGE(tops[a],k+80))
                        for k,free in windows.items() if 0<=k-80 and k+80<=h]
             s.add(z3.Implies(z3.Bool('pin'+str(a)),z3.PbGe([(f,1) for f in available],2) if len(available)>=2 else False))

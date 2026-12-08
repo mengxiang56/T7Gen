@@ -1,6 +1,9 @@
 // Inspect the same internal grid and occupation bits used by Population.
 #include "routing/detail.hpp"
-#include "tech/tsmc7/native_contacts.hpp"
+// Exercise the generator's private device drawing path with the real router.
+#define MGEN_TEST_DRAW_DEVICES
+#include "tech/tsmc7/multirow.cpp"
+#undef MGEN_TEST_DRAW_DEVICES
 #include "tech/tsmc7/sat_router.hpp"
 #include "model_pool.hpp"
 #include <iostream>
@@ -11,6 +14,103 @@ using namespace stdgen;
 using namespace stdgen::routing_detail;
 using namespace stdgen::n7;
 void require(bool condition,const char* error) {if (!condition) throw std::runtime_error(error);}
+void check_population_contact_coloring() {
+    Placement p{{},{},2};
+    p.plan_contacts=true;
+    Config cfg{};cfg.rows=2;
+    Tracks grid(last_column(p),cfg.rows,2);
+    std::vector<Job> jobs;
+    for (bool high:{false,true}) {
+        std::string net=high ? "upper":"lower";
+        (high?p.p:p.n).push_back({{net,net,"gate",net,high?"VDD":"VSS",high,2},0,false,0});
+        int t=high?6:2;
+        jobs.push_back({net,{{{0,t,1}},{{2,t,1}}},false,{}});
+        make_spanning_tree(jobs.back());
+        for (int c:{0,2}) Tracks::mark(grid.devices,grid.index({c,t,0}));
+    }
+    auto routes=run_population(grid,jobs,1,true);
+    require(routes.size()==2 && routes[0].connected && routes[1].connected,"four routed MD contacts");
+    // Every pair of these four holes conflicts on the same mask. Even
+    // moving one MD to VG leaves a triangle on VD.
+    RowGeometry g;
+    require(!p.extend_pode && draw_devices(g,p,cfg,routes),"exact population contact coloring");
+    for (int mask:{250,270}) {
+        auto count=std::count_if(g.boxes.begin(),g.boxes.end(),[&](const Rectangle& b){
+            return b.layer==179 && b.mask==mask && b.right-b.left==32;
+        });
+        require(count==2,"four mutually conflicting MD contacts require two on each family");
+    }
+    // Without the planned upper MD extension, the same colored contacts
+    // miss the printed diffusion conductor.
+    auto unextended=p;
+    unextended.plan_contacts=false;
+    RowGeometry missed_md;
+    require(!draw_devices(missed_md,unextended,cfg,routes),"reject an unenclosed MD contact");
+    // A central MP conflicts with all four MDs and needs a fifth color.
+    routes.push_back({"gate",{grid.physical({1,4,0})},{},{0,0,-1}});
+    RowGeometry illegal;
+    require(!draw_devices(illegal,p,cfg,routes),"five mutually conflicting signal holes must fail");
+    std::cout<<"Population contact coloring passed (four holes legal, five rejected)\n";
+}
+
+void check_window_port_access() {
+    Placement p{{},{},2};
+    p.n.push_back({{"n0","VSS","g0","active","VSS",false,2},0,false,0});
+    p.n.push_back({{"n1","VSS","g1","outer","VSS",false,2},0,false,1});
+    p.p.push_back({{"p0","VDD","g0","pnode0","VDD",true,2},0,false,0});
+    p.p.push_back({{"p1","VDD","g1","pnode1","VDD",true,2},0,false,1});
+    Config cfg{};cfg.rows=2;
+    Tracks grid(last_column(p),cfg.rows,2);
+    std::vector<Job> jobs={{"outer",{{{2,20,1}}},true,{}},{"active",{{{2,2,1}}},true,{}}};
+    for (const auto& job:jobs) {
+        auto n=job.contacts.front().front();
+        Tracks::mark(grid.devices,grid.index({n.col,n.track,0}));
+    }
+    for (auto& job:jobs) make_spanning_tree(job);
+    auto outer=route_job(grid,jobs.front(),{0});
+    require(outer && outer->pin.z==3,"frozen population port route");
+    auto boxes=routed_metals(*outer,width(p),2*height);
+    require(boxes.size()==1 && boxes[0].layer==31 && boxes[0].top-boxes[0].bottom==200,
+            "outer port has a single raw 100 nm M1 pad");
+    std::vector<NetRoute> routes={*outer,{"active",{},{},{0,0,-1},false}};
+    // Leave the active port one accessible M1 axis with just enough
+    // vertical travel to cover two M2 windows.
+    for (int c=0;c<=grid.last;++c) for (int t=0;t<12;++t)
+        if (c!=2 || t<2 || t>4) Tracks::mark(grid.blocked,grid.index({c,t,3}));
+    auto repair=[&](const Tracks& resources) {
+        return repair_window(resources,jobs,p,routes,{},std::chrono::steady_clock::now()+std::chrono::seconds(15));
+    };
+    auto sat=repair(grid);
+    if (sat.status!=SatStatus::Sat) throw std::runtime_error("frozen port window: "+sat.detail);
+    RowGeometry raw;
+    require(draw_devices(raw,p,cfg,sat.tracks,&sat.rows),"draw merged devices with solved cuts");
+    draw_routing(raw,p,cfg,sat.tracks);
+    std::string detail;
+    require(pin_windows(raw,{"fixture",{"active"},{}},width(p),2,detail),"active port has two raw windows");
+    const Cell both{"fixture",{"outer","active"},{}};
+    require(!pin_windows(raw,both,width(p),2,detail),"unshaped frozen pin must fail the final audit");
+    require(pin_windows(shape_pin_stems(raw,width(p),2),both,width(p),2,detail),
+            "both merged pins must pass the final audit after shaping");
+    // A connected tree with a missing external pin must still be repaired.
+    routes[1]=sat.tracks[1];
+    routes[1].pin={0,0,-1};
+    auto short_stem=grid;
+    for (int t:{3,4}) Tracks::mark(short_stem.blocked,short_stem.index({2,t,3}));
+    auto denied=repair(short_stem);
+    require(denied.status==SatStatus::Unsat && denied.detail.find("core=active")!=std::string::npos,
+            "one raw window must be UNSAT for the active port");
+    // With the full travel restored, a nearer frozen M1 on the same
+    // axis blocks the active stem's second window through its spacing halo.
+    jobs[0]={"outer",{{{2,14,1}}},true,{}};
+    make_spanning_tree(jobs[0]);
+    Tracks::mark(grid.devices,grid.index({2,14,0}));
+    auto near=route_job(grid,jobs[0],{0});
+    require(near && near->pin.y==14*18,"nearer frozen port landing");
+    routes[0]=*near;
+    require(repair(grid).status==SatStatus::Unsat,"frozen M1 must still exclude an active stem");
+    std::cout<<"Frozen 100 nm port SAT, shaped ports passed, short active port "<<denied.detail<<"\n";
+}
+
 void check_md_bridge() {
     Placement p{{},{},6};
     for (int r:{0,1}) {
@@ -712,4 +812,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_population_contact_coloring();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

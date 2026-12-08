@@ -15,6 +15,7 @@ namespace {
 using Clock=std::chrono::steady_clock;
 int row_y(int r,int local) {return r*height+(r%2 ? height-local:local);}
 
+#ifndef MGEN_TEST_DRAW_DEVICES
 // Give the whole-cell router two access sites on either side of the devices.
 void reserve_access_sites(Placement& p,int rows) {
     if (rows<3) return;
@@ -103,6 +104,8 @@ Placement read_fixed_devices(const Cell& cell,const Config& cfg) {
     return p;
 }
 
+#endif
+
 // A square signal contact on either MD or MP can use VD or VG. Resolve
 // the two via families and their two masks on the actual selected landings.
 bool color_signal_contacts(const GateContext& ctx,GateSites sites,Placement& row,bool timed) {
@@ -162,6 +165,12 @@ bool color_signal_contacts(const GateContext& ctx,GateSites sites,Placement& row
 }
 
 bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,const std::vector<NetRoute>& routes,const std::vector<CutPlan>* solved=nullptr) {
+    auto reject=[](const std::string& check,int row=-1) {
+        std::cout<<"draw_devices ";
+        if (row>=0) std::cout<<"row="<<row<<" ";
+        std::cout<<"failed="<<check<<std::endl;
+        return false;
+    };
     int w=width(p);
     const auto windows=gate_windows(p,cfg.rows);
     geometry.box(108,0,0,0,w,cfg.rows*height);
@@ -179,31 +188,46 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
             }
         }
         const auto cuts=solved ? solved->at(r) : native_cuts(owners,w);
-        if (cuts.violations || !contacts_clear(row,nets) ||
-            (row.plan_contacts && contact_window(owners,last_column(row),row.md_bridge).conflicts)) return false;
+        if (cuts.violations) return reject("cuts",r);
+        if (!contacts_clear(row,nets)) return reject("contacts_clear",r);
+        if (row.plan_contacts && contact_window(owners,last_column(row),row.md_bridge).conflicts)
+            return reject("contact_window",r);
         auto gates=routed_gates(nets);
         GateContext context(row);
         auto families=assign_gates(context,gates,holes);
         if (families.valid) row.gate_vd_columns=std::move(families.vd);
         else if (!try_md_family(context,gates,md,row)) {
             gates.insert(gates.end(),md.begin(),md.end());
-            if (!solved || !p.extend_pode || !color_signal_contacts(context,gates,row,cfg.seconds!=0)) return false;
+            if (!color_signal_contacts(context,gates,row,cfg.seconds!=0)) return reject("contact_coloring",r);
         }
         RowGeometry local;
         draw(local,row,nets,&cuts);
         std::string failure;
-        if (!budget_od(local,row,failure)) {
-            std::cout<<"row="<<r<<" "<<failure<<std::endl;
-            return false;
-        }
+        if (!budget_od(local,row,failure)) return reject("budget_od "+failure,r);
         append_device_row(geometry,local,r,windows,p.fixed_cpo);
         for (auto l:local.labels) {
             if (r && row_y(r,l.y)==r*height) continue;
             geometry.text(l.layer,l.name,l.x,row_y(r,l.y),l.type);
         }
     }
-    return md_bridges_ok(geometry,p,windows) && gate_domains_ok(geometry,p,routes) && terminal_geometry_ok(geometry,routes);
+    if (!md_bridges_ok(geometry,p,windows)) return reject("md_bridges");
+    if (!gate_domains_ok(geometry,p,routes)) return reject("gate_domains");
+    if (!terminal_geometry_ok(geometry,routes)) return reject("terminal_geometry");
+    return true;
 }
+void draw_routing(RowGeometry& g,const Placement& p,const Config& cfg,const std::vector<NetRoute>& routes) {
+    int w=width(p),h=cfg.rows*height;
+    for (const auto& n:routes) {
+        for (auto b:routed_metals(n,w,h)) {
+            g.boxes.push_back(b);
+            if (b.layer==51) g.box(51,250,b.left,b.bottom,b.right,b.top);
+        }
+        if (n.pin.z==3) g.text(202,n.name,x(n.pin.col),y(n.pin.y/18),31);
+    }
+}
+}
+#ifndef MGEN_TEST_DRAW_DEVICES
+namespace {
 // Audit the final physical rectangles, after any access legalization.
 bool separate_rails_ok(const RowGeometry& g,const Placement& placement,int rows,std::string& failure) {
     int w=width(placement);
@@ -270,17 +294,6 @@ bool legal_m1_stripes(const RowGeometry& g) {
     }
     return true;
 }
-void draw_routing(RowGeometry& g,const Placement& p,const Config& cfg,const std::vector<NetRoute>& routes) {
-    int w=width(p),h=cfg.rows*height;
-    for (const auto& n:routes) {
-        for (auto b:routed_metals(n,w,h)) {
-            g.boxes.push_back(b);
-            if (b.layer==51) g.box(51,250,b.left,b.bottom,b.right,b.top);
-        }
-        if (n.pin.z==3) g.text(202,n.name,x(n.pin.col),y(n.pin.y/18),31);
-    }
-
-}
 }
 
 void generate_native_rows(const Cell& cell,const Config& cfg) {
@@ -305,11 +318,13 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     unsigned seed=1;
     if (auto env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
     unsigned trials=0;
-    auto accept=[&](const Placement& p,const std::vector<NetRoute>& routes,const std::vector<CutPlan>* solved,
+    auto accept=[&](const Placement& p,const std::vector<NetRoute>& routes,const std::vector<CutPlan>* whole_cell_cuts,
                     const std::string& id,unsigned route_seed,int cross,const std::set<int>& occupied,bool wrote) {
         int cell_width=width(p);
         RowGeometry g;
-        if (!draw_devices(g,p,cfg,routes,solved)) {
+        const auto* cuts=whole_cell_cuts;
+        if (!cuts && !window.rows.empty()) cuts=&window.rows;
+        if (!draw_devices(g,p,cfg,routes,cuts)) {
             std::cout<<"route rejected by row contact/cut legalization"<<std::endl;
             return wrote;
         }
@@ -386,7 +401,9 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             report<<cell_width/pitch<<" "<<id<<" "<<top<<" "<<vias.size()<<" "<<occupied.size()<<" "<<cross<<"\n";
             wrote=true;
         };
-        if (solved) {archive(g,id);return wrote;}
+        // Whole-cell SAT supplies complete pin access. A window retains raw
+        // population pins on its frozen trees, together with the solved cuts.
+        if (whole_cell_cuts) {archive(g,id);return wrote;}
         auto direct=shape_pin_stems(g,cell_width,cfg.rows);
         archive(direct,id+"-stem");
         if (wrote && !cfg.emit_route_alternatives) return true;
@@ -523,7 +540,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 continue;
             }
             const std::string method=window.rows.empty()?"native-":"window-";
-            wrote=accept(p,routes,window.rows.empty()?nullptr:&window.rows,method+std::to_string(trials)+"-"+std::to_string(variant),seed+variant,cross,occupied,wrote);
+            wrote=accept(p,routes,nullptr,method+std::to_string(trials)+"-"+std::to_string(variant),seed+variant,cross,occupied,wrote);
             if (!wrote) remember(0);
             if (wrote && !cfg.emit_route_alternatives) break;
         }
@@ -553,7 +570,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 route_seconds+=elapsed-std::chrono::duration<double>(window.elapsed-prior_window).count();
                 auto misses=std::count_if(nets.begin(),nets.end(),[](const auto& n){return !n.connected;});
                 std::cout<<"pode-population stops="<<stops<<" nets="<<nets.size()<<" missing="<<misses<<std::endl;
-                if (!nets.empty() && !misses && accept(item.p,nets,window.rows.empty()?nullptr:&window.rows,
+                if (!nets.empty() && !misses && accept(item.p,nets,nullptr,
                     std::string(window.rows.empty()?"pode-":"window-pode-")+std::to_string(item.trial),
                     seed+item.variant,item.cross,item.occupied,false)) return item.p;
             }
@@ -609,4 +626,5 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     }
     report_time();
 }
+#endif
 }
