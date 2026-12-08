@@ -12,6 +12,7 @@ struct SatGrid {
     std::map<int,Site> sites;
     std::vector<Net> nets;
     std::vector<std::pair<int,int>> edges;
+    std::vector<std::pair<int,int>> cpo_pairs;
     // [site, site, different-owner conflict, same-owner conflict]
     std::vector<std::array<int,4>> conflicts;
 };

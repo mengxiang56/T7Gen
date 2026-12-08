@@ -2,11 +2,144 @@
 #include "../routing.cpp"
 #include "../model_pool.hpp"
 #include <iostream>
+#include <fstream>
 
 namespace {
 using namespace stdgen;
 using namespace stdgen::n7;
 void require(bool condition,const char* error) {if (!condition) throw std::runtime_error(error);}
+void check_cpo_endpoints() {
+    RowGeometry g;
+    Placement p{};p.width=40;
+    auto data=std::filesystem::path(__FILE__).parent_path()/"data/cpo_endpoint_d2.tsv";
+    std::ifstream snapshot(data);
+    require(bool(snapshot),"missing D2 endpoint fixture");
+    char kind;
+    while (snapshot>>kind) {
+        if (kind=='B') {
+            Rectangle b{};snapshot>>b.layer>>b.mask>>b.left>>b.bottom>>b.right>>b.top;
+            g.boxes.push_back(b);
+        } else {
+            Placed d{};snapshot>>d.fet.pmos>>d.row>>d.x>>d.fet.gate;
+            (d.fet.pmos?p.p:p.n).push_back(d);
+        }
+    }
+    auto violations=[&]() {
+        std::set<int> ends;
+        for (const auto& e:cpo_endpoints(g,p)) if (e.violated()) ends.insert(e.axis);
+        return ends;
+    };
+    require(violations()==std::set<int>{285,2223},"printed D2 must fail at 142.5 and 1111.5 nm");
+    for (auto band:{&p.n,&p.p}) for (auto& d:*band) if (x(d.x+1)==285) d.fet.gate="common";
+    require(violations()==std::set<int>{2223},"proven same gate on both components");
+    g.boxes.erase(std::remove_if(g.boxes.begin(),g.boxes.end(),[](auto b){return b.layer==84 && b.mask==2;}),g.boxes.end());
+    for (auto band:{&p.n,&p.p}) band->erase(std::remove_if(band->begin(),band->end(),
+        [](const Placed& d){return x(d.x+1)==2223;}),band->end());
+    g.box(206,28,2215,64,2231,140);
+    require(violations().empty(),"PODE endpoint without MP");
+    std::cout<<"D2 printed endpoints, same-net exemption and uncontacted PODE passed\n";
+}
+
+void check_cpo_alternative() {
+    Placement p{};p.width=16;
+    Tracks grid(last_column(p),28,2,true,2);
+    int hi=global_track(1,2);
+    const int a=grid.index({3,2,0}),b=grid.index({3,hi,0});
+    auto forbidden=std::make_shared<std::set<std::pair<int,int>>>();
+    forbidden->emplace(std::minmax(a,b));
+    grid.cpo_pairs=forbidden;
+    std::vector<Job> jobs={{"low",{{{3,2,0}},{{5,2,0}}},false,{}},
+                           {"high",{{{3,hi,0},{7,hi,0}},{{9,hi,0}}},false,{}}};
+    for (auto& j:jobs) make_spanning_tree(j);
+    auto valid=[&](const std::vector<NetRoute>& routes) {
+        bool alternative=false,forbidden_used=false;
+        if (routes.size()!=2) return false;
+        for (auto& n:routes) {
+            if (!n.connected) return false;
+            for (auto pt:n.terminals) if (n.name=="high") {
+                alternative|=pt.col==7;
+                forbidden_used|=pt.col==3;
+            }
+        }
+        return alternative && !forbidden_used;
+    };
+    Population ga(grid,jobs,1);
+    require(valid(ga.run(true)),"population must use alternate MP");
+    auto solve=[&](){return solve_sat(sat_grid(grid,jobs,p),std::chrono::steady_clock::now()+std::chrono::seconds(15));};
+    auto sat=solve();
+    require(sat.status==SatStatus::Sat && valid(sat.tracks),"SAT must use alternate MP");
+    jobs[1].contacts[0].pop_back();
+    require(solve().status==SatStatus::Unsat,"mandatory double MP must have no SAT solution");
+    std::cout<<"population and SAT alternate MP, mandatory double MP UNSAT passed\n";
+}
+
+void check_boundary_cpo_screen() {
+    Placement p{};p.width=6;
+    Config cfg{};cfg.rows=2;cfg.cpp=57;cfg.nppn=1;cfg.technology="tsmc7-h240-p57-svt";
+    Cell cell{"fixture",{},{}};
+    for (int r:{0,1}) for (bool high:{false,true}) for (int i=0;i<3;++i) {
+        auto prefix=std::to_string(r)+(high?"p":"n");
+        auto gate=i==1 ? "shared" : "g"+std::to_string(r)+std::to_string(i);
+        auto source=i==2 ? (high?"VDD":"VSS") : prefix+std::to_string(i+1);
+        Fet fet{prefix+std::to_string(i),prefix+std::to_string(i),gate,source,high?"VDD":"VSS",high,2};
+        cell.devices.push_back(fet);
+        if (std::find(cell.pins.begin(),cell.pins.end(),gate)==cell.pins.end()) cell.pins.push_back(gate);
+        (high?p.p:p.n).push_back({fet,2*i,false,r});
+    }
+    auto printed=[&](const GateCuts& cuts) {
+        RowGeometry g;
+        for (int r:{0,1}) {
+            RowGeometry local;auto row=row_view(p,r);draw(local,row,{});
+            std::string why;require(budget_od(local,row,why),"fixture needs legal OD");
+            append_device_row(g,local,r,cuts);
+        }
+        return g;
+    };
+    auto before=printed(functional_windows(p,2));
+    auto cuts=gate_windows(p,2);
+    require(cuts[1]==std::vector<int>{pitch/2,x(3),width(p)-pitch/2},"both boundaries open onto PODE");
+    auto after=printed(cuts);
+    require(gate_domains_ok(after,p,{}),"all functional gates retain isolated owners");
+    auto noncut=[](const RowGeometry& g) {
+        std::multiset<std::array<int,6>> boxes;
+        for (auto b:g.boxes) if (b.layer!=17 || b.mask!=11)
+            boxes.insert({b.layer,b.mask,b.left,b.bottom,b.right,b.top});
+        return boxes;
+    };
+    require(noncut(before)==noncut(after),"OD, PODE, contacts and full power rails are preserved");
+    auto ends=cpo_endpoints(after,p);
+    require(std::none_of(ends.begin(),ends.end(),[](const auto& e){return e.different_owners;}),
+            "floating boundary opening removes long-cut endpoint");
+    bool rejected=false;
+    auto inputs=prepare_row_route(cell,p,cfg,rejected);
+    require(inputs && !rejected,"screen admits the repaired contour");
+    int contacts=0;
+    for (const auto& job:inputs->jobs) for (const auto& group:job.contacts) for (auto node:group) {
+        if (!(node.col%2)) continue;
+        NetRoute access{job.name,{{0,18*node.track,0,node.col}},{},{0,0,-1}};
+        require(gate_domains_ok(after,p,{access}),"prepared MP lands on its functional gate");
+        ++contacts;
+    }
+    require(contacts>0,"fixture exercised functional MP landings");
+    for (int edge=0;edge<=cfg.rows;++edge) {
+        require(std::any_of(after.boxes.begin(),after.boxes.end(),[&](const auto& b){
+            return b.layer==180 && b.mask==255+edge%2 && b.left==0 && b.right==width(p) &&
+                   b.bottom<edge*height && edge*height<b.top;
+        }),"continuous full-width supply at each row boundary");
+    }
+    for (auto b:before.boxes) if (b.layer==17 && b.mask==11)
+        p.fixed_cpo.push_back({b.left,b.bottom,b.right,b.top});
+    require(!prepare_row_route(cell,p,cfg,rejected) && rejected,"fixed mandatory dual MP pruned before population");
+    RowGeometry dummy;
+    dummy.box(6,0,-8,64,8,140);
+    require(!boundary_pode(dummy,0),"unmarked dummy centre cannot be opened");
+    dummy.box(206,28,-8,64,8,140);
+    require(boundary_pode(dummy,0),"uncontacted island end");
+    dummy.box(84,2,-20,62,20,106);
+    require(!boundary_pode(dummy,0),"strapped PODE must stay closed");
+    std::cout<<"layout CPO screen, two floating boundary apertures and electrical controls passed\n";
+}
+
 void check_incremental_cuts() {
     CutRow top;
     add_site(top,{26,8,0,false}); // net44
@@ -470,4 +603,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

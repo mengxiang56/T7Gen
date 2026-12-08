@@ -315,6 +315,13 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             std::cout<<"route rejected by row contact/cut legalization"<<std::endl;
             return wrote;
         }
+        for (const auto& e:cpo_endpoints(g,p)) if (e.violated()) {
+            std::cout<<"route rejected CPO.R.7 axis_nm="<<e.axis/2.0<<" cut_y_nm="<<e.cut_y/2.0;
+            for (int side:{0,1}) for (const auto& b:e.mp[side])
+                std::cout<<" mp_box_dbu="<<b.left<<','<<b.bottom<<','<<b.right<<','<<b.top;
+            std::cout<<std::endl;
+            return wrote;
+        }
         draw_routing(g,p,cfg,routes);
         // Verify each modelled transistor on its physical row. Dummy OD
         // and the overall height cannot satisfy the occupancy check.
@@ -363,6 +370,15 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                     devices<<dev.fet.name<<" "<<dev.row<<"\n";
                 devices.close();
                 write_rows(path+".gds2",cell,geometry);
+                if (std::getenv("STDGEN_NATIVE_READBACK")) {
+                    std::ofstream trace(path+".native-geometry");
+                    trace.exceptions(std::ios::badbit|std::ios::failbit);
+                    for (const auto& b:geometry.boxes) trace<<"B "<<b.layer<<" "<<b.mask<<" "<<b.left<<" "<<b.bottom<<" "<<b.right<<" "<<b.top<<"\n";
+                    for (const auto& l:geometry.labels) trace<<"T "<<l.layer<<" "<<l.type<<" "<<l.x<<" "<<l.y<<" "<<l.name<<"\n";
+                    for (auto band:{&p.n,&p.p}) for (const auto& d:*band)
+                        trace<<"G "<<x(d.x+1)<<" "<<row_coordinate(d.row,d.fet.pmos?378:102)<<" "<<d.fet.gate<<"\n";
+                    trace.close();
+                }
             };
             if (!wrote) write_candidate(prefix);
             if (cfg.emit_route_alternatives) write_candidate(prefix+"."+id);
@@ -427,40 +443,52 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                  <<" occupied_rows="<<occupied.size()<<" cross_row_signals="<<cross<<" cap=M"<<cfg.max_metal_layer<<std::endl;
         bool wrote=false;
         auto base=p;
+        // A shift tuple and contact mode fix all FEOL and access domains for this model.
+        // Repeated seeds share the verdict; a different PODE contour is screened afresh.
+        struct Screen { std::shared_ptr<const RowRouteInputs> inputs; bool rejected=false; };
+        std::map<std::tuple<std::vector<int>,bool,bool>,Screen> screens;
         for (unsigned variant=0;variant<16 && Clock::now()<deadline;++variant) {
             p=base;
+            std::vector<int> shifts;
             unsigned choice=trials+variant/2;
             for (int r=0;r<cfg.rows;++r) {
                 const auto& options=offsets[r];
                 int shift=cfg.fixed_devices.empty()?options[choice%options.size()]:0;
                 if (std::find(options.begin(),options.end(),shift)==options.end()) return false;
                 choice/=options.size();
+                shifts.push_back(shift);
                 for (auto band:{&p.n,&p.p}) for (auto& d:*band) if (d.row==r) d.x+=shift;
             }
             p.plan_contacts=(variant%2)!=0;
             if (!cfg.sat_fallback && variant>=8) p.extend_pode=true;
+            auto [screen,fresh]=screens.try_emplace(std::make_tuple(shifts,p.plan_contacts,p.extend_pode));
+            if (fresh) screen->second.inputs=prepare_row_route(cell,p,cfg,screen->second.rejected);
             auto route_start=Clock::now();
             std::cout<<"route-begin trial="<<trials<<" variant="<<variant<<std::endl;
             bool exhausted=false;
             auto folder=checkpoint.layout(p);
             auto record=checkpoint.attempt(folder,p,seed+variant);
             std::vector<NetRoute> routes;
-            if (checkpoint.restore(record,routes,exhausted)) {
+            const bool cpo_rejected=screen->second.rejected;
+            if (cpo_rejected) {
+                std::cout<<"layout-screen rejected trial="<<trials<<" variant="<<variant<<" mandatory double MP"<<std::endl;
+            } else if (checkpoint.restore(record,routes,exhausted)) {
                 std::cout<<"checkpoint-population-hit trial="<<trials<<" variant="<<variant<<std::endl;
-            } else {
+            } else if (screen->second.inputs) {
                 routes=route_whole(cell,p,cfg,seed+variant,cfg.seconds ? std::min(deadline,Clock::now()+std::chrono::seconds(5)) : deadline,
-                                   nullptr,cfg.sat_fallback?&exhausted:nullptr);
+                                   nullptr,cfg.sat_fallback?&exhausted:nullptr,nullptr,screen->second.inputs);
                 checkpoint.save(record,trials,variant,cell_width/2,routes,exhausted);
             }
             auto remember=[&](int missed) {
-                if (!cfg.sat_fallback || routes.empty()) return;
+                if (!cfg.sat_fallback || (routes.empty() && !cpo_rejected)) return;
                 std::string signature;
                 for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band)
                     signature+=d.fet.name+"@"+std::to_string(d.x)+","+std::to_string(d.row)+","+std::to_string(d.flipped)+";";
                 if (tried.count(signature)) return;
                 auto expanded=p; expanded.extend_pode=true;
                 auto seams=gate_windows(expanded,cfg.rows);
-                int common=0;for (const auto& cols:seams.seams) common+=cols.size();
+                int common=0;for (const auto& cols:seams.seams)
+                    common+=std::count_if(cols.begin(),cols.end(),[&](int a){return a>pitch/2 && a<width(p)-pitch/2;});
                 if (std::any_of(seams.stops.begin(),seams.stops.end(),[](const auto& row){return !row.empty();}))
                     expanded.plan_contacts=true;
                 // Prefer the more compact fully routed trial before counting optional
@@ -484,7 +512,9 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             for (const auto& route:routes) if (!route.connected) std::cout<<route.name<<',';
             std::cout<<std::endl;
             if (routes.empty() || missing) {
-                if (exhausted) remember(missing);
+                // Extended PO can change the terminal domains at the same columns.
+                if (cpo_rejected) remember(int(spans.size()));
+                else if (exhausted) remember(missing);
                 std::cout<<"route rejected jobs="<<routes.size()<<" disconnected="<<missing<<std::endl;
                 continue;
             }

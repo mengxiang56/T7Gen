@@ -34,7 +34,7 @@
 #include <unordered_map>
 
 namespace stdgen {
-namespace {
+namespace routing_detail {
 // GraphBuilder::setAdjUnidrection (0x473d60): five interior H tracks per row,
 // V tracks on even half-CPP columns. The search graph uses metal levels only.
 // Intermediate cut levels 2 and 4 are expanded when storing the result.
@@ -57,6 +57,11 @@ struct Job {
     Node virtual_site{0,0,7};
 };
 
+} // namespace routing_detail
+namespace {
+using routing_detail::Access;
+using routing_detail::Node;
+using routing_detail::Job;
 using Row = std::map<int,std::pair<std::string,int>>;
 Row row_columns(const std::vector<Placed>& devices, int row,bool h240=false) {
     Row columns;
@@ -332,6 +337,7 @@ public:
     bool stagger = false;
     bool plan_contacts=false;
     const Placement* devices_layout=nullptr;
+    std::shared_ptr<const std::set<std::pair<int,int>>> cpo_pairs;
     int bridge=-1;
     Bits occupied,blocked,devices;
     std::size_t node_count() const {return (static_cast<std::size_t>(last)+1)*(top+1)*levels;}
@@ -351,6 +357,8 @@ public:
         int w=n7::x(last)+n7::pitch,h=physical_rows*n7::height;
         auto box=[&](Node n,int z){return n7::footprint(n.col,n.track,z,w,h);};
         auto ca=box(a,a.z),cb=box(b,b.z);
+        if (a.z==0 && b.z==0 && cpo_pairs &&
+            cpo_pairs->count(std::minmax(int(index(a)),int(index(b))))) return true;
         if (a.z==2) {
             auto ma=box(a,3),mb=box(b,3);
             if (!variable_via0) return n7::track_conflict(ca,cb,relation,&ma,&mb);
@@ -371,6 +379,15 @@ public:
             for (int c=std::max(0,n.col-dc);c<=std::min(last,n.col+dc);++c)
                 for (int t=std::max(0,n.track-dt);t<=std::min(top,n.track+dt);++t)
                     if (geometry_conflict(n,{c,t,n.z},relation)) it->second.push_back(index({c,t,n.z}));
+            if (n.z==0 && cpo_pairs) {
+                // A PO domain can extend beyond the local spacing halo.
+                int id=index(n);
+                for (auto [a,b]:*cpo_pairs) {
+                    int other=a==id ? b : b==id ? a : -1;
+                    if (other>=0 && std::abs(other/levels/(last+1)-n.track)>dt)
+                        it->second.push_back(other);
+                }
+            }
         }
         return it->second;
     }
@@ -1677,6 +1694,8 @@ static n7::SatGrid sat_grid(Tracks& grid,const std::vector<Job>& jobs,const Plac
         }
     }
     out.edges.assign(edges.begin(),edges.end());
+    if (grid.cpo_pairs) for (auto pair:*grid.cpo_pairs)
+        out.cpo_pairs.push_back(pair);
     for (auto a:seen) out.sites.emplace(grid.index(a),n7::SatGrid::Site{grid.physical(a),
         n7::footprint(a.col,a.track,a.z,out.width,out.rows*n7::height)});
     for (auto a:seen) {
@@ -1720,7 +1739,27 @@ std::vector<n7::DiffusionGroup> n7::block_diffusions(const Cell& cell,const Plac
     }
     return out;
 }
-std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted) {
+struct n7::RowRouteInputs {
+    RowGeometry devices;
+    std::vector<Job> jobs;
+    std::vector<CpoEndpoint> endpoints;
+};
+
+static bool mandatory_double_mp(const n7::CpoEndpoint& end,const std::vector<Job>& jobs) {
+    std::array<bool,2> forced{!end.mp[0].empty(),!end.mp[1].empty()};
+    for (const auto& job:jobs) for (const auto& group:job.contacts) {
+        if (group.empty()) continue;
+        const int side=end.side(n7::y(group.front().track));
+        if (side>=0 && std::all_of(group.begin(),group.end(),[&](Node n){
+            return n.col%2 && n7::x(n.col)==end.axis && end.side(n7::y(n.track))==side;
+        })) forced[side]=true;
+    }
+    return forced[0] && forced[1];
+}
+
+std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell,const Placement& p,const Config& cfg,bool& cpo_rejected) {
+    cpo_rejected=false;
+    auto inputs=std::make_shared<RowRouteInputs>();
     Config one=cfg;one.rows=1;
     Cell local=cell;
     std::set<std::string> pins(cell.pins.begin(),cell.pins.end());
@@ -1746,7 +1785,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
         }
     }
     // Build PO components on the same row transforms and cut windows as GDS.
-    RowGeometry devices;
+    auto& devices=inputs->devices;
     auto windows=gate_windows(p,cfg.rows);
     for (int r=0;r<cfg.rows;++r) {
         RowGeometry local_geometry;
@@ -1800,13 +1839,33 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
             groups.push_back(std::move(sites));
         }
     }
-    std::vector<Job> jobs;
+    auto& jobs=inputs->jobs;
     for (auto& [name,groups]:all) if (groups.size()>1 || pins.count(name)) {
         jobs.push_back({name,std::move(groups),bool(pins.count(name)),{}});
         make_spanning_tree(jobs.back());
     }
     for (const auto& name:pins)
         if (!n7::rail(name) && name!="VBB" && name!="VPP" && !all.count(name)) return {};
+    inputs->endpoints=cpo_endpoints(devices,p);
+    for (const auto& end:inputs->endpoints) if (mandatory_double_mp(end,jobs)) {
+        cpo_rejected=true;
+        std::cout<<"CPO.R.7 mandatory double MP axis_nm="<<end.axis/2.0<<" cut_y_nm="<<end.cut_y/2.0<<std::endl;
+        return {};
+    }
+    return inputs;
+}
+std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared) {
+    if (!prepared) {
+        bool rejected=false;
+        prepared=prepare_row_route(cell,p,cfg,rejected);
+        if (cpo_rejected) *cpo_rejected=rejected;
+        if (!prepared) {
+            if (rejected && fallback) {fallback->status=SatStatus::Unsat;fallback->detail="mandatory double MP";}
+            return {};
+        }
+    }
+    const auto& devices=prepared->devices;
+    const auto& jobs=prepared->jobs;
     Tracks grid(n7::last_column(p),cfg.cpp/2,cfg.rows,true,cfg.max_metal_layer);
     grid.static_m0_protection=cfg.static_m0_protection;
     grid.variable_via0=!cfg.negotiated_routing;
@@ -1843,6 +1902,20 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
         for (auto fixed:devices.boxes) if (fixed.layer==179 && fixed.mask==270 &&
             n7::track_conflict(contact,fixed)) Tracks::mark(grid.blocked,grid.index({n.col,n.track,0}));
     }
+    auto pairs=std::make_shared<std::set<std::pair<int,int>>>();
+    for (const auto& e:prepared->endpoints) {
+        std::array<std::set<int>,2> choices;
+        for (const auto& job:jobs) for (const auto& group:job.contacts) for (Node n:group) {
+            if (n7::x(n.col)!=e.axis || !(n.col%2)) continue;
+            int side=e.side(n7::y(n.track));
+            if (side<0) continue;
+            int v=grid.index({n.col,n.track,0});
+            if (!e.mp[1-side].empty()) Tracks::mark(grid.blocked,v);
+            else choices[side].insert(v);
+        }
+        for (int a:choices[0]) for (int b:choices[1]) pairs->emplace(std::minmax(a,b));
+    }
+    if (!pairs->empty()) grid.cpo_pairs=pairs;
     BranchFailures failures;
     if (std::getenv("STDGEN_TRACE_BRANCH_FAILURES")) grid.failures=&failures;
     if (grid.failures) for (const auto& job:jobs) {
@@ -1873,7 +1946,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
         }
         result=pathfinder(std::move(grid),jobs,seed);
     } else {
-        Population population(std::move(grid),std::move(jobs),seed);
+        Population population(std::move(grid),jobs,seed);
         result=population.run(true,exhausted);
     }
     for (const auto& [key,sample]:failures.edges) {

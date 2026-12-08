@@ -27,7 +27,7 @@ void check(bool ok,const char* reason) { if (!ok) throw std::runtime_error(reaso
 
 Json request(const SatGrid& g) {
     Json q={{"version",1},{"width",g.width},{"rows",g.rows},{"last",g.last_column},
-            {"m2_mirror_setback",m2_side_clearance},{"planned",g.plan_contacts},{"edges",g.edges},{"conflicts",g.conflicts}};
+            {"m2_mirror_setback",m2_side_clearance},{"planned",g.plan_contacts},{"cpo_pairs",g.cpo_pairs},{"edges",g.edges},{"conflicts",g.conflicts}};
     for (auto& [i,s]:g.sites) {
         auto b=s.box;auto p=s.point;
         q["sites"].push_back({i,p.col,p.y/18,p.z,b.layer,b.mask,b.left,b.bottom,b.right,b.top});
@@ -110,6 +110,7 @@ SatRoute decode(const SatGrid& g,const Json& response) {
         } else check(pin==-1,"unexpected SAT pin");
         out.tracks.push_back(std::move(net));
     }
+    for (auto [a,b]:g.cpo_pairs) check(!owner.count(a) || !owner.count(b),"CPO.R.7 double MP");
     for (auto [a,b,different,same]:g.conflicts) if (owner.count(a) && owner.count(b))
         check(!(owner[a]==owner[b]?same:different),"SAT halo conflict");
     for (auto a=shifted.begin();a!=shifted.end();++a) for (auto b=shifted.begin();b!=a;++b) {

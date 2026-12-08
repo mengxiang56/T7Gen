@@ -11,7 +11,7 @@ struct GateCuts {
     const auto& operator[](int edge) const {return seams.at(edge);}
 };
 
-inline GateCuts gate_windows(const Placement& p,int rows) {
+inline GateCuts functional_windows(const Placement& p,int rows) {
     GateCuts plan;
     plan.seams.resize(rows+1);
     plan.stops.resize(rows);
@@ -109,6 +109,136 @@ inline std::vector<Span> conducting_spans(const RowGeometry& g,int layer,int axi
     }
     return raw;
 }
+// A CPO run ends at the last PO stripe that it crosses. On a row boundary
+// a train of standard fillers can extend the opposite end indefinitely.
+// Mirroring a leaf exchanges left and right but preserves electrical domains.
+struct CpoEndpoint {
+    int axis, cut_y;
+    Span below, above;
+    std::array<std::vector<Rectangle>,2> mp;
+    int extension_edge=-1; // boundary feeding this endpoint, if present
+    bool different_owners=false;
+    int side(int cy) const {
+        if (below.first<cy && cy<below.second) return 0;
+        if (above.first<cy && cy<above.second) return 1;
+        return -1;
+    }
+    bool violated() const {return !mp[0].empty() && !mp[1].empty();}
+};
+
+inline std::vector<CpoEndpoint> cpo_endpoints(const RowGeometry& g,const Placement& p) {
+    constexpr int long_cut=6000; // 3 um, in half nm
+    const int w=width(p);
+    std::map<Span,std::vector<Span>> bands;
+    for (const auto& b:g.boxes) if (b.layer==17) {
+        if (b.mask==11) bands[{b.bottom,b.top}].emplace_back(b.left,b.right);
+    }
+    std::vector<CpoEndpoint> result;
+    for (auto& [band,raw]:bands) {
+        std::sort(raw.begin(),raw.end());
+        std::vector<Span> runs;
+        for (auto [lo,hi]:raw) {
+            if (runs.empty() || lo>runs.back().second) runs.emplace_back(lo,hi);
+            else runs.back().second=std::max(runs.back().second,hi);
+        }
+        int mid=(band.first+band.second)/2;
+        for (auto [lo,hi]:runs) {
+            bool left=lo<=0,right=hi>=w;
+            int length=hi-lo;
+            // At the internal row phase, the longest non-through library
+            // extension is two sites. A mirrored copy can also meet itself.
+            // Full-width same-phase strips can repeat at every site boundary.
+            int extension=std::max(length,2*pitch);
+            bool repeat=(band.first<=((mid+height/2)/height)*height &&
+                         ((mid+height/2)/height)*height<=band.second) || (left && right);
+            if (length<long_cut && (!(left || right) || (!repeat && length+extension<long_cut))) continue;
+            for (bool last:{false,true}) {
+                if (length<long_cut && !(last?left:right)) continue;
+                int axis=0;
+                bool found=false;
+                for (const auto& po:g.boxes) {
+                    if (po.layer!=17 || po.mask!=0 || po.right<=lo || po.left>=hi ||
+                        po.bottom>=band.second || po.top<=band.first) continue;
+                    int a=(po.left+po.right)/2;
+                    if (!found || (last ? a>axis : a<axis)) {axis=a;found=true;}
+                }
+                if (!found) continue;
+                CpoEndpoint e{axis,mid,{},{},{}};
+                for (auto s:conducting_spans(g,17,axis)) {
+                    if (s.second==band.first) e.below=s;
+                    if (s.first==band.second) e.above=s;
+                }
+                if (e.below==Span{} || e.above==Span{}) continue;
+                std::array<std::set<std::string>,2> owners;
+                for (auto bandp:{&p.p,&p.n}) for (auto& d:*bandp) if (x(d.x+1)==axis) {
+                    int side=e.side(row_coordinate(d.row,d.fet.pmos?378:102));
+                    if (side>=0) owners[side].insert(d.fet.gate);
+                }
+                if (owners[0].size()==1 && owners[0]==owners[1]) continue;
+                if (last && left) e.extension_edge=0;
+                if (!last && right) e.extension_edge=w;
+                e.different_owners=!owners[0].empty() && !owners[1].empty();
+                // Include printed straps as well as selected square MPs.
+                for (const auto& b:g.boxes) if (b.layer==84 && b.mask==2) {
+                    for (int side:{0,1}) {
+                        auto span=side?e.above:e.below;
+                        if (b.top<=span.first || b.bottom>=span.second) continue;
+                        for (const auto& po:g.boxes) if (po.layer==17 && po.mask==0 &&
+                            (po.left+po.right)/2==axis && po.left<b.right && b.left<po.right &&
+                            std::max({b.bottom,span.first,po.bottom})<std::min({b.top,span.second,po.top})) {
+                            e.mp[side].push_back(b);break;
+                        }
+                    }
+                }
+                result.push_back(std::move(e));
+            }
+        }
+    }
+    return result;
+}
+
+// A boundary aperture joins only two floating dummy PO components. Require a
+// printed PODE across every OD intersection, including subsequently filled OD.
+inline bool boundary_pode(const RowGeometry& row,int axis) {
+    bool marked=false;
+    for (const auto& b:row.boxes) {
+        if (b.right<=axis-8 || b.left>=axis+8) continue;
+        if (b.layer==84 && b.mask==2) return false;
+        if (b.layer!=6 || b.mask!=0) continue;
+        if (std::none_of(row.boxes.begin(),row.boxes.end(),[&](const Rectangle& marker){
+            return marker.layer==206 && marker.mask==28 && marker.left<=axis-8 &&
+                   marker.right>=axis+8 && marker.bottom<=b.bottom && marker.top>=b.top;
+        })) return false;
+        marked=true;
+    }
+    return marked;
+}
+
+inline GateCuts gate_windows(const Placement& p,int rows) {
+    auto plan=functional_windows(p,rows);
+    if (rows<2 || !p.fixed_cpo.empty()) return plan;
+    RowGeometry printed;
+    std::vector<RowGeometry> local(rows);
+    for (int r=0;r<rows;++r) {
+        auto row=row_view(p,r);
+        draw(local[r],row,{});
+        std::string failure;
+        if (!budget_od(local[r],row,failure)) return plan;
+        append_device_row(printed,local[r],r,plan);
+    }
+    for (const auto& end:cpo_endpoints(printed,p)) {
+        int edge=end.cut_y/height;
+        if (!end.different_owners || end.extension_edge<0 || edge<1 || edge>=rows ||
+            end.cut_y!=edge*height) continue;
+        int axis=end.extension_edge==0 ? pitch/2 : width(p)-pitch/2;
+        if (!boundary_pode(local[edge-1],axis) || !boundary_pode(local[edge],axis)) continue;
+        auto& windows=plan.seams[edge];
+        auto at=std::lower_bound(windows.begin(),windows.end(),axis);
+        if (at==windows.end() || *at!=axis) windows.insert(at,axis);
+    }
+    return plan;
+}
+
 inline bool mp_clear(const RowGeometry& g,int cx,int cy) {
     for (int dx:{-57,57}) for (auto [lo,hi]:conducting_spans(g,84,cx+dx)) {
         const int gx=std::abs(dx)-24-20;

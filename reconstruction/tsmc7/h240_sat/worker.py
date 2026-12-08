@@ -34,6 +34,9 @@ def solve(q):
     graph.conflicts={(a,b):(other,own) for a,b,other,own in q['conflicts']}
     s,owner,requirements=encode(graph)
     for v in graph.nodes:s.add(z3.ULE(owner[v],len(graph.groups)))
+    for a, b in q.get('cpo_pairs', []):
+        if a in owner and b in owner:
+            s.add(z3.Or(owner[a] == 0, owner[b] == 0))
     keys={(c,t,z):v for v,(c,t,z,*_) in graph.nodes.items()}
     levels=defaultdict(list)
     for v,site in graph.nodes.items():levels[site[2]].append(v)
