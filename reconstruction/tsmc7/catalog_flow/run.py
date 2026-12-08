@@ -11,6 +11,7 @@ import sys
 import traceback
 
 SRC=Path(__file__).resolve().parent.parent
+from catalog_settings import CatalogSettings
 from configure_fixture_fill import configure
 from fixture_drc_input import flatten
 from library_integration_result import audit
