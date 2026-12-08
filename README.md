@@ -2,7 +2,7 @@
 
 MGen 根据晶体管网表生成标准单元版图。生成器的 C++ 源码、构建配置和验证工具位于 [reconstruction](reconstruction/README.md)。历次实验的结论见 [MGen 交接记录](MGen-HANDOFF.md)。
 
-H240 新单元的全库邻居验收统一从 `run_h240_fixture.sh --full-library` 启动。[运行说明](reconstruction/README.md#h240-正式全库邻居验收) · [运行配置](reconstruction/tsmc7/catalog_config.json)
+**MDRC** 是本项目的 H240 全库邻居验收流程。它以一颗待测单元的 GDS 和 LEF 为输入，与原库 1,122 个型号做邻接测试，统一从 `run_h240_fixture.sh --full-library` 启动。[运行说明](reconstruction/README.md#h240-正式全库邻居验收) · [运行配置](reconstruction/tsmc7/catalog_config.json)
 
 ## 构建与试跑
 
