@@ -1,11 +1,14 @@
 // Inspect the same internal grid and occupation bits used by Population.
-#include "../routing.cpp"
+#include "../routing/detail.hpp"
+#include "../tsmc7/native_contacts.hpp"
+#include "../tsmc7/sat_router.hpp"
 #include "../model_pool.hpp"
 #include <iostream>
 #include <fstream>
 
 namespace {
 using namespace stdgen;
+using namespace stdgen::routing_detail;
 using namespace stdgen::n7;
 void require(bool condition,const char* error) {if (!condition) throw std::runtime_error(error);}
 void check_cpo_endpoints() {
@@ -63,8 +66,7 @@ void check_cpo_alternative() {
         }
         return alternative && !forbidden_used;
     };
-    Population ga(grid,jobs,1);
-    require(valid(ga.run(true)),"population must use alternate MP");
+    require(valid(run_population(grid,jobs,1,true)),"population must use alternate MP");
     auto solve=[&](){return solve_sat(sat_grid(grid,jobs,p),std::chrono::steady_clock::now()+std::chrono::seconds(15));};
     auto sat=solve();
     require(sat.status==SatStatus::Sat && valid(sat.tracks),"SAT must use alternate MP");
@@ -114,7 +116,7 @@ void check_boundary_cpo_screen() {
     auto inputs=prepare_row_route(cell,p,cfg,rejected);
     require(inputs && !rejected,"screen admits the repaired contour");
     int contacts=0;
-    for (const auto& job:inputs->jobs) for (const auto& group:job.contacts) for (auto node:group) {
+    for (const auto& job:row_jobs(*inputs)) for (const auto& group:job.contacts) for (auto node:group) {
         if (!(node.col%2)) continue;
         NetRoute access{job.name,{{0,18*node.track,0,node.col}},{},{0,0,-1}};
         require(gate_domains_ok(after,p,{access}),"prepared MP lands on its functional gate");

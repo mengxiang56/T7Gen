@@ -81,7 +81,7 @@ BUFFD6 已完成 1,122 个原库邻居的实际接触检查。878 个 master 出
 
 ## 上一轮具体改了哪里
 
-- **VG/VD 接点与镜像。** 检查两组接点各自能否双掩模着色，覆盖上下行镜像、跨行电源长孔和 tap 按站点错位。布线阶段同宽尝试不同栅接触轨、允许的方孔类型、引脚长度和跨线方案。新旧默认 GDS 逐层比较，BUFFD6 只变了 5 个接点类型，570 nm 宽，单体 VG 从 2 到 0，最终从 109 到 0；ND2D6 只变了 3 个接点类型，798 nm 宽，靠 tap 的 2 处归零。[冲突图和接点分配](reconstruction/tsmc7/gate_coloring.hpp) · [候选选择](reconstruction/routing.cpp) · [GDS 绘制](reconstruction/tsmc7/layout.hpp)
+- **VG/VD 接点与镜像。** 检查两组接点各自能否双掩模着色，覆盖上下行镜像、跨行电源长孔和 tap 按站点错位。布线阶段同宽尝试不同栅接触轨、允许的方孔类型、引脚长度和跨线方案。新旧默认 GDS 逐层比较，BUFFD6 只变了 5 个接点类型，570 nm 宽，单体 VG 从 2 到 0，最终从 109 到 0；ND2D6 只变了 3 个接点类型，798 nm 宽，靠 tap 的 2 处归零。[冲突图和接点分配](reconstruction/tsmc7/gate_coloring.hpp) · [候选选择](reconstruction/routing/h240_single.cpp) · [GDS 绘制](reconstruction/tsmc7/layout.hpp)
 - **LEF 与 GDS 一致性。** 从当前 GDS 标签重建 M1 信号引脚、M0 电源轨和对应站点，消除了误继承原库 M2 输出或双行 VSS 的情况。旧 GDS 配新 LEF 时，BUFFD6 和 ND2D6 分别复现了 109 和 2 个 VG 标记。INVD8 则由 458 降至 72，换新接点才到 0。以后比较算法改进时，保留这个能分清 LEF 与单元几何影响的对照。[LEF 生成](reconstruction/tsmc7/prepare_routed_fixture.py) · [7 组旧 GDS 对照](reconstruction/results/tsmc7-vg/old-gds-new-lef.tsv)
 
 ## 可直接复现

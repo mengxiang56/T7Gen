@@ -19,6 +19,7 @@ namespace stdgen {
 namespace {
 using placement::is_supply;
 
+// Partition the cell into ordered lists of device indices, one per electrical block.
 // SdcPlacement::disperseTransistors walks the drain/source graph, excluding
 // power rails and excluding gate neighbors. Gates still participate in HPWL.
 std::vector<std::vector<size_t>> components(const Cell& cell) {
@@ -52,6 +53,7 @@ std::vector<std::vector<size_t>> components(const Cell& cell) {
     return groups;
 }
 
+// Place one electrical block in local coordinates, retaining its index for feedback.
 Placement partial_placement(const Cell& cell, const std::vector<size_t>& group,const Config& config,const PlacementFeedback* feedback,size_t index) {
     Cell part{cell.name, cell.pins, {}};
     for (auto i : group) {
@@ -123,6 +125,8 @@ struct OrderSearch {
     bool exhausted=false;
 };
 
+// Visit row assignments in solver order. The visitor receives one row per block,
+// its order quota and retry state, and returns true when a placement is accepted.
 void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& groups,
                  const std::vector<Placement>& blocks, int nrows, int fixed_width_nm,
                  const PlacementFeedback* feedback,
@@ -554,9 +558,17 @@ void constrain_h240_od_edges(z3::optimize& opt,const std::vector<Placement>& blo
     }
 }
 
+// Combine local block layouts for this row assignment. Return the accepted cell
+// placement, or an empty result so the row solver can continue enumeration.
 std::optional<Placement> global_placement(const Cell& cell, const std::vector<Placement>& blocks,
                            const std::vector<int>& rows, int nrows,const PlacementFeedback* feedback,const Config& config,
                            unsigned order_limit,OrderSearch& search) {
+    if (config.complex_channel && config.technology=="tsmc7-h240-p57-svt" && config.rows==1 &&
+        cell.devices.size()>24 && blocks.size()>=5 && blocks.size()<=14) {
+        auto result=n7::order_blocks(blocks);
+        std::cout<<"H240 subset placement: "<<blocks.size()<<" blocks, "<<n7::width(result)/2<<" nm"<<std::endl;
+        return result;
+    }
     z3::context ctx;
     z3::optimize opt(ctx);
     const int max_x = static_cast<int>(cell.devices.size()*3 / nrows) + 6;
@@ -798,13 +810,7 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search) {
         std::cout << "RowAssignmentCluster : " << cell.name << " : " << usable << '\n';
         for (size_t i=0;i<rows.size();++i) std::cout << "cluster_" << i << " : " << rows[i] << '\n';
-        if (config.complex_channel && config.technology=="tsmc7-h240-p57-svt" && config.rows==1 &&
-            cell.devices.size()>24 && blocks.size()>=5 && blocks.size()<=14) {
-            result=n7::order_blocks(blocks);
-            std::cout<<"H240 subset placement: "<<blocks.size()<<" blocks, "<<n7::width(*result)/2<<" nm"<<std::endl;
-        } else {
-            result=global_placement(cell,blocks,rows,usable,feedback,config,quota,search);
-        }
+        result=global_placement(cell,blocks,rows,usable,feedback,config,quota,search);
         return result.has_value();
     });
     if (!result) throw std::runtime_error("all eligible row assignments and bounded block orders exhausted");
