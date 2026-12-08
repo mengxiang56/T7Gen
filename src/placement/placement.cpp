@@ -135,8 +135,8 @@ std::vector<Cell> read_cdl(const std::filesystem::path& path,bool local_shorts) 
                 auto fet = parse_device(words);
                 if (!names.insert(fet.name).second) throw std::runtime_error("duplicate " + fet.name);
                 bool active = fet.gate != "GATEDUMMY" && !(fet.drain == fet.source && is_supply(fet.drain));
-                if (local_shorts && (n7::rail_capacitor(fet) ||
-                    (n7::local_short(fet) && fet.gate==(fet.pmos ? "VDD" : "VSS")))) active=true;
+                if (local_shorts && n7::own_rail_diffusions(fet) && fet.gate!="GATEDUMMY" &&
+                    fet.gate!="VPP" && fet.gate!="VBB") active=true;
                 storage.device(words, fet, active);
                 if (active) cells.back().devices.push_back(fet);
                 else ++cells.back().filtered_devices;

@@ -29,18 +29,23 @@ add_library(mgen-routing STATIC
   src/routing/h240_single.cpp)
 target_link_libraries(mgen-routing PRIVATE h240-sat-router)
 
+add_library(mgen-local-placement STATIC
+  src/placement/placement.cpp
+  src/placement/euler_block.cpp
+  src/placement/h240_blocks.cpp
+  src/placement/single_block.cpp
+  ${tsmc7}/block_contacts.cpp)
+target_link_libraries(mgen-local-placement PUBLIC mgen-routing ${Z3_LIBRARY})
+
 add_executable(stdgen-rebuilt
   src/io/main.cpp
   src/io/gds.cpp
-  src/placement/placement.cpp
-  src/placement/single_block.cpp
   src/placement/placement_blocks.cpp
-  ${tsmc7}/block_contacts.cpp
   ${tsmc7}/paired_rows.cpp
   ${tsmc7}/channel.cpp
   ${tsmc7}/multirow.cpp
   ${tsmc7}/row_access.cpp)
-target_link_libraries(stdgen-rebuilt PRIVATE mgen-routing ${Z3_LIBRARY})
+target_link_libraries(stdgen-rebuilt PRIVATE mgen-local-placement)
 
 add_executable(routing-capacity-check EXCLUDE_FROM_ALL tests/unit/routing_capacity.cpp)
 add_executable(routing-ties-check EXCLUDE_FROM_ALL tests/unit/routing_ties.cpp)
@@ -49,13 +54,16 @@ add_executable(h240-metal-access-check EXCLUDE_FROM_ALL tests/unit/h240_metal_ac
 add_executable(h240-native-tracks-check EXCLUDE_FROM_ALL tests/unit/native_tracks.cpp ${tsmc7}/row_access.cpp)
 add_executable(h240-block-contacts-check EXCLUDE_FROM_ALL tests/unit/block_contacts.cpp ${tsmc7}/block_contacts.cpp)
 
-foreach(target h240-sat-router mgen-routing stdgen-rebuilt
+add_executable(h240-placement-check EXCLUDE_FROM_ALL tests/unit/h240_placement.cpp src/io/gds.cpp)
+target_link_libraries(h240-placement-check PRIVATE mgen-local-placement)
+
+foreach(target h240-sat-router mgen-routing stdgen-rebuilt mgen-local-placement h240-placement-check
                routing-capacity-check routing-ties-check gate-coloring-check
                h240-metal-access-check h240-native-tracks-check h240-block-contacts-check)
   target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
 endforeach()
-foreach(target stdgen-rebuilt h240-native-tracks-check h240-block-contacts-check)
+foreach(target stdgen-rebuilt mgen-local-placement h240-placement-check h240-native-tracks-check h240-block-contacts-check)
   target_include_directories(${target} PRIVATE ${Z3_INCLUDE_DIR})
 endforeach()
 foreach(target routing-capacity-check routing-ties-check h240-native-tracks-check h240-block-contacts-check)

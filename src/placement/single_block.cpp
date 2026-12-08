@@ -1,5 +1,6 @@
 #include "model_pool.hpp"
 #include "placement/single_block.hpp"
+#include "placement/euler_block.hpp"
 #include "tech/tsmc7/block_contacts.hpp"
 #include "tech/tsmc7/grid.hpp"
 #include <map>
@@ -311,5 +312,22 @@ Placement solve_single_block(const Cell& cell, ModelObserver observer, const Cel
     return solve_pool(opt,decisions,&local,read,[&](const Placement&) {
         exclude_dead_diffusions(opt,vars,ids,netlist,bound,contacts,feedback->deadline);
     });
+}
+std::vector<Placement> local_candidates(const Cell& part,const Cell& whole,const Config& config,
+                                        const PlacementFeedback* feedback,size_t block_index) {
+    if (config.rows<=1 || config.technology!="tsmc7-h240-p57-svt")
+        return {solve_single_block(part,nullptr,&whole,feedback)};
+    using Clock=std::chrono::steady_clock;
+    const auto now=Clock::now();
+    auto end=now+std::chrono::seconds(60);
+    if (feedback) end=std::min(end,now+(feedback->deadline-now)/4);
+    const size_t p=std::count_if(part.devices.begin(),part.devices.end(),[](const Fet& f){return f.pmos;});
+    if (std::max(p,part.devices.size()-p)>4) {
+        const auto dfs_end=now+(end-now)/2;
+        auto candidates=euler_candidates(part,whole,config,dfs_end);
+        if (!candidates.empty()) return candidates;
+    }
+    PlacementFeedback bounded{end,{}};
+    return {solve_single_block(part,nullptr,&whole,&bounded,false,&config,block_index)};
 }
 }

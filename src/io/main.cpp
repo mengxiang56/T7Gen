@@ -45,7 +45,7 @@ stdgen::Config load_config(const char* path) {
                      integer("NUM_ROWS"), integer("GS_RELAX"), integer("VT"), integer("LG"),
                      integer("LEXT"), integer("CPP"), integer("TFIN"), integer("NPPN") == 1};
     c.technology = root.value("technology", std::string("asap7"));
-    const int limit=c.technology=="tsmc7-h240-p57-svt" && c.rows>1 ? 3600 : c.max_generation_seconds;
+    const int limit=c.max_generation_seconds;
     const auto seconds=field(root,"para","H240_SECONDS",nlohmann::json(c.max_generation_seconds));
     const int minimum=c.rows>1 && c.technology=="tsmc7-h240-p57-svt" ? 0 : 1;
     if (!seconds.is_number_integer() || seconds<minimum || seconds>limit)
@@ -74,7 +74,7 @@ stdgen::Config load_config(const char* path) {
             if (!v.is_number_integer() || v<1 || v>limit) throw std::runtime_error(std::string("invalid ")+key);
             return v.get<int>();
         };
-        c.sat_seconds=bounded("H240_SAT_SECONDS",180,c.max_generation_seconds);
+        c.sat_seconds=bounded("H240_SAT_SECONDS",180,1800);
         c.sat_top_k=bounded("H240_SAT_TOP_K",3,32);
         if (c.sat_fallback && (c.negotiated_routing || c.max_metal_layer!=2))
             throw std::runtime_error("H240 SAT fallback requires population with M2 cap");

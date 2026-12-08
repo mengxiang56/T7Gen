@@ -7,11 +7,15 @@ namespace stdgen::n7 {
 // Coordinates in half nm. Col 0 is the first source/drain contact;
 // odd columns are gates, even columns carry M1 and VIA0.
 inline bool local_short(const Fet& fet) { return fet.source==fet.drain && fet.drain==fet.gate; }
+// Both rail taps are needed when the gate is a signal. Only a three-terminal
+// local_short above permits an MP strap between that gate and the diffusions.
+inline bool own_rail_diffusions(const Fet& f) {
+    return f.source==f.drain && f.source==(f.pmos ? "VDD" : "VSS");
+}
 // A rail-to-rail capacitor has both diffusions on its own rail. Its gate
 // needs a continuous poly connection to a local MP strap in the other row.
 inline bool rail_capacitor(const Fet& f) {
-    return f.source==f.drain && f.source==(f.pmos ? "VDD" : "VSS") &&
-           f.gate==(f.pmos ? "VSS" : "VDD");
+    return own_rail_diffusions(f) && f.gate==(f.pmos ? "VSS" : "VDD");
 }
 inline bool supply_gates_connected(const Placement& placement) {
     for (const auto* row:{&placement.n,&placement.p}) {
@@ -75,6 +79,14 @@ inline int long_od_gaps(const Placement& p) {
             violations+=x(columns[i])-x(columns[i-1]+2)-130>554;
     }
     return violations;
+}
+// budget_od advances the right edge of an unobstructed FILL3 chain by
+// three sites per filler. Its first centre gate is at last+5, so the
+// opposite band needs to extend through last+6 to disturb that sequence.
+// Accept either integer columns or the row placer's symbolic coordinates.
+template<class Coordinate>
+auto right_fill_reachable(const Coordinate& last,const Coordinate& opposite,const Coordinate& boundary) {
+    return last<0 || opposite>=last+6 || (boundary-last)%6==0;
 }
 inline int last_column(const Placement& p) { return (width(p) / pitch - 2) * 2; }
 // Continue the shortened CMD stripe to the nearest cell edge. A one-site

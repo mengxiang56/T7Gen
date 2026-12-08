@@ -73,10 +73,10 @@ bool block_contacts_feasible(const std::vector<DiffusionGroup>& groups,
         solver.add(z3::mk_or(choices));
     }
     auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
-    if (ms<=0) throw std::runtime_error("local MD/CM0 check deadline expired");
+    if (ms<=0) throw ContactCheckInconclusive("local MD/CM0 check deadline expired");
     if (deadline!=std::chrono::steady_clock::time_point::max()) solver.set("timeout",unsigned(std::min<std::int64_t>(ms,UINT32_MAX)));
     auto result=solver.check();
-    if (result==z3::unknown) throw std::runtime_error("local MD/CM0 check inconclusive: "+solver.reason_unknown());
+    if (result==z3::unknown) throw ContactCheckInconclusive("local MD/CM0 check inconclusive: "+solver.reason_unknown());
     return result==z3::sat;
 }
 }

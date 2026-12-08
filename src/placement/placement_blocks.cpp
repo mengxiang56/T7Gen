@@ -3,6 +3,7 @@
 #include "tech/tsmc7/paired_rows.hpp"
 #include "placement/placement_internal.hpp"
 #include "placement/single_block.hpp"
+#include "placement/h240_blocks.hpp"
 
 #include <algorithm>
 #include <array>
@@ -54,14 +55,13 @@ std::vector<std::vector<size_t>> components(const Cell& cell) {
 }
 
 // Place one electrical block in local coordinates, retaining its index for feedback.
-Placement partial_placement(const Cell& cell, const std::vector<size_t>& group,const Config& config,const PlacementFeedback* feedback,size_t index) {
+std::vector<Placement> partial_placement(const Cell& cell, const std::vector<size_t>& group,const Config& config,const PlacementFeedback* feedback,size_t index) {
     Cell part{cell.name, cell.pins, {}};
     for (auto i : group) {
         const auto& fet = cell.devices[i];
         part.devices.push_back(fet);
     }
-    const bool check=feedback && config.rows>1 && config.technology=="tsmc7-h240-p57-svt";
-    return placement::solve_single_block(part,nullptr,&cell,feedback,false,check ? &config : nullptr,index);
+    return placement::local_candidates(part,cell,config,feedback,index);
 }
 
 std::vector<std::string> net_order(const Cell& cell) {
@@ -75,47 +75,6 @@ std::vector<std::string> net_order(const Cell& cell) {
         add(d.drain); add(d.gate); add(d.source); add(d.bulk);
     }
     return ordered;
-}
-
-// Every non-supply diffusion net belongs to one electrical block by construction.
-// Count off-row G/D/S terminals relative to that block. For a gate-only input,
-// choose the row with the largest terminal count as its anchor.
-z3::expr crossing_terminals(const Cell& cell, const std::vector<size_t>& group_of,
-                            const std::vector<z3::expr>& rows, int nrows) {
-    auto& ctx=rows.front().ctx();
-    auto zero=ctx.int_val(0);
-    struct Net { std::map<size_t,int> terminals; std::optional<size_t> diffusion; };
-    std::map<std::string,Net> nets;
-    for (size_t i=0;i<cell.devices.size();++i) {
-        const auto& d=cell.devices[i];
-        for (const auto* pin:{&d.drain,&d.source,&d.gate}) {
-            if (is_supply(*pin) || *pin=="VPP" || *pin=="VBB") continue;
-            auto& net=nets[*pin];
-            ++net.terminals[group_of[i]];
-            if (pin!=&d.gate) net.diffusion=group_of[i];
-        }
-    }
-    auto cost=zero;
-    for (const auto& entry:nets) {
-        const auto& net=entry.second;
-        if (net.terminals.size()<2) continue;
-        if (net.diffusion) {
-            for (auto [block,count]:net.terminals)
-                cost=cost+z3::ite(rows[block]==rows[*net.diffusion],zero,ctx.int_val(count));
-        } else {
-            int total=0;
-            for (auto term:net.terminals) total+=term.second;
-            auto maximum=zero;
-            for (int r=0;r<nrows;++r) {
-                auto local=zero;
-                for (auto [block,count]:net.terminals)
-                    local=local+z3::ite(rows[block]==r,ctx.int_val(count),zero);
-                maximum=z3::ite(local>maximum,local,maximum);
-            }
-            cost=cost+total-maximum;
-        }
-    }
-    return cost.simplify();
 }
 
 using BlockOrder=std::vector<std::vector<size_t>>;
@@ -215,7 +174,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
     auto terminal_cost=zero;
     std::optional<z3::optimize::handle> cost_handle;
     if (enumerate) {
-        terminal_cost=crossing_terminals(cell,group_of,row,nrows);
+        terminal_cost=placement::crossing_terminals(cell,group_of,row,nrows);
         cost_handle=opt.minimize(terminal_cost);
         if (fixed_width_nm) {
             // Blocks on the same row may share an endpoint but cannot overlap in width.
@@ -532,6 +491,7 @@ void constrain_h240_od_edges(z3::optimize& opt,const std::vector<Placement>& blo
         const auto shift=2*ctx.int_const(("od_shift_sites_"+std::to_string(row)).c_str());
         std::array<z3::expr,2> at_left{ctx.bool_val(false),ctx.bool_val(false)};
         auto at_right=at_left;
+        std::array<z3::expr,2> last{ctx.int_val(-1),ctx.int_val(-1)};
         auto dummy_left=ctx.bool_val(true), dummy_right=ctx.bool_val(true);
         for (size_t i=0;i<vars.size();++i) {
             const auto& v=vars[i];
@@ -549,12 +509,14 @@ void constrain_h240_od_edges(z3::optimize& opt,const std::vector<Placement>& blo
                 opt.add(left>=0 && right<=columns);
                 at_left[p]=at_left[p] || left==0;
                 at_right[p]=at_right[p] || right==columns;
+                last[p]=z3::ite(right>last[p],right,last[p]);
                 dummy_left=dummy_left && left>=dummy_clearance_columns;
                 dummy_right=dummy_right && right<=columns-dummy_clearance_columns;
             }
         }
         opt.add(((at_left[0] && at_left[1]) || dummy_left).simplify());
         opt.add(((at_right[0] && at_right[1]) || dummy_right).simplify());
+        for (int p:{0,1}) opt.add(n7::right_fill_reachable(last[p],last[1-p],columns));
     }
 }
 
@@ -775,7 +737,8 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     Z3_global_param_set("opt.enable_sat","true");
     Z3_global_param_set("timeout",feedback && config.seconds==0 ? "0" : "5000000");
     Z3_global_param_set("model","true");
-    auto groups = components(cell);
+    const bool multi_h240=config.rows>1 && config.technology=="tsmc7-h240-p57-svt";
+    auto groups = multi_h240 ? placement::components_for_h240(cell) : components(cell);
     std::cout << "Partitioning------ \n";
     for (const auto& group : groups) {
         for (auto index : group) std::cout << index << ' ';
@@ -786,15 +749,19 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     if (feedback && config.technology=="tsmc7-h240-p57-svt" && groups.size()<size_t(config.rows))
         throw std::runtime_error("insufficient electrical blocks for occupied rows: requested "+
             std::to_string(config.rows)+", available "+std::to_string(groups.size()));
-    if (groups.size() == 1) {
+    if (!multi_h240 && groups.size() == 1) {
         if (feedback) return placement::solve_single_block(cell,nullptr,nullptr,feedback,true);
         return placement::solve_local(cell, true);
     }
-    std::vector<Placement> blocks;
+    std::vector<std::vector<Placement>> candidates;
     for (const auto& group : groups) {
-        if (feedback) std::cout<<"local block "<<blocks.size()<<" devices="<<group.size()<<std::endl;
-        blocks.push_back(partial_placement(cell,group,config,feedback,blocks.size()));
+        if (feedback) std::cout<<"local block "<<candidates.size()<<" devices="<<group.size()<<std::endl;
+        candidates.push_back(partial_placement(cell,group,config,feedback,candidates.size()));
+        if (multi_h240) std::cout<<"local result block="<<candidates.size()-1
+            <<" candidates="<<candidates.back().size()<<" width_columns="<<candidates.back().front().width<<std::endl;
     }
+    std::vector<Placement> blocks;
+    for (const auto& local:candidates) blocks.push_back(local.front());
     const int usable = std::min(static_cast<int>(blocks.size()), config.rows);
     std::optional<Placement> result;
     if (feedback && config.sat_fallback && config.rows==2 && usable==2 && config.fixed_width_nm) {

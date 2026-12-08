@@ -363,8 +363,10 @@ void validate_n7(const Cell& c) {
         if (f.fins!=2 || f.other_parameters || (f.length!="8n" && f.length!="8e-09" && f.length!="8e-9")
             || f.model!=(f.pmos ? "pch_svt_mac" : "nch_svt_mac") || f.bulk!=(f.pmos ? "VPP" : "VBB"))
             throw std::runtime_error("H240 requires L=8n, two-fin SVT fingers with separate body ports");
-        for (const auto& net:{f.gate,f.drain,f.source}) {
-            if (net=="VPP" || net=="VBB" || (n7::rail(net) && !n7::rail_capacitor(f) && (net!=supply || (net==f.gate && !(f.source==net && f.drain==net)))))
+        for (auto pin:{&f.gate,&f.drain,&f.source}) {
+            const auto& net=*pin;
+            const bool legal_rail=pin==&f.gate ? n7::own_rail_diffusions(f) : net==supply;
+            if (net=="VPP" || net=="VBB" || (n7::rail(net) && !legal_rail))
                 throw std::runtime_error("H240 unsupported supply or body access on " + f.name);
             signals.insert(net);
         }

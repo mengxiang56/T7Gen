@@ -1,0 +1,11 @@
+.subckt rail_load A VDD VSS VPP VBB
+M0 VSS A VSS VBB nch_svt_mac l=8n nfin=2
+M1 VDD A VDD VPP pch_svt_mac l=8n nfin=2
+M2 VSS A VSS VBB nch_svt_mac l=8n nfin=2
+M3 VDD A VDD VPP pch_svt_mac l=8n nfin=2
+.ends
+.subckt invalid_load A VDD VSS VPP VBB
+M0 VSS GATEDUMMY VSS VBB nch_svt_mac l=8n nfin=2
+M1 VDD VPP VDD VPP pch_svt_mac l=8n nfin=2
+M2 VDD A VDD VBB nch_svt_mac l=8n nfin=2
+.ends
