@@ -104,7 +104,7 @@ Placement read_fixed_devices(const Cell& cell,const Config& cfg) {
 
 // A square signal contact on either MD or MP can use VD or VG. Resolve
 // the two via families and their two masks on the actual selected landings.
-bool color_signal_contacts(const GateContext& ctx,GateSites sites,Placement& row) {
+bool color_signal_contacts(const GateContext& ctx,GateSites sites,Placement& row,bool timed) {
     std::sort(sites.begin(),sites.end());
     z3::context z;
     z3::solver solver(z);
@@ -119,10 +119,10 @@ bool color_signal_contacts(const GateContext& ctx,GateSites sites,Placement& row
     };
     for (auto [col,t]:sites) add({x(col),y(t),16,16},false);
     for (auto rail:ctx.rails) add(rail,true);
-    auto deadline=Clock::now()+std::chrono::milliseconds(500);
+    auto deadline=timed ? Clock::now()+std::chrono::milliseconds(500) : Clock::time_point::max();
     while (Clock::now()<deadline) {
         auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-Clock::now()).count();
-        solver.set("timeout",unsigned(std::max<int64_t>(1,left)));
+        if (timed) solver.set("timeout",unsigned(std::max<int64_t>(1,left)));
         if (solver.check()!=z3::sat) return false;
         auto model=solver.get_model();
         GateSites vg,md_vg;
@@ -187,7 +187,7 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
         if (families.valid) row.gate_vd_columns=std::move(families.vd);
         else if (!try_md_family(context,gates,md,row)) {
             gates.insert(gates.end(),md.begin(),md.end());
-            if (!solved || !p.extend_pode || !color_signal_contacts(context,gates,row)) return false;
+            if (!solved || !p.extend_pode || !color_signal_contacts(context,gates,row,cfg.seconds!=0)) return false;
         }
         RowGeometry local;
         draw(local,row,nets,&cuts);
@@ -291,7 +291,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         throw std::runtime_error("requested routing grid exceeds supported cell size");
     SearchCheckpoint checkpoint(cell,cfg);
     const auto start=Clock::now();
-    PlacementFeedback feedback{start+std::chrono::seconds(cfg.seconds),{}};
+    PlacementFeedback feedback{cfg.seconds ? start+std::chrono::seconds(cfg.seconds) : Clock::time_point::max(),{}};
     auto& deadline=feedback.deadline;
     Clock::duration sat_time{};
     std::cout<<"cell-budget seconds="<<cfg.seconds<<" rows="<<cfg.rows
@@ -377,7 +377,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         archive(direct,id+"-stem");
         if (wrote && !cfg.emit_route_alternatives) return true;
         auto access=legalize_row_access(g,cell_width,cfg.rows,
-                std::min(deadline,Clock::now()+std::chrono::seconds(3)),route_seed);
+                cfg.seconds ? std::min(deadline,Clock::now()+std::chrono::seconds(3)) : deadline,route_seed);
         if (access) archive(*access,id+"-access");
         if (!access)
             std::cout<<"access rejected: no verified landing at this placement / rail choice"<<std::endl;
@@ -448,7 +448,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             if (checkpoint.restore(record,routes,exhausted)) {
                 std::cout<<"checkpoint-population-hit trial="<<trials<<" variant="<<variant<<std::endl;
             } else {
-                routes=route_whole(cell,p,cfg,seed+variant,std::min(deadline,Clock::now()+std::chrono::seconds(5)),
+                routes=route_whole(cell,p,cfg,seed+variant,cfg.seconds ? std::min(deadline,Clock::now()+std::chrono::seconds(5)) : deadline,
                                    nullptr,cfg.sat_fallback?&exhausted:nullptr);
                 checkpoint.save(record,trials,variant,cell_width/2,routes,exhausted);
             }
@@ -510,7 +510,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             if (stops && Clock::now()<deadline) {
                 auto before=Clock::now();
                 auto nets=route_whole(cell,item.p,cfg,seed+item.variant,
-                    std::min(deadline,before+std::chrono::seconds(5)));
+                    cfg.seconds ? std::min(deadline,before+std::chrono::seconds(5)) : deadline);
                 double elapsed=std::chrono::duration<double>(Clock::now()-before).count();
                 route_seconds+=elapsed;
                 auto misses=std::count_if(nets.begin(),nets.end(),[](const auto& n){return !n.connected;});
@@ -524,7 +524,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             const auto spent=Clock::now()-before;
             // Early seed batches can return to placement. Its solvers and
             // population must see the same adjusted deadline.
-            deadline+=spent;
+            if (cfg.seconds) deadline+=spent;
             sat_time+=spent;
             if (result.status==SatStatus::Sat && spent>std::chrono::seconds(cfg.sat_seconds)) {
                 result.status=SatStatus::Timeout;

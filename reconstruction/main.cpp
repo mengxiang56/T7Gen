@@ -45,8 +45,9 @@ stdgen::Config load_config(const char* path) {
     c.technology = root.value("technology", std::string("asap7"));
     const int limit=c.technology=="tsmc7-h240-p57-svt" && c.rows>1 ? 3600 : c.max_generation_seconds;
     const auto seconds=field(root,"para","H240_SECONDS",nlohmann::json(c.max_generation_seconds));
-    if (!seconds.is_number_integer() || seconds<1 || seconds>limit)
-        throw std::runtime_error("H240_SECONDS outside 1.."+std::to_string(limit));
+    const int minimum=c.rows>1 && c.technology=="tsmc7-h240-p57-svt" ? 0 : 1;
+    if (!seconds.is_number_integer() || seconds<minimum || seconds>limit)
+        throw std::runtime_error("H240_SECONDS outside "+std::to_string(minimum)+".."+std::to_string(limit));
     c.seconds=seconds.get<int>();
     if (c.technology=="tsmc7-h240-p57-svt")
         c.h240_lef_kit=field(root,"paths","h240LefKit",std::string{});
@@ -167,7 +168,7 @@ int main(int argc, char** argv) {
             if (cfg.rows>1) {
                 // Placement has its own deadline. Allow all independent SAT
                 // attempts in the outer fail-safe, including timeout handoff.
-                if (cfg.sat_fallback)
+                if (cfg.sat_fallback && cfg.seconds)
                     alarm(cfg.seconds + cfg.sat_top_k * (cfg.sat_seconds + 1) + 1);
                 stdgen::n7::generate_native_rows(cell,cfg);
                 if (!cfg.h240_lef_kit.empty()) export_macro(cell,cfg);

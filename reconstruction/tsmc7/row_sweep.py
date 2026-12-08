@@ -45,7 +45,7 @@ def run_count(rows, config, args, root, name):
     (directory / 'config.json').write_text(json.dumps(config, indent=2)+'\n')
     # Multirow MGen enforces the main and SAT clocks and an outer watchdog.
     # An additional main-only timeout here would kill the fallback.
-    timeout = None if rows > 1 and config['para'].get('H240_SAT_FALLBACK') else args.seconds
+    timeout = None if args.seconds == 0 or (rows > 1 and config['para'].get('H240_SAT_FALLBACK')) else args.seconds
     start = time.monotonic()
     with (directory / 'generation.log').open('w') as log:
         try:
@@ -146,13 +146,17 @@ def main():
     p.add_argument('output', type=Path, help='new archive directory')
     p.add_argument('--generator', type=Path, default=Path(__file__).resolve().parents[1]/'bin/MGen')
     p.add_argument('--rows', default='1,2,3,4')
-    p.add_argument('--seconds', type=int, default=1800)
+    p.add_argument('--seconds', type=int, default=1800, help='main search budget per row count, 0 for untimed multirow search')
     p.add_argument('--max-metal-layer',type=int,choices=range(2,6),help='multi-row internal metal ceiling (default M2)')
     p.add_argument('--seed', type=int, default=1)
     args = p.parse_args()
     counts = sorted(set(int(v) for v in args.rows.split(',')))
-    if not counts or min(counts)<1 or not 1<=args.seconds<=1800 or args.index<0:
-        p.error('positive row counts, positive time budget and nonnegative cell index required')
+    if not counts or min(counts)<1 or args.index<0:
+        p.error('positive row counts and nonnegative cell index required')
+    if 1 in counts and not 1 <= args.seconds <= 1800:
+        p.error('runs including one row require --seconds in 1..1800')
+    if not 0 <= args.seconds <= 3600:
+        p.error('multirow runs require --seconds in 0..3600')
     args.generator = args.generator.resolve(strict=True)
     config = json.loads(args.config.read_text())
     if config.get('technology') != 'tsmc7-h240-p57-svt':

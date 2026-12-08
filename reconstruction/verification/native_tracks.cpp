@@ -7,6 +7,137 @@ namespace {
 using namespace stdgen;
 using namespace stdgen::n7;
 void require(bool condition,const char* error) {if (!condition) throw std::runtime_error(error);}
+void check_incremental_cuts() {
+    CutRow top;
+    add_site(top,{26,8,0,false}); // net44
+    add_site(top,{28,8,1,true});  // net76 at (855,300)
+    add_site(top,{30,8,2,true});  // sum at (912,300)
+    auto conflict=row_witness(top,1,4560);
+    require(!conflict.empty(),"incompatible cut/shift combination escaped");
+    auto via=std::find_if(conflict.begin(),conflict.end(),[](auto entry){
+        return entry.first==1 && entry.second==Node{28,global_track(1,8),2};
+    });
+    require(via!=conflict.end(),"directed repair must identify the net76 via");
+    std::vector<Job> jobs(3);
+    jobs[1].contacts={{{28,global_track(1,8),0}}};
+    auto victim=cut_victim(conflict,2,{1,2,0},{},jobs);
+    require(victim && *victim==*via,"repair selects the foreign via owner and its precise site");
+    require(!cut_victim(conflict,2,{0,2,0},{1},jobs),"a protected retry cannot cycle");
+    require(!cut_victim({{1,{28,global_track(1,8),1}}},2,{0,2,0},{},jobs),
+            "keep the only M0 landing of a terminal group");
+    // A different available landing in the geometry-only control.
+    top.at(8).erase(28);
+    add_site(top,{28,4,1,true});
+    require(row_witness(top,1,4560).empty(),"rerouted net76 landing");
+    CutRow saved;
+    for (auto site:std::vector<CutSite>{{35,4,0,false},{37,4,1,false},{38,4,1,false},{40,4,2,false}})
+        add_site(saved,site);
+    auto lower=row_witness(saved,0,4560);
+    require(!lower.empty(),"saved D/CIX/net76 cuts at x=1083/1168.5 on y=100");
+    for (int t:{2,6}) for (auto site:std::vector<CutSite>{{35,t,0,false},{37,t,1,false},{38,t,1,false},{40,t,2,false}})
+        add_site(saved,site);
+    saved.erase(4);
+    require(row_witness(saved,0,4560).empty(),"two physically mergeable long B pairs at 85.5 nm");
+    CutRow bottom;
+    for (auto site:std::vector<CutSite>{{26,4,0,false},{28,4,1,false},{29,8,2,false},{31,8,3,false}})
+        add_site(bottom,site);
+    require(!row_witness(bottom,0,4560).empty(),"A-mask 85.5 nm cuts rejected");
+    bottom.at(8).erase(29);bottom.at(8).erase(31);
+    add_site(bottom,{30,8,2,false});add_site(bottom,{32,8,3,false});
+    require(row_witness(bottom,0,4560).empty(),"A-mask 114 nm cuts allowed");
+}
+void check_saved_offset_domains() {
+    // Upper-row M0 ownership of the archived 20-net seed-9 route.
+    std::vector<NetRoute> nets;
+    auto add=[&](const char* name,std::initializer_list<std::array<int,3>> sites) {
+        nets.push_back({name,{},{},{0,0,-1}});
+        for (auto [track,col,via]:sites) {
+            Point m0{0,track*18,1,col},end=m0;
+            if (via) end.z=2;
+            nets.back().edges.emplace_back(m0,end);
+        }
+    };
+    add("A",{{6,51,0},{6,52,0},{6,53,0},{6,54,0},{6,55,0},{6,56,1},{6,57,0}});
+    add("C",{
+        {4,53,0},{4,54,0},{4,55,0},{4,56,0},{4,57,0},{4,58,0},{4,59,0},{4,60,0},
+        {4,61,0},{4,62,0},{4,63,0},{4,64,0},{4,65,0},{4,66,0},{4,67,0},{4,68,0},
+        {4,69,0},{4,70,0},{4,71,0},{4,72,0},{4,73,0},{4,74,0},{4,75,0},{4,76,1}});
+    add("CIX",{{6,12,1},{6,13,0},{6,14,0},{6,15,0},{6,20,1},{6,21,0},{6,22,0},{6,23,0},{6,24,0},{6,25,0}});
+    add("COX",{
+        {2,68,0},{2,69,0},{2,70,0},{2,71,0},{2,72,1},{2,73,0},{2,74,0},{2,75,0},
+        {2,76,0},{8,68,0},{8,69,0},{8,70,0},{8,71,0},{8,72,1},{8,73,0},{8,74,0},
+        {8,75,0},{8,76,0}});
+    add("D",{
+        {4,8,1},{4,9,0},{4,10,0},{4,11,0},{4,12,0},{4,13,0},{4,19,0},{4,20,0},
+        {4,21,0},{4,22,0},{4,23,0},{4,24,0},{4,25,0},{4,26,0},{4,27,0},{4,28,0},
+        {4,29,0},{4,30,0},{4,31,0},{4,32,1}});
+    add("S",{
+        {2,2,0},{2,3,0},{2,4,1},{2,5,0},{2,6,0},{8,0,0},{8,1,0},{8,2,0},
+        {8,3,0},{8,4,1},{8,5,0},{8,6,0},{8,7,0},{8,8,0}});
+    add("VDD@1:23",{{6,33,0},{6,34,0},{6,35,0}});
+    add("net014",{{6,44,1},{6,45,0},{6,46,0},{6,47,0}});
+    add("net04",{{2,54,0},{2,55,0},{2,56,0},{2,57,0},{2,58,0},{2,59,0},{2,60,0},{2,61,0},{2,62,0}});
+    add("net06",{{8,54,0},{8,55,0},{8,56,0},{8,57,0},{8,58,0},{8,59,0},{8,60,0},{8,61,0},{8,62,0}});
+    add("net07",{
+        {2,52,1},{2,64,1},{6,68,1},{6,69,0},{6,70,0},{6,71,0},{6,72,0},{6,73,0},
+        {6,74,0},{6,75,0},{8,52,1},{8,64,1}});
+    add("net43",{{2,18,0},{2,19,0},{2,20,0},{2,21,0},{2,22,0},{2,23,0},{2,24,0},{2,25,0},{2,26,0}});
+    add("net44",{{8,18,0},{8,19,0},{8,20,0},{8,21,0},{8,22,0},{8,23,0},{8,24,0},{8,25,0},{8,26,0}});
+    add("net76",{{2,16,1},{2,28,1},{8,16,1},{8,28,1}});
+    add("net98",{{6,0,1},{6,1,0},{6,2,0},{6,3,0},{6,4,0},{6,5,0},{6,6,0},{6,7,0}});
+    std::vector<const NetRoute*> owners;
+    for (const auto& n:nets) owners.push_back(&n);
+    auto plan=native_cuts(owners,4560,true);
+    require(!plan.violations && plan.cuts.size()==20 && plan.via_offsets.size()==21 && cm0b_plan_ok(plan,4560),
+            "saved upper row: 20 cuts and 21 VIA0 must admit one joint plan");
+}
+void check_joint_cut_reselection() {
+    Tracks grid(24,28,2,true,2);
+    Job flexible{"flex",{{{4,2,0},{4,4,0}},{{8,2,0},{8,4,0}}},false,{}};
+    Job fixed{"fixed",{{{2,2,0}},{{10,2,0}}},false,{}};
+    for (auto job:{&flexible,&fixed}) {
+        make_spanning_tree(*job);
+        for (auto& group:job->contacts) for (Node n:group) Tracks::mark(grid.devices,grid.index(n));
+    }
+    for (int c=0;c<=grid.last;++c) for (int t=0;t<=grid.top;++t)
+        Tracks::mark(grid.blocked,grid.index({c,t,2}));
+    Node hotspot{6,2,1};
+    PairWindows windows;
+    require(windows.observe(0,1,hotspot)==PairWindows::Action::Single && windows.observe(1,0,{7,2,1})==PairWindows::Action::Joint,
+            "reversed request in the same physical window triggers a pair repair");
+    require(windows.observe(1,0,{7,4,1})==PairWindows::Action::Single,"independent track starts its own history");
+    require(windows.observe(0,1,hotspot)==PairWindows::Action::Hold,"a hot pair cannot evict unilaterally");
+    CutHistory history(grid.node_count());
+    history.learn(grid,{{0,hotspot},{1,hotspot}});
+    require(history.prices[grid.index(hotspot)]>0 && history.hits[grid.index(hotspot)]==1,
+            "one conflict charges a contested resource once");
+    auto direct=route_job(grid,flexible,{0});
+    require(direct && direct->terminals.size()==2,"two-corridor history control must route");
+    for (auto [a,b]:direct->edges) for (Point p:{a,b}) if (p.z==1)
+        history.contest(grid,0,{p.col,p.y/18,1});
+    auto priced=grid;
+    priced.cut_prices=&history.prices;priced.owner_prices=history.for_owner(0);
+    auto changed=route_job(priced,flexible,{0});
+    require(changed && changed->terminals.front().y!=direct->terminals.front().y,
+            "history must change the selected landing with identical geometry and link order");
+    auto blocked=flexible;
+    for (auto& group:blocked.contacts) group.resize(1);
+    unsigned intercepts=0,trials=0;std::mt19937_64 seeds(1);
+    auto join=[&](const Job& first) {
+        return joint_cut_routes(grid,CutRows(2),{&first,&fixed},{0,1},{nullptr,nullptr},
+                                hotspot,history,intercepts,trials,seeds);
+    };
+    require(!join(blocked),"both trees forced onto one corridor cannot commit");
+    auto solution=join(flexible);
+    require(solution && (*solution)[0].connected && (*solution)[1].connected,"both replacement genes must connect");
+    CutRows rows(2);
+    for (size_t side=0;side<2;++side) {
+        record_cut_route(rows,(*solution)[side],side);
+        for (Point t:(*solution)[side].terminals)
+            require(t.y/18==(side==0 ? 4:2),"pair must select the alternate landings");
+    }
+    require(row_witness(rows[0],0,n7::x(grid.last)+pitch).empty(),"rerouted tracks have legal cut domains");
+}
 void check_grid() {
     for (int rows:{2,3,4}) for (int cap:{2,3,4,5}) {
         Tracks grid(20,28,rows,true,cap);
@@ -339,4 +470,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

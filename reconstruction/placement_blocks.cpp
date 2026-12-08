@@ -354,7 +354,8 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
                 auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(
                     feedback->deadline-std::chrono::steady_clock::now()).count();
                 if (ms<=0) throw std::runtime_error("row-assignment search deadline expired");
-                feasible.set("timeout",static_cast<unsigned>(ms));
+                if (feedback->deadline!=std::chrono::steady_clock::time_point::max())
+                    feasible.set("timeout",static_cast<unsigned>(ms));
                 auto status=feasible.check();
                 if (status==z3::unsat) {exhausted=true;break;}
                 if (status!=z3::sat) throw std::runtime_error("row-assignment solver unknown/timeout");
@@ -760,7 +761,7 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
                       << " is represented by the template " << (d.pmos ? "VDD" : "VSS") << " well tie\n";
     }
     Z3_global_param_set("opt.enable_sat","true");
-    Z3_global_param_set("timeout","5000000");
+    Z3_global_param_set("timeout",feedback && config.seconds==0 ? "0" : "5000000");
     Z3_global_param_set("model","true");
     auto groups = components(cell);
     std::cout << "Partitioning------ \n";

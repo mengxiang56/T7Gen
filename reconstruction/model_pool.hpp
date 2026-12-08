@@ -6,7 +6,7 @@
 
 namespace stdgen::placement {
 inline void remaining(z3::optimize& opt, const PlacementFeedback* feedback) {
-    if (!feedback) return;
+    if (!feedback || feedback->deadline==std::chrono::steady_clock::time_point::max()) return;
     auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(
         feedback->deadline-std::chrono::steady_clock::now()).count();
     if (ms<=0) throw std::runtime_error("layout search deadline expired");

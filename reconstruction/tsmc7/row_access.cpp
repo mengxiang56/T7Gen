@@ -409,7 +409,7 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
     for (;;) {
         auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-Clock::now()).count();
         if (ms<1) return {};
-        sat.set("timeout",static_cast<unsigned>(ms));
+        if (deadline!=Clock::time_point::max()) sat.set("timeout",static_cast<unsigned>(ms));
         if (sat.check()!=z3::sat) return {};
         auto model=sat.get_model();
         auto value=[&](const z3::expr& e){return model.eval(e,true).get_numeral_int();};

@@ -5,7 +5,7 @@
 #include "tsmc7/native_contacts.hpp"
 #include "tsmc7/sat_router.hpp"
 #include <memory>
-#include "tsmc7/cuts.hpp"
+#include "tsmc7/incremental_cuts.hpp"
 #include "tsmc7/islands.hpp"
 #include "tsmc7/trails.hpp"
 #include "tsmc7/trunk.hpp"
@@ -321,6 +321,8 @@ public:
     std::shared_ptr<HaloCache> halos=std::make_shared<HaloCache>();
     std::shared_ptr<HaloCache> same_net_halos=std::make_shared<HaloCache>();
     const std::vector<int>* landing_cost=nullptr;
+    const std::vector<int>* cut_prices=nullptr;
+    const std::vector<int>* owner_prices=nullptr;
     const NegotiationCosts* negotiation=nullptr;
     bool static_m0_protection=true;
     bool variable_via0=false;
@@ -509,6 +511,18 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
             } else if (!reused) next+=base;
             if (!best_cost.empty()) {
                 if (tracks.landing_cost && !reused && b.z==1) next+=(*tracks.landing_cost)[index/tracks.levels];
+                if (tracks.cut_prices && !reused) {
+                    next+=(*tracks.cut_prices)[index];
+                    if (tracks.owner_prices) next+=(*tracks.owner_prices)[index];
+                    if (std::abs(a.z-b.z)==2) {
+                        Node hole{a.col,a.track,(a.z+b.z)/2};
+                        if (hole.z==2 && !in_use.count(hole)) {
+                            auto k=tracks.index(hole);
+                            next+=(*tracks.cut_prices)[k];
+                            if (tracks.owner_prices) next+=(*tracks.owner_prices)[k];
+                        }
+                    }
+                }
                 if (next>=best_cost[index]) continue;
                 best_cost[index]=next;
             } else if (prev.z!=-1) continue;
@@ -524,8 +538,95 @@ using Edge = std::pair<Node,Node>;
 // connecting two sets, retain both sets AND the completed metal as future
 // branch points (SimpleRouter::updateSet at 0x491e60). A diffusion/gate can
 // therefore acquire more than one contact without an unnecessary metal wire.
+using CutRows=std::vector<n7::CutRow>;
+using CutWitness=std::vector<std::pair<int,Node>>;
+
+// One price field per fixed-placement population, shared across retried trees.
+struct CutHistory {
+    std::vector<int> prices;
+    std::vector<unsigned> hits;
+    std::map<size_t,std::vector<int>> owner_cost;
+    const std::vector<int>* for_owner(size_t net) const {
+        auto it=owner_cost.find(net);
+        return it==owner_cost.end() ? nullptr:&it->second;
+    }
+    void contest(const Tracks& grid,size_t owner,Node n) {
+        auto& price=owner_cost[owner];
+        if (price.empty()) price.resize(prices.size());
+        auto& value=price[grid.index(n)];
+        value=std::min(512,value+8);
+    }
+    unsigned updates=0;
+    explicit CutHistory(size_t count):prices(count),hits(count) {}
+    void learn(const Tracks& grid,const CutWitness& conflict) {
+        std::set<Node> sites;
+        for (const auto& entry:conflict) sites.insert(entry.second);
+        for (Node site:sites) {
+            auto idx=grid.index(site);
+            unsigned n=++hits[idx];
+            // Logarithmic growth keeps a frequently congested mandatory
+            // landing usable. Every transition retains its hard spacing tests.
+            if ((n&(n-1))==0) {prices[idx]+=3;++updates;}
+        }
+    }
+};
+
+struct PairWindows {
+    struct Window {Node center;unsigned visits;};
+    std::map<std::pair<size_t,size_t>,std::vector<Window>> pairs;
+    enum class Action {Single,Joint,Hold};
+    Action observe(size_t a,size_t b,Node n) {
+        auto& windows=pairs[std::minmax(a,b)];
+        for (auto& w:windows) if (w.center.track==n.track && std::abs(w.center.col-n.col)<=2) {
+            ++w.visits;
+            return w.visits==2 || w.visits%8==0 ? Action::Joint:Action::Hold;
+        }
+        windows.push_back({n,1});return Action::Single;
+    }
+};
+
+void record_cut_node(CutRows& rows,Node n,int owner) {
+    if (n.z!=1 && n.z!=2) return;
+    n7::add_site(rows.at(n.track/12),{n.col,n7::local_track(n.track),owner,n.z==2});
+}
+void record_cut_route(CutRows& rows,const NetRoute& net,int owner) {
+    if (rows.empty()) return;
+    for (const auto& [a,b]:net.edges)
+        for (auto p:{a,b}) record_cut_node(rows,{p.col,p.y/18,p.z},owner);
+}
+CutWitness row_witness(const n7::CutRow& row,int r,int width) {
+    CutWitness out;
+    for (auto site:n7::cut_conflict(row,width))
+        out.push_back({site.owner,{site.col,n7::global_track(r,site.track),site.via ? 2:1}});
+    return out;
+}
+bool required_m0(const Job& job,Node n) {
+    if (n.z!=1) return false;
+    return std::any_of(job.contacts.begin(),job.contacts.end(),[&](const Access& group) {
+        return group.size()==1 && group.front().col==n.col && group.front().track==n.track;
+    });
+}
+// Prefer a specific movable hole to banning a whole M0 landing.
+std::optional<std::pair<int,Node>> cut_victim(const CutWitness& witness,size_t failed,
+        const std::vector<size_t>& genes,const std::set<size_t>& repaired,const std::vector<Job>& jobs) {
+    for (int level:{2,1}) for (auto entry:witness) {
+        auto [owner,node]=entry;
+        if (node.z==level && size_t(owner)!=failed && genes.at(owner) && !repaired.count(owner) && !required_m0(jobs.at(owner),node))
+            return entry;
+    }
+    return std::nullopt;
+}
+struct BranchCutCheck {
+    const CutRows& occupied;
+    int owner,width;
+    unsigned& intercepts;
+    CutWitness blockers;
+    size_t failed_link=0;
+    CutHistory* history=nullptr;
+};
+
 std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
-                                  const std::vector<std::size_t>& link_order) {
+                                  const std::vector<std::size_t>& link_order,BranchCutCheck* check=nullptr) {
     struct Component {
         Access sites;
         std::set<Node> members;
@@ -553,7 +654,9 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
     std::optional<Tracks> own_cuts;
     std::set<Node> holes;
     if (tracks.physical_rows) own_cuts.emplace(tracks);
+    CutRows prefix=check ? check->occupied : CutRows{};
     for (auto link:link_order) {
+        if (check) {check->blockers.clear();check->failed_link=link;}
         auto [i,j]=job.spanning_tree[link];
         auto src=parent[i],dst=parent[j];
         if (groups[src].virtual_pin || (!groups[dst].virtual_pin && groups[src].sites.size()<groups[dst].sites.size()))
@@ -620,11 +723,40 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
                     }
                     new_cuts.push_back(cut);
                 }
+                if (path && check) {
+                    auto proposed=prefix;
+                    std::set<int> touched;
+                    std::vector<Node> added;
+                    auto add=[&](Node n) {
+                        if (n.z!=1 && n.z!=2) return;
+                        record_cut_node(proposed,n,check->owner);
+                        touched.insert(n.track/12);
+                        added.push_back(n);
+                    };
+                    for (auto n:*path) add(n);
+                    for (auto n:new_cuts) add(n);
+                    for (int r:touched) {
+                        auto conflict=row_witness(proposed[r],r,check->width);
+                        if (conflict.empty()) continue;
+                        ++check->intercepts;
+                        if (check->history) check->history->learn(tracks,conflict);
+                        for (auto [owner,n]:conflict) {
+                            if (owner!=check->owner || required_m0(job,n)) continue;
+                            if (std::find(added.begin(),added.end(),n)==added.end()) continue;
+                            auto next=exclusions[i];next.insert(n);
+                            if (visited.insert(next).second) exclusions.push_back(std::move(next));
+                        }
+                        check->blockers=std::move(conflict);
+                        path.reset();break;
+                    }
+                    if (path) prefix=std::move(proposed);
+                }
                 if (path) break;
             }
         }
         if (!path) {
             if (tracks.failures) tracks.failures->add(job.name,i,j,tracks.expired() ? "deadline" :
+                check && !check->blockers.empty() ? "row-cut-domain" :
                 observed_pair ? "same-branch-cut" : "no-path",observed_pair);
             return std::nullopt;
         }
@@ -719,6 +851,96 @@ struct NegotiatedRoute {
         for (size_t i:keepout) costs.demand[i]+=change;
     }
 };
+
+// Keep both original genes outside this transaction. The second tree is
+// searched against the first tree's actual vertices, halos and cut domains.
+using PairSolution=std::array<NetRoute,2>;
+std::optional<PairSolution> joint_cut_routes(const Tracks& background,const CutRows& fixed,
+        const std::array<const Job*,2>& jobs,const std::array<size_t,2>& ids,
+        const std::array<const Tracks::Bits*,2>& keepouts,Node hotspot,
+        CutHistory& history,unsigned& intercepts,unsigned& trials,std::mt19937_64& seeds) {
+    // Both trees are absent here. A terminal shadowed by frozen geometry
+    // in every access position cannot be reopened by either ordering.
+    std::array<Job,2> available{*jobs[0],*jobs[1]};
+    for (size_t side=0;side<2;++side) {
+        for (auto& group:available[side].contacts) {
+            auto end=std::remove_if(group.begin(),group.end(),[&](Node n) {
+                for (int layer:{0,1}) {
+                    auto k=background.index({n.col,n.track,layer});
+                    if (Tracks::has(background.blocked,k) || (keepouts[side] && Tracks::has(*keepouts[side],k))) return true;
+                }
+                return false;
+            });
+            group.erase(end,group.end());
+            if (group.empty()) return std::nullopt;
+        }
+    }
+    using Choice=std::pair<size_t,Node>;
+    std::array<std::vector<Choice>,2> choices;
+    for (size_t side=0;side<2;++side) {
+        const auto& groups=available[side].contacts;
+        auto distance=[&](Node n){return std::abs(n.col-hotspot.col)+2*std::abs(n.track-hotspot.track);};
+        std::vector<std::pair<int,size_t>> local;
+        for (size_t g=0;g<groups.size();++g) if (groups[g].size()>1) {
+            int nearest=std::numeric_limits<int>::max();
+            for (Node n:groups[g]) nearest=std::min(nearest,distance(n));
+            local.emplace_back(nearest,g);
+        }
+        std::sort(local.begin(),local.end());
+        auto& options=choices[side];
+        // Include the off-corridor alternative of the closest group, even
+        // when that landing is far away on a continuous gate.
+        for (size_t i=0;i<std::min<size_t>(2,local.size());++i) {
+            size_t g=local[i].second;auto sites=groups[g];
+            std::shuffle(sites.begin(),sites.end(),seeds);
+            auto far=std::max_element(sites.begin(),sites.end(),[&](Node a,Node b){return distance(a)<distance(b);});
+            options.push_back({g,*far});
+            if (local.size()==1) {
+                auto other=std::find_if(sites.begin(),sites.end(),[&](Node n){return !(n==*far);});
+                if (other!=sites.end()) options.push_back({g,*other});
+            }
+        }
+        options.insert(options.begin(),{groups.size(),hotspot}); // unrestricted
+    }
+    // Diagonals try a changed landing on either side before changing both.
+    for (size_t sum=0;sum<choices[0].size()+choices[1].size()-1;++sum)
+        for (size_t a=0;a<choices[0].size() && a<=sum;++a) {
+            size_t b=sum-a;if (b>=choices[1].size()) continue;
+            for (int first:{0,1}) {
+                if (background.expired()) return std::nullopt;
+                ++trials;
+                Tracks shared=background;CutRows rows=fixed;PairSolution result;
+                for (int side:{first,1-first}) {
+                    auto job=available[side];
+                    auto [group,n]=choices[side][side==0 ? a:b];
+                    if (group<job.contacts.size()) {
+                        job.contacts[group]={n};
+                        job.spanning_tree.clear();
+                        make_spanning_tree(job);
+                    }
+                    auto trial=shared;
+                    if (auto mask=keepouts[side]) for (size_t k=0;k<mask->size();++k)
+                        trial.blocked[k]|=(*mask)[k];
+                    trial.cut_prices=&history.prices;
+                    trial.owner_prices=history.for_owner(ids[side]);
+                    std::vector<size_t> links(job.spanning_tree.size());
+                    std::iota(links.begin(),links.end(),0);
+                    std::shuffle(links.begin(),links.end(),seeds);
+                    BranchCutCheck check{rows,int(ids[side]),n7::x(shared.last)+n7::pitch,intercepts,{},0,&history};
+                    auto route=route_job(trial,job,links,&check);
+                    if (!route) break;
+                    result[side]=std::move(*route);
+                    if (side!=first) return result;
+                    record_cut_route(rows,result[side],ids[side]);
+                    for (const auto& edge:result[side].edges) for (Point p:{edge.first,edge.second}) {
+                        Node v{p.col,p.y/18,p.z};
+                        Tracks::mark(shared.occupied,shared.index(v));shared.mark_keepout(shared.blocked,v);
+                    }
+                }
+            }
+        }
+    return std::nullopt;
+}
 
 struct Congestion {
     std::set<Node> sites;
@@ -865,6 +1087,11 @@ class Population {
         std::shuffle(items.begin(),items.end(),worker);
     }
     std::vector<RoutedNet> pool;
+    CutRows compulsory;
+    CutHistory cut_history;
+    PairWindows pair_windows;
+    unsigned joint_calls=0,joint_commits=0,joint_trials=0,held_swaps=0;
+    std::vector<Tracks::Bits> compulsory_keepouts;
     // Many of a thousand candidates encounter precisely the same occupancy,
     // especially on NAND2. Cache both successes and failures of the inner search.
     std::map<std::vector<std::size_t>,std::size_t> attempts;
@@ -907,7 +1134,8 @@ class Population {
         pool.push_back(std::move(entry));
         return it->second;
     }
-    unsigned targeted_rips=0;
+    unsigned targeted_rips=0,cut_intercepts=0,cut_rips=0,tree_retries=0;
+    std::map<std::tuple<size_t,size_t,Node>,unsigned> cut_hotspots;
     size_t landing(Node a) const { return grid.index({a.col,a.track,1}); }
 
     // A contact is lost even if a foreign M0 pad only shadows it. Charge
@@ -948,7 +1176,22 @@ class Population {
             auto target=std::find(order.begin(),order.end(),*first);
             std::rotate(order.begin(),target,std::next(target));
         }
-        for (auto net:order) {
+        CutRows rows=compulsory;
+        auto restore=[&] {
+            tracks=grid;
+            rows=compulsory;
+            for (size_t i:net_ids) if (auto id=member.genes[i]) {
+                occupy(tracks,id);
+                record_cut_route(rows,pool[id-1].route,i);
+            }
+        };
+        for (size_t i:net_ids) if (auto id=member.genes[i]) record_cut_route(rows,pool[id-1].route,i);
+        std::map<size_t,Node> avoid;
+        std::set<size_t> repaired;
+        // A failed repair must not discard the previous complete owner.
+        std::optional<std::pair<size_t,size_t>> displaced;
+        for (size_t slot=0;slot<order.size();++slot) {
+            auto net=order[slot];
             if (tracks.expired()) break;
             if (member.genes[net]) continue;
             auto key=member.genes;
@@ -959,22 +1202,102 @@ class Population {
             key.insert(key.end(),links.begin(),links.end());
             auto found=attempts.find(key);
             std::size_t id=0;
-            if (found!=attempts.end()) id=found->second;
+            CutWitness blockers;
+            auto ban=avoid.find(net);
+            if (found!=attempts.end() && ban==avoid.end() && !cut_history.updates) id=found->second;
             else {
                 std::vector<int> costs;
                 if (grid.physical_rows && grid.static_m0_protection) {
                     costs=protect_landings(tracks,member,net);
                     tracks.landing_cost=&costs;
                 }
-                auto route=route_job(tracks,jobs[net],links);
+                BranchCutCheck check{rows,int(net),n7::x(grid.last)+n7::pitch,cut_intercepts,{},0,rows.empty() ? nullptr:&cut_history};
+                std::optional<Tracks> detour;
+                if (!compulsory_keepouts.empty() || ban!=avoid.end()) {
+                    detour=tracks;
+                    detour->owner_prices=cut_history.for_owner(net);
+                    if (!compulsory_keepouts.empty())
+                        for (size_t k=0;k<detour->blocked.size();++k)
+                            detour->blocked[k]|=compulsory_keepouts[net][k];
+                    if (ban!=avoid.end()) Tracks::mark(detour->blocked,detour->index(ban->second));
+                }
+                auto route=route_job(detour ? *detour:tracks,jobs[net],links,rows.empty() ? nullptr:&check);
+                blockers=check.blockers;
+                if (!route && !blockers.empty() && !tracks.expired()) {
+                    // A later connection may need a landing chosen by an
+                    // earlier branch of this same tree. Route that connection
+                    // first, then rebuild the tree around it.
+                    auto retry=links;
+                    auto edge=std::find(retry.begin(),retry.end(),check.failed_link);
+                    if (edge!=retry.begin() && edge!=retry.end()) {
+                        std::rotate(retry.begin(),edge,std::next(edge));
+                        ++tree_retries;
+                        route=route_job(detour ? *detour:tracks,jobs[net],retry,&check);
+                        if (!check.blockers.empty()) blockers=std::move(check.blockers);
+                    }
+                }
                 tracks.landing_cost=nullptr;
                 if (route) id=store(net,std::move(*route));
                 if (attempts.size()>=16384) attempts.clear();
-                attempts.emplace(std::move(key),id);
+                if (ban==avoid.end() && !cut_history.updates && (id || blockers.empty())) attempts.emplace(std::move(key),id);
+            }
+            if (displaced) {
+                if (!id) {
+                    auto [owner,old]=*displaced;
+                    member.genes[owner]=old;
+                    avoid.erase(owner);
+                    restore();
+                }
+                displaced.reset();
             }
             member.genes[net]=id;
-            if (id) occupy(tracks,id);
+            if (id) {
+                occupy(tracks,id);
+                record_cut_route(rows,pool[id-1].route,net);
+            } else if (!repaired.count(net) && !tracks.expired()) {
+                // Reopen the conflict site, let the failed net choose its route
+                // first, then retry the displaced owner away from its old site.
+                auto excluded=repaired;
+                while (auto victim=cut_victim(blockers,net,member.genes,excluded,jobs)) {
+                    auto [owner,node]=*victim;
+                    excluded.insert(owner);
+                    auto action=pair_windows.observe(net,owner,node);
+                    cut_history.contest(grid,owner,node);
+                    if (action==PairWindows::Action::Hold) {++held_swaps;continue;}
+                    if (action==PairWindows::Action::Joint) {
+                        ++joint_calls;
+                        auto saved=member.genes[owner];
+                        member.genes[owner]=0;
+                        restore();
+                        auto pair=joint_cut_routes(tracks,rows,{&jobs[net],&jobs[owner]},
+                            {net,size_t(owner)},{&compulsory_keepouts[net],&compulsory_keepouts[owner]},
+                            node,cut_history,cut_intercepts,joint_trials,worker_seeds);
+                        if (pair) {
+                            member.genes[net]=store(net,std::move((*pair)[0]));
+                            member.genes[owner]=store(owner,std::move((*pair)[1]));
+                            ++joint_commits;++cut_rips;++cut_hotspots[{net,owner,node}];
+                            restore();break;
+                        }
+                        // Keep the occupied tree after a failed joint search.
+                        // Explore another participant instead of reprising
+                        // the same unilateral eviction on the next pass.
+                        member.genes[owner]=saved;
+                        restore();continue;
+                    }
+                    displaced=std::make_pair(size_t(owner),member.genes[owner]);
+                    member.genes[owner]=0;
+                    repaired.insert(net);repaired.insert(owner);
+                    avoid[owner]=node;
+                    order.insert(order.begin()+slot+1,{net,size_t(owner)});
+                    ++cut_hotspots[{net,owner,node}];
+                    ++cut_rips;restore();break;
+                }
+            }
         }
+        if (displaced) member.genes[displaced->first]=displaced->second;
+        score(member);
+    }
+    void score(Candidate& member) {
         long long cost=0;
         std::size_t connected=0;
         for (auto id:member.genes) if (id) {
@@ -1007,10 +1330,82 @@ class Population {
         }
         member.fitness=2.0*connected/member.genes.size()+(landing_errors ? -0.125*landing_errors/(1.0+landing_errors):1.0/(1.0+cost));
     }
+    // Revisit recurrent conflicts on the best surviving geometries. During
+    // crossover a pair's old owner and the surrounding obstacles may both
+    // have changed since its last transaction.
+    void finish_pairs(std::vector<Candidate>& population) {
+        if (pair_windows.pairs.empty() || grid.expired()) return;
+        auto best_first=[](const Candidate& a,const Candidate& b){return a.fitness>b.fitness;};
+        std::set<std::vector<size_t>> tried;
+        for (auto& member:population) {
+            if (grid.expired() || tried.size()>=4) break;
+            auto missing=std::count(member.genes.begin(),member.genes.end(),0);
+            if (!missing || missing>2 || !tried.insert(member.genes).second) continue;
+            using Conflict=std::tuple<unsigned,size_t,size_t,Node>;
+            std::vector<Conflict> windows;
+            for (const auto& [pair,group]:pair_windows.pairs) {
+                auto [a,b]=pair;
+                if (member.genes[a]) std::swap(a,b);
+                if (member.genes[a] || !member.genes[b]) continue;
+                for (auto w:group) if (w.visits>=2 &&
+                    Tracks::has(pool[member.genes[b]-1].occupied,grid.index(w.center)))
+                    windows.emplace_back(w.visits,a,b,w.center);
+            }
+            for (size_t a:net_ids) if (!member.genes[a]) for (const auto& terminals:jobs[a].contacts) {
+                std::vector<std::pair<size_t,Node>> walls;
+                bool sealed=true;
+                for (Node n:terminals) {
+                    auto k=landing(n);
+                    bool open=true;
+                    for (size_t b:net_ids) if (member.genes[b]) {
+                        const auto& line=pool[member.genes[b]-1];
+                        if (!Tracks::has(line.keepout,k)) continue;
+                        open=false;
+                        for (int c=std::max(0,n.col-1);c<=std::min(grid.last,n.col+1);++c) {
+                            Node pad{c,n.track,1};
+                            if (Tracks::has(line.occupied,grid.index(pad))) walls.emplace_back(b,pad);
+                        }
+                    }
+                    if (open) {sealed=false;break;}
+                }
+                if (sealed) for (auto [b,site]:walls)
+                    windows.emplace_back(std::numeric_limits<unsigned>::max(),a,b,site);
+            }
+            std::sort(windows.rbegin(),windows.rend());
+            windows.erase(std::unique(windows.begin(),windows.end()),windows.end());
+            for (auto [count,a,b,site]:windows) {
+                (void)count;
+                if (grid.expired()) break;
+                if (member.genes[a] || !Tracks::has(pool[member.genes[b]-1].occupied,grid.index(site))) continue;
+                auto tracks=grid;
+                CutRows rows=compulsory;
+                for (auto net:net_ids) if (net!=b && member.genes[net]) {
+                    occupy(tracks,member.genes[net]);
+                    record_cut_route(rows,pool[member.genes[net]-1].route,net);
+                }
+                ++joint_calls;
+                auto result=joint_cut_routes(tracks,rows,{&jobs[a],&jobs[b]},{a,b},
+                    {&compulsory_keepouts[a],&compulsory_keepouts[b]},site,
+                    cut_history,cut_intercepts,joint_trials,worker_seeds);
+                if (!result) continue;
+                Candidate candidate=member;
+                candidate.genes[a]=store(a,std::move((*result)[0]));
+                candidate.genes[b]=store(b,std::move((*result)[1]));
+                score(candidate);
+                if (best_first(candidate,member)) {
+                    ++joint_commits;++cut_rips;++cut_hotspots[{a,b,site}];
+                    member=std::move(candidate);
+                    if (std::all_of(member.genes.begin(),member.genes.end(),[](auto id){return id!=0;})) break;
+                }
+            }
+        }
+        std::stable_sort(population.begin(),population.end(),best_first);
+    }
     Candidate child(const Candidate& p, const Region& remove_p,
                     const Candidate& q, const Region& remove_q) {
         Candidate result{std::vector<std::size_t>(jobs.size())};
         Tracks reserved=grid;
+        CutRows rows=compulsory;
         for (int pass=0;pass<2;++pass) {
             const auto& parent=pass==0?p:q;
             const auto& region=pass==0?remove_p:remove_q;
@@ -1023,6 +1418,14 @@ class Population {
                 for (std::size_t k=0;k<net.occupied.size();++k)
                     if (net.occupied[k]&reserved.blocked[k]) {conflict=true;break;}
                 if (conflict) continue;
+                if (!rows.empty()) {
+                    auto proposed=rows;
+                    record_cut_route(proposed,net.route,i);
+                    for (const auto& row:proposed)
+                        if (!n7::cut_conflict(row,n7::x(grid.last)+n7::pitch).empty()) {conflict=true;break;}
+                    if (conflict) {++cut_intercepts;continue;}
+                    rows=std::move(proposed);
+                }
                 result.genes[i]=id; occupy(reserved,id);
             }
         }
@@ -1068,10 +1471,28 @@ class Population {
 public:
     Population(Tracks tracks,std::vector<Job> requested,unsigned long seed)
         : grid(std::move(tracks)),jobs(std::move(requested)),rng(seed),worker_seeds(seed),
+          cut_history(grid.physical_rows ? grid.node_count():0),
           interned(jobs.size()),net_ids(jobs.size()) {
         for (const auto& job:jobs) for (const auto& group:job.contacts) for (Node a:group)
             Tracks::mark(grid.devices,grid.index({a.col,a.track,0}));
         std::iota(net_ids.begin(),net_ids.end(),0);
+        compulsory.resize(grid.physical_rows);
+        if (grid.physical_rows) {
+            grid.cut_prices=&cut_history.prices;
+            // A one-site physical terminal must own its M0 pad in every
+            // completed tree. Include it before a different net takes a cut
+            // or biased via that makes this future terminal impossible.
+            std::map<Node,std::set<size_t>> anchors;
+            for (size_t i:net_ids) for (const auto& group:jobs[i].contacts) if (group.size()==1) {
+                auto n=group.front();anchors[{n.col,n.track,1}].insert(i);
+            }
+            compulsory_keepouts.assign(net_ids.size(),Tracks::Bits(grid.blocked.size()));
+            for (const auto& [n,owners]:anchors) if (owners.size()==1) {
+                size_t owner=*owners.begin();
+                record_cut_node(compulsory,n,owner);
+                for (size_t i:net_ids) if (i!=owner) grid.mark_keepout(compulsory_keepouts[i],n);
+            }
+        }
     }
     std::vector<NetRoute> run(bool probe,bool* exhausted=nullptr) {
         if (jobs.empty()) return {};
@@ -1122,7 +1543,29 @@ public:
             mutation_probability=std::pow(10.0,2*(average/best-1));
         }
         if (grid.physical_rows) std::stable_sort(population.begin(),population.end(),[](const Candidate& a,const Candidate& b) {return a.fitness>b.fitness;});
+        if (grid.physical_rows && population.front().fitness<2) finish_pairs(population);
+        if (grid.physical_rows)
+            std::cout<<"incremental-cuts intercepts="<<cut_intercepts<<" directed_rips="<<cut_rips<<" tree_retries="<<tree_retries
+                     <<" held_swaps="<<held_swaps<<" joint_calls="<<joint_calls<<" joint_trials="<<joint_trials
+                     <<" joint_commits="<<joint_commits<<" price_updates="<<cut_history.updates<<'\n';
         if (grid.physical_rows && grid.failures) {
+            std::map<Node,unsigned> site_rips;
+            unsigned peak_site=0,peak_directed=0;
+            for (const auto& [key,count]:cut_hotspots) {
+                auto& total=site_rips[std::get<2>(key)];
+                total+=count;peak_site=std::max(peak_site,total);
+                peak_directed=std::max(peak_directed,count);
+            }
+            std::cout<<"cut-rip-peaks site="<<peak_site<<" directed="<<peak_directed<<'\n';
+            std::vector<std::pair<unsigned,std::tuple<size_t,size_t,Node>>> hotspots;
+            for (auto [key,count]:cut_hotspots) hotspots.push_back({count,key});
+            std::sort(hotspots.rbegin(),hotspots.rend());
+            for (size_t i=0;i<std::min<size_t>(5,hotspots.size());++i) {
+                auto [request,owner,n]=hotspots[i].second;
+                std::cout<<"cut-rip-site request="<<jobs[request].name<<" owner="<<jobs[owner].name
+                         <<" layer="<<(n.z==2 ? "VIA0":"M0")<<" x_nm="<<n7::x(n.col)/2.
+                         <<" y_nm="<<n7::y(n.track)/2.<<" count="<<hotspots[i].first<<'\n';
+            }
             const auto& best=population.front();
             std::cout<<"targeted-rip owners="<<targeted_rips<<'\n';
             for (size_t net:net_ids) {
@@ -1146,6 +1589,25 @@ public:
             const auto id=population.front().genes[i];
             if (id) result.push_back(pool[id-1].route);
             else result.push_back({jobs[i].name,{},{},{0,0,-1},false});
+        }
+        if (grid.physical_rows && grid.devices_layout) {
+            size_t connected=std::count_if(result.begin(),result.end(),[](const NetRoute& net){return net.connected;});
+            for (int r=0;r<grid.physical_rows;++r) {
+                auto row=n7::row_view(*grid.devices_layout,r);
+                auto nets=n7::device_access(result,r);
+                std::vector<const NetRoute*> owners;
+                for (const auto& net:nets) owners.push_back(&net);
+                auto plan=n7::native_cuts(owners,n7::width(row),n7::exposed_b_edge(r,grid.physical_rows));
+                std::cout<<"population-row row="<<r<<" connected="<<connected<<" jobs="<<jobs.size()
+                         <<" contacts_clear="<<n7::contacts_clear(row,nets)<<" native_cuts="<<!plan.violations<<'\n';
+                if (grid.failures && connected==jobs.size()) {
+                    CutRows rows(grid.physical_rows);
+                    for (size_t i:net_ids) record_cut_route(rows,result[i],i);
+                    for (const auto& [t,axis]:rows[r]) for (const auto& [c,site]:axis)
+                        std::cout<<"cut-site row="<<r<<" track="<<t<<" col="<<c<<" via="<<site.via
+                                 <<" net="<<jobs[site.owner].name<<'\n';
+                }
+            }
         }
         return result;
     }
