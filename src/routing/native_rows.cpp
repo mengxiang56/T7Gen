@@ -97,6 +97,7 @@ std::vector<n7::DiffusionGroup> n7::block_diffusions(const Cell& cell,const Plac
     return out;
 }
 struct n7::RowRouteInputs {
+    size_t md_bridges=0;
     RowGeometry devices;
     std::vector<Job> jobs;
     std::vector<CpoEndpoint> endpoints;
@@ -152,6 +153,8 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
         draw(local_geometry,row_view(p,r),{});
         append_device_row(devices,local_geometry,r,windows,p.fixed_cpo);
     }
+    if (!md_bridges_ok(devices,p,windows)) return {};
+    for (const auto& seam:windows.md) inputs->md_bridges+=seam.size();
     for (auto& [name,groups]:all) {
         using Domain=std::tuple<int,int,int>;
         std::map<Domain,size_t> first;
@@ -163,6 +166,16 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
             for (auto n:groups[i]) if (n.col%2) {
                 for (auto [lo,hi]:conducting_spans(devices,17,x(n.col)))
                     if (lo<y(n.track) && y(n.track)<hi) domains.emplace(n.col,lo,hi);
+            }
+            // The outer access belongs to the facing diffusion even when
+            // an optional inner landing is currently covered by central CMD.
+            for (auto n:groups[i]) if (!(n.col%2)) {
+                const int r=n.track/12,local=local_track(n.track);
+                const int edge=r+int((local>=6)!=(r%2!=0));
+                auto it=windows.md[edge].find(n.col);
+                if (it==windows.md[edge].end() || it->second!=name) continue;
+                auto [other,fresh]=first.emplace(Domain{n.col,edge,edge},i);
+                if (!fresh) parents[root(i)]=root(other->second);
             }
             Access expanded;
             for (auto n:groups[i]) if (!(n.col%2)) expanded.push_back(n);
@@ -214,7 +227,8 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
     }
     return inputs;
 }
-std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared) {
+std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared,WindowBudget* window) {
+    if (window) window->rows.clear();
     if (!prepared) {
         bool rejected=false;
         prepared=prepare_row_route(cell,p,cfg,rejected);
@@ -304,7 +318,31 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
         }
         result=pathfinder(std::move(grid),jobs,seed);
     } else {
-        result=run_population(std::move(grid),jobs,seed,true,exhausted);
+        RouteDiagnostics diagnostics;
+        bool repair=cfg.sat_fallback && window && window->remaining>0;
+        if (repair) grid.diagnostics=&diagnostics;
+        result=run_population(grid,jobs,seed,true,exhausted);
+        const auto missing=std::count_if(result.begin(),result.end(),[](const NetRoute& n){return !n.connected;});
+        if (cfg.sat_fallback) {
+            int short_stems=0;
+            for (const auto& route:result) for (auto b:routed_metals(route,w,h))
+                short_stems+=b.layer==31 && b.top-b.bottom==200;
+            std::cout<<"population-geometry connected="<<result.size()-missing<<" jobs="<<result.size()
+                     <<" md_bridges="<<prepared->md_bridges<<" short_m1="<<short_stems<<std::endl;
+        }
+        const auto begin=std::chrono::steady_clock::now();
+        if (repair && !result.empty() && missing<=3 && (missing || !diagnostics.invalid_cut_rows.empty()) &&
+            begin<window->deadline) {
+            --window->remaining;
+            auto sat=repair_window(grid,jobs,p,result,diagnostics,
+                std::min(window->deadline,begin+std::chrono::seconds(std::min(15,cfg.sat_seconds))));
+            window->elapsed+=std::chrono::steady_clock::now()-begin;
+            std::cout<<"window-result status="<<int(sat.status)<<" "<<sat.detail<<std::endl;
+            if (sat.status==SatStatus::Sat) {
+                window->rows=std::move(sat.rows);
+                return std::move(sat.tracks);
+            }
+        }
     }
     for (const auto& [key,sample]:failures.edges) {
         const auto& [net,i,j,reason]=key;

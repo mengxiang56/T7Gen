@@ -691,7 +691,17 @@ public:
         for (auto i:net_ids) {
             const auto id=population.front().genes[i];
             if (id) result.push_back(pool[id-1].route);
-            else result.push_back({jobs[i].name,{},{},{0,0,-1},false});
+            else {
+                result.push_back({jobs[i].name,{},{},{0,0,-1},false});
+                if (grid.diagnostics) {
+                    auto& f=grid.diagnostics->nets[jobs[i].name];
+                    for (const auto& group:jobs[i].contacts) for (Node n:group) {
+                        f.include(n);
+                        for (size_t other:net_ids) if (auto gene=population.front().genes[other])
+                            if (Tracks::has(pool[gene-1].keepout,landing(n))) f.blockers.insert(other);
+                    }
+                }
+            }
         }
         if (grid.physical_rows && grid.devices_layout) {
             size_t connected=std::count_if(result.begin(),result.end(),[](const NetRoute& net){return net.connected;});
@@ -701,6 +711,7 @@ public:
                 std::vector<const NetRoute*> owners;
                 for (const auto& net:nets) owners.push_back(&net);
                 auto plan=n7::native_cuts(owners,n7::width(row));
+                if (plan.violations && grid.diagnostics) grid.diagnostics->invalid_cut_rows.insert(r);
                 std::cout<<"population-row row="<<r<<" connected="<<connected<<" jobs="<<jobs.size()
                          <<" contacts_clear="<<n7::contacts_clear(row,nets)<<" native_cuts="<<!plan.violations<<'\n';
                 if (grid.failures && connected==jobs.size()) {

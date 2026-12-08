@@ -3,10 +3,17 @@ from collections import defaultdict
 import z3
 
 
-def encode(graph):
+def encode(graph, frozen=None, fixed_sites=None):
+    frozen = frozen or set()
+    fixed_sites = fixed_sites or {}
     solver = z3.SolverFor("QF_BV")
     owner_bits = max(1,len(graph.groups).bit_length())
     owner = {site: z3.BitVec(f"n{site}", owner_bits) for site in graph.nodes}
+    for site, index in fixed_sites.items():
+        owner[site] = z3.BitVecVal(index + 1, owner_bits)
+    for index in frozen:
+        for site in graph.nodes.keys() - fixed_sites.keys():
+            solver.add(owner[site] != index + 1)
     used = {site: owner[site] != 0 for site in graph.nodes}
     width = max(len(groups) for groups in graph.groups.values())
     port_bit = 1 << (width - 1)
@@ -21,6 +28,8 @@ def encode(graph):
         solver.add(z3.Implies(flow != 0, z3.And(owner[a] != 0, owner[a] == owner[b])))
 
     for index, (name, groups) in enumerate(graph.groups.items(), 1):
+        if index - 1 in frozen:
+            continue
         required = z3.Bool("require_" + name)
         requirements.append(required)
         root_label = (1 << (len(groups) - 1)) - 1
@@ -30,12 +39,13 @@ def encode(graph):
             owner[hub] = z3.BitVecVal(index, owner_bits)
             labels[hub] = (required, root_label if i == 0 else 1 << (i - 1))
             for site in group:
-                edge(site, hub)
+                if site not in fixed_sites:
+                    edge(site, hub)
             hub -= 1
 
     for a, neighbors in graph.adj.items():
         for b in sorted(neighbors):
-            if a < b:
+            if a < b and a not in fixed_sites and b not in fixed_sites:
                 edge(a, b)
 
     # In a connected component internal edge labels cancel pairwise. Every
@@ -56,6 +66,9 @@ def encode(graph):
             solver.add(balance == 0)
         if site >= 0:
             solver.add(z3.Implies(used[site], z3.Or([f != 0 for f in flows])))
+
+    for site in graph.nodes.keys() - incident.keys() - fixed_sites.keys():
+        solver.add(owner[site] == 0)
 
     for (a, b), (foreign_conflict, same_conflict) in graph.conflicts.items():
         allowed = [z3.Not(used[a]), z3.Not(used[b])]

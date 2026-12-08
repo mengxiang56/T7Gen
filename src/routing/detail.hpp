@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -41,6 +42,20 @@ struct Job {
 };
 
 using Row = std::map<int,std::string>;
+
+struct RouteDiagnostics {
+    struct Failure {
+        int left=std::numeric_limits<int>::max(),right=-1,first_row=std::numeric_limits<int>::max(),last_row=-1;
+        std::set<size_t> blockers;
+        std::set<int> cut_rows;
+        void include(Node n) {
+            left=std::min(left,n.col); right=std::max(right,n.col);
+            first_row=std::min(first_row,n.track/12); last_row=std::max(last_row,n.track/12);
+        }
+    };
+    std::map<std::string,Failure> nets;
+    std::set<int> invalid_cut_rows;
+};
 
 // One observation per failed branch attempt. Keep counts per tree edge and reason.
 struct BranchFailures {
@@ -82,6 +97,7 @@ public:
     bool static_m0_protection=true;
     bool variable_via0=false;
     BranchFailures* failures=nullptr;
+    RouteDiagnostics* diagnostics=nullptr;
     bool m2_jumps = false;
     int jump_track=0;
     bool stagger = false;
@@ -188,6 +204,9 @@ std::vector<NetRoute> search_routes(const Cell& cell, const Placement& placement
                                      unsigned variant=0, const std::vector<Job>* assigned=nullptr);
 
 n7::SatGrid sat_grid(Tracks& grid, const std::vector<Job>& jobs, const Placement& p);
+n7::SatRoute repair_window(Tracks grid,const std::vector<Job>& jobs,const Placement& p,
+        const std::vector<NetRoute>& population,const RouteDiagnostics& diagnostics,
+        std::chrono::steady_clock::time_point deadline);
 const std::vector<Job>& row_jobs(const n7::RowRouteInputs& prepared);
 
 } // namespace stdgen::routing_detail

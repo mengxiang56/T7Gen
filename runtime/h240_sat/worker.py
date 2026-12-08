@@ -32,7 +32,14 @@ def solve(q):
     for a,b in q['edges']:
         graph.adj[a].add(b);graph.adj[b].add(a)
     graph.conflicts={(a,b):(other,own) for a,b,other,own in q['conflicts']}
-    s,owner,requirements=encode(graph)
+    window=q.get('window_repair', {})
+    frozen=set(window.get('frozen', []))
+    fixed_sites=dict(window.get('owners', []))
+    fixed_pins=dict(window.get('pins', []))
+    s,owner,requirements=encode(graph, frozen, fixed_sites)
+    for v,index in fixed_sites.items():
+        if graph.nodes[v][2]==3:
+            s.add(z3.Bool('pin'+str(v)) == (fixed_pins[index]==v))
     for v in graph.nodes:s.add(z3.ULE(owner[v],len(graph.groups)))
     for a, b in q.get('cpo_pairs', []):
         if a in owner and b in owner:
@@ -47,6 +54,8 @@ def solve(q):
     # Real perforation geometry, not nominal column preferences.
     choices={v:z3.BitVec('offset'+str(v),2) for v in levels[2]}
     shift=[0,-5,5]
+    for v,d in window.get('offsets', []):
+        s.add(choices[v]==shift.index(d))
     for flag in choices.values():s.add(flag!=3)
     for a,b in combinations(levels[2],2):
         ca,ta=graph.nodes[a][:2];cb,tb=graph.nodes[b][:2]
@@ -111,6 +120,9 @@ def solve(q):
                     other,long_other=patterns[k]
                     s.add(z3.Implies(z3.And(anycut,other),z3.And(long_b,long_other) if c-k==3 else False))
 
+    for t,c,value in window.get('cuts', []):
+        s.add(cuts[t,c] == value)
+
     stems=defaultdict(list)
     for v in levels[3]:stems[graph.nodes[v][0]].append(v)
     # Pin access coupons use the production cut/pad halos, including same-mask M2 forbidden bands.
@@ -130,11 +142,25 @@ def solve(q):
                      (dx<0 and ((dy<280 and dy not in (120,124,128)) or 374<=dy<=438 or 514<=dy<=598 or 674<=dy<=758))))):
                     other.append(v)
             windows[k]=z3.And([owner[v]==0 for v in other])
+        # Ends of the connected union of printed pads. Overlapping pads
+        # belonging to different owners are already forbidden by the halo.
+        ordered=sorted(vs,key=lambda v:(box(v)[1],box(v)[3],v))
+        def ends(order,lower):
+            result={}
+            for v in order:
+                edge=box(v)[1 if lower else 3]
+                value=z3.BitVecVal(edge,h.bit_length())
+                for u in reversed(list(result)):
+                    if box(u)[3]<box(v)[1] or box(u)[1]>box(v)[3]:break
+                    value=z3.If(owner[u]==owner[v],result[u],value)
+                extent=z3.BitVec(('bottom' if lower else 'top')+str(v),h.bit_length())
+                s.add(extent==value)
+                result[v]=extent
+            return result
+        bottoms,tops=ends(ordered,True),ends(reversed(ordered),False)
         for a in vs:
-            label=y(graph.nodes[a][1]);available=[]
-            for k,free in windows.items():
-                providers=[owner[b]==owner[a] for b in vs if box(b)[1]<=min(label,k-80) and box(b)[3]>=max(label,k+80)]
-                if providers:available.append(z3.And(free,z3.Or(providers)))
+            available=[z3.And(free,z3.ULE(bottoms[a],k-80),z3.UGE(tops[a],k+80))
+                       for k,free in windows.items() if 0<=k-80 and k+80<=h]
             s.add(z3.Implies(z3.Bool('pin'+str(a)),z3.PbGe([(f,1) for f in available],2) if len(available)>=2 else False))
     s.set(random_seed=1)
     iteration=0
@@ -173,7 +199,7 @@ def solve(q):
                 lo,hi=box(v)[1],box(v)[3]
                 if intervals and lo<=intervals[-1][1]:intervals[-1][1]=max(intervals[-1][1],hi)
                 else:intervals.append([lo,hi])
-            bad=[(lo,hi) for lo,hi in intervals if hi-lo!=280 and hi-lo<360]
+            bad=[(lo,hi) for lo,hi in intervals if hi-lo not in (200,240,280) and hi-lo<360]
             bad.extend((a,d) for (a,b),(e,d) in zip(intervals,intervals[1:]) if e-b<240)
             for lo,hi in bad:
                 refine.append(z3.Or([selected(v)!=(assignment[v]!=0) for v in vs if box(v)[3]>=lo and box(v)[1]<=hi]))

@@ -202,7 +202,7 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
             geometry.text(l.layer,l.name,l.x,row_y(r,l.y),l.type);
         }
     }
-    return gate_domains_ok(geometry,p,routes) && terminal_geometry_ok(geometry,routes);
+    return md_bridges_ok(geometry,p,windows) && gate_domains_ok(geometry,p,routes) && terminal_geometry_ok(geometry,routes);
 }
 // Audit the final physical rectangles, after any access legalization.
 bool separate_rails_ok(const RowGeometry& g,const Placement& placement,int rows,std::string& failure) {
@@ -273,11 +273,8 @@ bool legal_m1_stripes(const RowGeometry& g) {
 void draw_routing(RowGeometry& g,const Placement& p,const Config& cfg,const std::vector<NetRoute>& routes) {
     int w=width(p),h=cfg.rows*height;
     for (const auto& n:routes) {
-        std::set<std::tuple<int,int,int>> sites;
-        for (auto [a,b]:n.edges) for (auto pt:{a,b}) if (pt.z>2) sites.emplace(pt.col,pt.y/18,pt.z);
-        for (auto [c,t,z]:sites) {
-            auto b=footprint(c,t,z,w,h);
-            g.box(b.layer,b.mask,b.left,b.bottom,b.right,b.top);
+        for (auto b:routed_metals(n,w,h)) {
+            g.boxes.push_back(b);
             if (b.layer==51) g.box(51,250,b.left,b.bottom,b.right,b.top);
         }
         if (n.pin.z==3) g.text(202,n.name,x(n.pin.col),y(n.pin.y/18),31);
@@ -294,6 +291,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     PlacementFeedback feedback{cfg.seconds ? start+std::chrono::seconds(cfg.seconds) : Clock::time_point::max(),{}};
     auto& deadline=feedback.deadline;
     Clock::duration sat_time{};
+    WindowBudget window{deadline,{},cfg.sat_top_k,{}};
     std::cout<<"cell-budget seconds="<<cfg.seconds<<" rows="<<cfg.rows
              <<" router="<<(cfg.negotiated_routing ? "pathfinder" : "population")<<std::endl;
     double evaluation_seconds=0,route_seconds=0;
@@ -469,6 +467,9 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             auto route_start=Clock::now();
             std::cout<<"route-begin trial="<<trials<<" variant="<<variant<<std::endl;
             bool exhausted=false;
+            window.rows.clear();
+            window.deadline=deadline;
+            auto prior_window=window.elapsed;
             auto folder=checkpoint.layout(p);
             auto record=checkpoint.attempt(folder,p,seed+variant);
             std::vector<NetRoute> routes;
@@ -479,7 +480,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 std::cout<<"checkpoint-population-hit trial="<<trials<<" variant="<<variant<<std::endl;
             } else if (screen->second.inputs) {
                 routes=route_whole(cell,p,cfg,seed+variant,cfg.seconds ? std::min(deadline,Clock::now()+std::chrono::seconds(5)) : deadline,
-                                   nullptr,cfg.sat_fallback?&exhausted:nullptr,nullptr,screen->second.inputs);
+                                   nullptr,cfg.sat_fallback?&exhausted:nullptr,nullptr,screen->second.inputs,&window);
                 checkpoint.save(record,trials,variant,cell_width/2,routes,exhausted);
             }
             auto remember=[&](int missed) {
@@ -509,7 +510,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             };
             auto missing=std::count_if(routes.begin(),routes.end(),[](const auto& r){return !r.connected;});
             double elapsed=std::chrono::duration<double>(Clock::now()-route_start).count();
-            route_seconds+=elapsed;
+            route_seconds+=elapsed-std::chrono::duration<double>(window.elapsed-prior_window).count();
             std::cout<<"route-result trial="<<trials<<" variant="<<variant<<" seconds="<<elapsed
                      <<" jobs="<<routes.size()<<" disconnected="<<missing<<" missing=";
             for (const auto& route:routes) if (!route.connected) std::cout<<route.name<<',';
@@ -521,7 +522,8 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 std::cout<<"route rejected jobs="<<routes.size()<<" disconnected="<<missing<<std::endl;
                 continue;
             }
-            wrote=accept(p,routes,nullptr,"native-"+std::to_string(trials)+"-"+std::to_string(variant),seed+variant,cross,occupied,wrote);
+            const std::string method=window.rows.empty()?"native-":"window-";
+            wrote=accept(p,routes,window.rows.empty()?nullptr:&window.rows,method+std::to_string(trials)+"-"+std::to_string(variant),seed+variant,cross,occupied,wrote);
             if (!wrote) remember(0);
             if (wrote && !cfg.emit_route_alternatives) break;
         }
@@ -542,13 +544,17 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             for (const auto& row:windows.stops) stops+=row.size();
             if (stops && Clock::now()<deadline) {
                 auto before=Clock::now();
+                window.deadline=deadline;
+                auto prior_window=window.elapsed;
                 auto nets=route_whole(cell,item.p,cfg,seed+item.variant,
-                    cfg.seconds ? std::min(deadline,before+std::chrono::seconds(5)) : deadline);
+                    cfg.seconds ? std::min(deadline,before+std::chrono::seconds(5)) : deadline,
+                    nullptr,nullptr,nullptr,{},&window);
                 double elapsed=std::chrono::duration<double>(Clock::now()-before).count();
-                route_seconds+=elapsed;
+                route_seconds+=elapsed-std::chrono::duration<double>(window.elapsed-prior_window).count();
                 auto misses=std::count_if(nets.begin(),nets.end(),[](const auto& n){return !n.connected;});
                 std::cout<<"pode-population stops="<<stops<<" nets="<<nets.size()<<" missing="<<misses<<std::endl;
-                if (!nets.empty() && !misses && accept(item.p,nets,nullptr,"pode-"+std::to_string(item.trial),
+                if (!nets.empty() && !misses && accept(item.p,nets,window.rows.empty()?nullptr:&window.rows,
+                    std::string(window.rows.empty()?"pode-":"window-pode-")+std::to_string(item.trial),
                     seed+item.variant,item.cross,item.occupied,false)) return item.p;
             }
             SatRoute result;auto before=Clock::now();
@@ -582,7 +588,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     };
     auto report_time=[&] {
         const double total=std::chrono::duration<double>(Clock::now()-start).count();
-        const double sat=std::chrono::duration<double>(sat_time).count();
+        const double sat=std::chrono::duration<double>(sat_time+window.elapsed).count();
         const double primary=total-sat;
         std::cout<<"search-time placement_s="<<total-evaluation_seconds<<" route_s="<<route_seconds
                  <<" other_candidate_s="<<evaluation_seconds-route_seconds-sat<<" total_s="<<total

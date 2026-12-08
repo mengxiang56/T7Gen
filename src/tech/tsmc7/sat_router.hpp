@@ -9,6 +9,13 @@ struct SatGrid {
     bool plan_contacts;
     struct Site { Point point; Rectangle box; };
     struct Net { std::string name; bool port; std::vector<std::vector<int>> groups; };
+    struct Window {
+        std::map<int,int> owners; // site -> zero-based frozen net
+        std::map<int,int> pins,offsets;
+        std::set<int> frozen;
+        std::map<std::pair<int,int>,bool> cuts; // global track, column
+    };
+    std::optional<Window> window;
     std::map<int,Site> sites;
     std::vector<Net> nets;
     std::vector<std::pair<int,int>> edges;
@@ -21,6 +28,12 @@ struct SatRoute {
     SatStatus status=SatStatus::Error;
     std::string detail;
     std::vector<NetRoute> tracks;
+    std::vector<CutPlan> rows;
+};
+struct WindowBudget {
+    std::chrono::steady_clock::time_point deadline;
+    std::chrono::steady_clock::duration elapsed{};
+    int remaining;
     std::vector<CutPlan> rows;
 };
 SatRoute solve_sat(const SatGrid&,std::chrono::steady_clock::time_point deadline);

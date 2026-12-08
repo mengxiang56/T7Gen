@@ -23,9 +23,10 @@ RowGeometry shape_pin_stems(const RowGeometry&,int width,int rows);
 bool pin_windows(const RowGeometry&,const Cell&,int width,int rows,std::string& failure);
 std::optional<RowGeometry> legalize_row_access(const RowGeometry&,int width,int rows,std::chrono::steady_clock::time_point deadline,unsigned seed);
 struct SatRoute;
+struct WindowBudget;
 struct RowRouteInputs;
 std::shared_ptr<const RowRouteInputs> prepare_row_route(const Cell&,const Placement&,const Config&,bool& cpo_rejected);
-std::vector<NetRoute> route_whole(const Cell&,const Placement&,const Config&,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback=nullptr,bool* exhausted=nullptr,bool* cpo_rejected=nullptr,std::shared_ptr<const RowRouteInputs> prepared={});
+std::vector<NetRoute> route_whole(const Cell&,const Placement&,const Config&,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback=nullptr,bool* exhausted=nullptr,bool* cpo_rejected=nullptr,std::shared_ptr<const RowRouteInputs> prepared={},WindowBudget* window=nullptr);
 void generate_native_rows(const Cell&,const Config&);
 void write_rows(const std::filesystem::path&,const Cell&,const RowGeometry&);
 

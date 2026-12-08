@@ -33,6 +33,13 @@ Json request(const SatGrid& g) {
         q["sites"].push_back({i,p.col,p.y/18,p.z,b.layer,b.mask,b.left,b.bottom,b.right,b.top});
     }
     for (auto& n:g.nets) q["nets"].push_back({n.name,n.port,n.groups});
+    if (g.window) {
+        const auto& w=*g.window;
+        Json cuts=Json::array();
+        for (auto [pos,value]:w.cuts) cuts.push_back({pos.first,pos.second,value});
+        q["window_repair"]={{"owners",w.owners},{"pins",w.pins},{"offsets",w.offsets},
+                            {"cuts",cuts},{"frozen",w.frozen}};
+    }
     return q;
 }
 
@@ -145,6 +152,23 @@ SatRoute decode(const SatGrid& g,const Json& response) {
             for (auto& [other,group]:patterns[r]) if (other.first==mask && other.second<c)
                 check(c-other.second>=228 || (long_b && group.size()==2 && c-other.second==171),"CM0 pair spacing");
         }
+    }
+    if (g.window) {
+        const auto& w=*g.window;
+        for (auto [v,i]:w.owners) check(owner.count(v) && owner.at(v)==i,"lost frozen site");
+        for (auto [v,i]:owner) if (w.frozen.count(i))
+            check(w.owners.count(v) && w.owners.at(v)==i,"extended frozen conductor");
+        for (auto [v,d]:w.offsets) {
+            const auto pt=g.sites.at(v).point;
+            check(out.rows.at(pt.y/18/12).via_shift(pt.col,local_track(pt.y/18))==d,"moved frozen VIA0");
+        }
+        for (auto [pos,expected]:w.cuts) {
+            auto [t,c]=pos;
+            const auto& cuts=out.rows.at(t/12).cuts;
+            bool present=std::any_of(cuts.begin(),cuts.end(),[&](Cut k){return k.track==local_track(t) && k.center==x(c);});
+            check(expected==present,"changed frozen CM0");
+        }
+        for (auto [i,v]:w.pins) check(nets.at(i).at("pin")==v,"moved frozen pin");
     }
     out.status=SatStatus::Sat;
     return out;

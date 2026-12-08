@@ -25,6 +25,7 @@ add_library(mgen-routing STATIC
   src/routing/jobs_grid.cpp
   src/routing/net_route.cpp
   src/routing/search.cpp
+  src/routing/window_repair.cpp
   src/routing/native_rows.cpp
   src/routing/h240_single.cpp)
 target_link_libraries(mgen-routing PRIVATE h240-sat-router)

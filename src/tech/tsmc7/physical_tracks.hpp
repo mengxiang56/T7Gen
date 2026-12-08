@@ -30,7 +30,7 @@ inline Rectangle footprint(int col,int t,int z,int w,int h) {
     case 0: l=179;m=(col%2 ? 270:250);hx=hy=16;break;
     case 1: l=180;m=m0_mask(local_track(t));hx=29;hy=20;break;
     case 2: l=159;m=250;hx=hy=20;break;
-    case 3: l=31;m=m1_mask(col);hx=37;hy=140;break; // 140 nm avoids the 120 nm end-spacing class
+    case 3: l=31;m=m1_mask(col);hx=37;hy=100;break; // audited 100 nm short M1
     case 4: l=51;m=m1_mask(col);hx=hy=20;break;
     case 5: l=32;m=(cy/80)%2 ? 255:256;hx=184;hy=20;break;
     case 6: l=52;m=290;hx=hy=20;break;
@@ -46,6 +46,26 @@ inline Rectangle footprint(int col,int t,int z,int w,int h) {
     if (z>=3 && z%4==1 && w>=2*hx) cx=std::clamp(cx,hx,w-hx);
     if (z>=3 && z%4==3 && h>=2*hy) cy=std::clamp(cy,hy,h-hy);
     return {l,m,std::max(0,cx-hx),std::max(0,cy-hy),std::min(w,cx+hx),std::min(h,cy+hy)};
+}
+// Produce the same merged stripes for the writer, access windows and
+// partial-route diagnostics. Different nets are never merged here.
+inline std::vector<Rectangle> routed_metals(const NetRoute& route,int w,int h) {
+    std::set<std::tuple<int,int,int>> sites;
+    for (auto [a,b]:route.edges) for (auto pt:{a,b}) if (pt.z>2)
+        sites.emplace(pt.col,pt.z,pt.y/18);
+    std::vector<Rectangle> boxes;
+    for (auto [col,z,t]:sites) {
+        auto b=footprint(col,t,z,w,h);
+        if (z==3 && !boxes.empty()) {
+            auto& last=boxes.back();
+            if (last.layer==31 && last.left==b.left && last.top>=b.bottom) {
+                last.top=std::max(last.top,b.top);
+                continue;
+            }
+        }
+        boxes.push_back(b);
+    }
+    return boxes;
 }
 enum class NetRelation { Unknown, Same, Different };
 

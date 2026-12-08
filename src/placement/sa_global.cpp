@@ -63,7 +63,7 @@ struct Span {
 struct PackedRow {
     std::vector<int> origins;
     std::vector<Span> nets;
-    std::array<std::vector<int>,2> gates;
+    std::array<std::vector<int>,2> gates,diffusions;
     std::array<Span,2> extents;
     int end=0, breaks=0, peak=0, run=0;
 };
@@ -83,6 +83,7 @@ PackedRow pack(const Circuit& circuit,const Row& row) {
         previous=profile.faces[!block.flipped];
         for (int side:{0,1}) {
             out.gates[side].resize((origin+profile.width)/2);
+            out.diffusions[side].resize((origin+profile.width)/2+1);
             const auto& band=profile.bands[side];
             for (size_t i=0;i<band.size();++i) {
                 const auto& d=band[block.flipped ? band.size()-1-i : i];
@@ -94,6 +95,7 @@ PackedRow pack(const Circuit& circuit,const Row& row) {
                 out.gates[side][x/2]=d.pins[1];
                 for (int k:{0,1,2}) {
                     int net=d.pins[block.flipped ? 2-k:k];
+                    if (k!=1) out.diffusions[side][(x+k)/2]=net;
                     // A shared N/P gate already forms one local PO terminal.
                     // Count its demand once before joining domains at row seams.
                     if (side && k==1 && out.gates[0][x/2]==net) continue;
@@ -120,10 +122,10 @@ PackedRow pack(const Circuit& circuit,const Row& row) {
 }
 
 struct Score {
-    int width=0, violations=0, breaks=0, common=0, crossing=0, peak=0, run=0;
+    int bridges=0, width=0, violations=0, breaks=0, common=0, crossing=0, peak=0, run=0;
     long long hpwl=0;
     long long cost() const {
-        return 800LL*violations+24LL*width+20LL*breaks-8LL*common+
+        return 800LL*violations+24LL*width+20LL*breaks-8LL*(common+bridges)+
                6LL*crossing+12LL*std::max(0,peak-4)+4LL*run+hpwl;
     }
 };
@@ -153,6 +155,12 @@ Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fix
         if (!r) continue;
         const auto& below=rows[r-1];
         const int near=r%2; // same facing polarity on both sides of this seam
+        const auto& upper=row.diffusions[near];
+        const auto& lower=below.diffusions[near];
+        for (size_t site=0;site<std::min(upper.size(),lower.size());++site) {
+            int net=upper[site];
+            if (net==lower[site] && circuit.signal[net]) {++s.bridges; ++merged[net];}
+        }
         for (size_t site=0;site<std::min(row.gates[near].size(),below.gates[near].size());++site) {
             auto owner=[&](const PackedRow& band) {
                 const int n=band.gates[near][site];
@@ -277,7 +285,7 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
         auto p=materialize(alternatives,state,packed,s.width);
         int islands=printed_islands(p,cfg.rows);
         if (islands<0) return;
-        pool.emplace(std::move(rank),PackedCandidate{std::move(p),std::move(key),s.breaks,islands,s.common,
+        pool.emplace(std::move(rank),PackedCandidate{std::move(p),std::move(key),s.breaks,islands,s.common,s.bridges,
                      s.crossing,s.peak,s.run,false,false});
         if (pool.size()>capacity) pool.erase(std::prev(pool.end()));
     };
@@ -324,7 +332,7 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
     std::stable_sort(result.begin(),result.end(),[](const auto& a,const auto& b) {
         auto rank=[](const auto& c) {
             return std::make_tuple(!c.route_inputs,c.double_mp,c.layout.width,c.od_islands,
-                                   -c.common_gates,c.cut_peak,c.high_run);
+                                   -(c.common_gates+c.md_bridges),c.cut_peak,c.high_run);
         };
         return rank(a)<rank(b);
     });
@@ -346,7 +354,7 @@ std::optional<Placement> route_sa(const Cell& cell,const BlockAlternatives& alte
         submitted.insert(c.key);
         std::cout<<"sa-placement width_cpp="<<n7::width(c.layout)/n7::pitch
                  <<" od_breaks="<<c.breaks<<" od_islands="<<c.od_islands<<" common_gates="<<c.common_gates
-                 <<" crossing_terminals="<<c.crossing<<" cut_peak="<<c.cut_peak
+                 <<" md_bridges="<<c.md_bridges<<" crossing_terminals="<<c.crossing<<" cut_peak="<<c.cut_peak
                  <<" high_run="<<c.high_run<<" route_inputs="<<c.route_inputs
                  <<" mandatory_double_mp="<<c.double_mp<<std::endl;
         if (feedback.try_route(c.layout)) return c.layout;

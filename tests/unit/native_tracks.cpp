@@ -11,6 +11,93 @@ using namespace stdgen;
 using namespace stdgen::routing_detail;
 using namespace stdgen::n7;
 void require(bool condition,const char* error) {if (!condition) throw std::runtime_error(error);}
+void check_md_bridge() {
+    Placement p{{},{},6};
+    for (int r:{0,1}) {
+        Fet f{"p"+std::to_string(r),"shared","gate","other"+std::to_string(r),"VDD",true,2};
+        p.p.push_back({f,0,false,r});
+    }
+    auto windows=functional_windows(p,2);
+    require(windows.md[1].size()==1 && windows.md[1].at(0)=="shared","facing PMOS diffusion");
+    RowGeometry whole;
+    for (int r:{0,1}) {
+        RowGeometry local;
+        draw(local,row_view(p,r),{});
+        append_device_row(whole,local,r,windows);
+    }
+    auto cross=[&](int col) {
+        auto spans=conducting_spans(whole,84,x(col));
+        return std::any_of(spans.begin(),spans.end(),[](Span s){return s.first<height && height<s.second;});
+    };
+    require(cross(0) && !cross(2) && md_bridges_ok(whole,p,windows),"signal MD and isolated foreign diffusions");
+    for (int layer_mask:{250,270,274}) {
+        auto shorted=whole;
+        shorted.box(179,layer_mask,x(0)-16,height-16,x(0)+16,height+16);
+        require(!md_bridges_ok(shorted,p,windows),"reject a rail contact on signal MD");
+    }
+    Config cfg{};cfg.rows=2;
+    bool rejected=false;
+    auto inputs=prepare_row_route(Cell{"fixture",{"shared"},{}},p,cfg,rejected);
+    require(bool(inputs),"MD routing inputs");
+    const auto& jobs=row_jobs(*inputs);
+    auto job=std::find_if(jobs.begin(),jobs.end(),[](const Job& j){return j.name=="shared";});
+    require(job!=jobs.end() && job->contacts.size()==1 && job->contacts[0].size()==2,
+            "one physical MD terminal with one landing in either row");
+    for (auto& d:p.p) d.fet.drain="VDD";
+    require(functional_windows(p,2).md[1].empty(),"supply cannot become a signal bridge");
+}
+
+void check_window_repair() {
+    Placement p{{},{},22};
+    Tracks grid(last_column(p),2,2);
+    std::vector<Job> jobs={
+        {"A",{{{2,2,1}},{{6,2,1}}},false,{}},
+        {"B",{{{2,2,1},{2,8,1}},{{6,2,1},{6,8,1}}},false,{}},
+        {"C",{{{12,14,1}},{{14,20,1}}},false,{}},
+        {"D",{{{18,14,1}},{{20,14,1}}},false,{}}
+    };
+    for (auto& job:jobs) {
+        make_spanning_tree(job);
+        for (auto& group:job.contacts) for (auto n:group)
+            Tracks::mark(grid.devices,grid.index({n.col,n.track,0}));
+    }
+    std::vector<NetRoute> candidate{{"A",{},{},{0,0,-1},false}};
+    for (size_t i=1;i<jobs.size();++i) {
+        auto old=jobs[i];
+        for (auto& group:old.contacts) group.resize(1);
+        auto net=route_job(grid,old,{0});
+        if (!net) throw std::runtime_error("initial partial route "+old.name);
+        candidate.push_back(*net);
+    }
+    RouteDiagnostics d;
+    d.nets["A"].blockers.insert(1);
+    auto solved=repair_window(grid,jobs,p,candidate,d,
+            std::chrono::steady_clock::now()+std::chrono::seconds(20));
+    if (solved.status!=SatStatus::Sat) throw std::runtime_error("window fixture: "+solved.detail);
+    require(solved.tracks[0].connected && solved.tracks[1].connected,"joint window repair");
+    require(std::all_of(solved.tracks[1].terminals.begin(),solved.tracks[1].terminals.end(),
+                       [](Point pt){return pt.y==8*18;}),"B must vacate A's compulsory terminals");
+    for (size_t i:{2,3}) {
+        auto& old=candidate[i];auto& repaired=solved.tracks[i];
+        require(old.edges.size()==repaired.edges.size(),"frozen tree size");
+        for (size_t j=0;j<old.edges.size();++j) {
+            auto key=[](auto e){return std::make_tuple(e.first.col,e.first.y,e.first.z,e.second.col,e.second.y,e.second.z);};
+            require(key(old.edges[j])==key(repaired.edges[j]),"frozen tree changed");
+        }
+    }
+    require(!solved.rows[1].cuts.empty() && solved.rows[1].via_offsets.size()==2,"preserve frozen CM0 and VIA0");
+    verify_negotiated_routes(grid,solved.tracks);
+    // The left half of the upper M0 stripe has no routed vertex near
+    // these terminals, but belongs to C up to its printed cut.
+    jobs[0].contacts={{{0,14,1}},{{2,14,1}}};
+    auto denied=repair_window(grid,jobs,p,candidate,d,
+            std::chrono::steady_clock::now()+std::chrono::seconds(20));
+    require(denied.status==SatStatus::Unsat,"frozen M0 interval must exclude foreign terminals");
+    solved.tracks[0].edges.push_back(candidate[2].edges.front());
+    bool rejected=false;
+    try {verify_negotiated_routes(grid,solved.tracks);} catch (const std::logic_error&) {rejected=true;}
+    require(rejected,"frozen metal short rejected at merge");
+}
 void check_cpo_endpoints() {
     RowGeometry g;
     Placement p{};p.width=40;
@@ -423,7 +510,7 @@ void check_native_contacts() {
     int center=plan.cuts[0].center;
     require(center-(x(14)-5)==62 && (x(16)+5)-center==62,"31 nm cut to real via center");
     auto pad=footprint(4,2,3,2280,960);
-    require(pad.bottom==0 && pad.top==280,"inward 140 nm bottom M1 pad");
+    require(pad.bottom==20 && pad.top==220,"100 nm bottom M1 pad");
     require(contact_conflict(20,73) && !contact_conflict(20,74),"37 nm contact clearance boundary");
 }
 // Check the archive gate on actual rectangles (integer coordinates are 0.5 nm).
@@ -457,6 +544,20 @@ void check_native_boundaries() {
         via.boxes.back()={layer,250,94,20,134,60};
         require(!legal(via),"via on outer track");
     }
+    RowGeometry short_pair;
+    for (int bottom:{40,480}) {
+        short_pair.box(31,256,77,bottom,151,bottom+200);
+        short_pair.box(159,250,99,bottom+60,139,bottom+100);
+        short_pair.box(51,250,94,bottom+100,134,bottom+140);
+    }
+    require(legal(short_pair),"100 nm M1, biased VIA0 and centered VIA1, 120 nm end gap");
+    auto insufficient=short_pair;
+    --insufficient.boxes[0].top;
+    --insufficient.boxes[0].bottom;
+    require(!legal(insufficient),"short M1 insufficient VIA1 enclosure");
+    insufficient=short_pair;
+    for (size_t i=3;i<6;++i) {--insufficient.boxes[i].top;--insufficient.boxes[i].bottom;}
+    require(!legal(insufficient),"short M1 119.5 nm end gap");
     RowGeometry ends;
     stem(ends,114,0);
     stem(ends,114,680);
@@ -611,4 +712,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

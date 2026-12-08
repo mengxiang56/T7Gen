@@ -6,6 +6,7 @@ namespace stdgen::n7 {
 inline int row_coordinate(int r,int v) {return r*height+(r%2 ? height-v:v);}
 
 struct GateCuts {
+    std::vector<std::map<int,std::string>> md; // internal edge -> column and signal owner
     std::vector<std::vector<int>> seams;
     std::vector<std::map<int,int>> stops; // row -> PO axis -> absolute cutoff centre
     const auto& operator[](int edge) const {return seams.at(edge);}
@@ -15,6 +16,7 @@ inline GateCuts functional_windows(const Placement& p,int rows) {
     GateCuts plan;
     plan.seams.resize(rows+1);
     plan.stops.resize(rows);
+    plan.md.resize(rows+1);
     std::vector<std::set<int>> double_pode(rows);
     std::vector<Placement> bands;
     for (int r=0;r<rows;++r) {
@@ -43,6 +45,13 @@ inline GateCuts functional_windows(const Placement& p,int rows) {
                 ends[side][axis]=d.fet.gate;
                 axes.insert(axis);
             }
+        }
+        const auto lower=stripe(edge%2 ? bands[edge-1].p:bands[edge-1].n);
+        const auto upper=stripe(edge%2 ? bands[edge].p:bands[edge].n);
+        for (const auto& [col,net]:lower) {
+            auto other=upper.find(col);
+            if (!(col%2) && !rail(net) && net!="VBB" && net!="VPP" &&
+                other!=upper.end() && other->second==net) plan.md[edge].emplace(col,net);
         }
         for (int axis:axes) {
             auto lo=ends[0].find(axis),hi=ends[1].find(axis);
@@ -78,6 +87,18 @@ inline void append_device_row(RowGeometry& out,const RowGeometry& local,int r,
                 start=center+57;
             }
             if (start<b.right) out.box(17,11,start,low,b.right,high);
+        } else if (b.layer==84 && b.mask==20 && (b.bottom<0 || b.top>height)) {
+            // Rail CMD uses one half-CPP on each side of an MD axis.
+            // Remove the aperture from both mirrored row contributions.
+            const int edge=(b.bottom<0 ? row_coordinate(r,0):row_coordinate(r,height))/height;
+            int left=b.left;
+            for (const auto& bridge:windows.md.at(edge)) {
+                const int axis=x(bridge.first);
+                if (axis<left || axis>=b.right) continue;
+                if (left<axis-pitch/2) out.box(84,20,left,low,axis-pitch/2,high);
+                left=axis+pitch/2;
+            }
+            if (left<b.right) out.box(84,20,left,low,b.right,high);
         } else out.box(b.layer,b.mask,b.left,low,b.right,high);
     }
 }
@@ -108,6 +129,29 @@ inline std::vector<Span> conducting_spans(const RowGeometry& g,int layer,int axi
         if (lo<hi) raw.emplace_back(lo,hi);
     }
     return raw;
+}
+// Check the effective MD after both rows, rail taps and local CMD were printed.
+inline bool md_bridges_ok(const RowGeometry& g,const Placement& p,const GateCuts& windows) {
+    for (size_t edge=1;edge+1<windows.md.size();++edge) {
+        const int seam=int(edge)*height;
+        for (const auto& [col,net]:windows.md[edge]) {
+            const int axis=x(col);
+            const auto spans=conducting_spans(g,84,axis);
+            const auto bridge=std::find_if(spans.begin(),spans.end(),[&](Span s){
+                return s.first<seam-102 && s.second>seam+102;
+            });
+            if (bridge==spans.end()) return false;
+            for (auto b:g.boxes) if (b.layer==179 && b.left<axis+24 && b.right>axis-24 &&
+                b.bottom<seam+60 && b.top>seam-60) return false;
+            for (auto band:{&p.n,&p.p}) for (const auto& d:*band) {
+                int cy=row_coordinate(d.row,d.fet.pmos ? 378:102);
+                if (cy<=bridge->first || cy>=bridge->second) continue;
+                if ((d.x==col && (d.flipped ? d.fet.source:d.fet.drain)!=net) ||
+                    (d.x+2==col && (d.flipped ? d.fet.drain:d.fet.source)!=net)) return false;
+            }
+        }
+    }
+    return true;
 }
 // A CPO run ends at the last PO stripe that it crosses. On a row boundary
 // a train of standard fillers can extend the opposite end indefinitely.

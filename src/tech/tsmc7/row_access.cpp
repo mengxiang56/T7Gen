@@ -181,7 +181,7 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
             (b.left<0 || b.right>w || b.bottom<0 || b.top>h)) return false;
         if (b.layer==31) stripes.push_back(b);
     }
-    // The raw router can contribute several overlapping 140 nm pads.
+    // The raw router can contribute several overlapping M1 pads.
     std::sort(stripes.begin(),stripes.end(),[](Box a,Box b){
         return std::tie(a.left,a.right,a.mask,a.bottom)<std::tie(b.left,b.right,b.mask,b.bottom);
     });
@@ -193,14 +193,16 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
         else merged.push_back(b);
     }
     for (auto a:merged) {
-        if (a.top-a.bottom<280 || !legal_m1_length(a.top-a.bottom)) return false;
+        if (a.top-a.bottom<200 || !legal_m1_length(a.top-a.bottom)) return false;
         for (auto b:merged) {
             if (a.left==b.left && a.top<b.bottom && b.bottom-a.top<240) return false;
         }
     }
     for (auto cut:g.boxes) if ((cut.layer==159 || cut.layer==51) && cut.mask==250) {
         if (std::none_of(merged.begin(),merged.end(),[&](Box b){
-            return b.left<=cut.left && cut.right<=b.right && b.bottom+60<=cut.bottom && cut.top+60<=b.top;
+            const int side=cut.layer==159 ? 12:17; // 37 nm stripe, 20 nm square, up to 2.5 nm VIA0 bias
+            return cut.right-cut.left==40 && cut.top-cut.bottom==40 && b.right-b.left==74 &&
+                   b.left+side<=cut.left && cut.right+side<=b.right && b.bottom+60<=cut.bottom && cut.top+60<=b.top;
         })) return false;
         if (cut.layer==159) {
             int delta=std::abs(cx(cut)-pitch*((cx(cut)+pitch/2)/pitch));
@@ -242,10 +244,10 @@ RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
         if (required_lo>required_hi || required_lo<0 || required_hi>h) continue; // exterior PG
         int length=stem.top-stem.bottom;
         if (!pin && stem.bottom>=0 && stem.top<=h && stem.bottom<=required_lo && stem.top>=required_hi &&
-            length>=280 && legal_m1_length(length)) continue;
+            length>=200 && legal_m1_length(length)) continue;
         int best=std::numeric_limits<int>::max();
         Box replacement=stem;
-        for (int lo=0;lo<=required_lo;lo+=20) for (int hi=std::max(lo+280,((required_hi+19)/20)*20);hi<=h;hi+=20) {
+        for (int lo=0;lo<=required_lo;lo+=20) for (int hi=std::max(lo+200,((required_hi+19)/20)*20);hi<=h;hi+=20) {
             if (!legal_m1_length(hi-lo)) continue;
             Box option{31,stem.mask,stem.left,lo,stem.right,hi};
             int cost=std::abs(stem.bottom-lo)+std::abs(stem.top-hi);
@@ -330,7 +332,7 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
         if (wires.supplies.count(wires.root(i))) {sat.add(x==cx(b[i]));sat.add(lo==b[i].bottom);sat.add(hi==b[i].top);}
         else {
             sat.add(lo>=0 && hi<=h);
-            sat.add(hi-lo==280 || hi-lo>=360);
+            sat.add(hi-lo==200 || hi-lo==240 || hi-lo==280 || hi-lo>=360);
             // Square VIA0 has 10 nm half-size and requires another
             // 30 nm on both M1 ends (H240.M1.EN.1).
             for (int a:landings) {sat.add(lo<=cy(b[a])-80);sat.add(hi>=cy(b[a])+80);}

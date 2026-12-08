@@ -274,6 +274,9 @@ void sa_seams() {
         const auto windows=n7::functional_windows(c.layout,3);
         int common=0;
         for (const auto& seam:windows.seams) common+=seam.size();
+        int bridges=0;
+        for (const auto& seam:windows.md) bridges+=seam.size();
+        require(bridges>0 && bridges==c.md_bridges,"SA must reward the printed facing MD domains");
         require(common==c.common_gates && common>=4,"SA diverged from the printed seam owners");
         n7::RowGeometry g;
         for (int r=0;r<3;++r) {

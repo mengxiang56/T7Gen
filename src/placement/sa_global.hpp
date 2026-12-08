@@ -9,7 +9,7 @@ using PackingKey = std::vector<int>;
 struct PackedCandidate {
     Placement layout;
     PackingKey key;
-    int breaks, od_islands, common_gates, crossing, cut_peak, high_run;
+    int breaks, od_islands, common_gates, md_bridges, crossing, cut_peak, high_run;
     bool route_inputs, double_mp;
 };
 
