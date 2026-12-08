@@ -9,6 +9,7 @@
 #include "third_party/nlohmann/json.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <csignal>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -21,6 +22,7 @@
 #include <set>
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 // Config::getValue walks a dotted path; it returns the caller's default when
@@ -104,10 +106,11 @@ void export_macro(const stdgen::Cell& cell,const stdgen::Config& cfg) {
     auto dir=stem.string()+".abstract";
     auto script=fs::read_symlink("/proc/self/exe").parent_path()/"h240_lef"/"prepare_routed_fixture.py";
     auto gds=stem.string()+".gds2";
+    const auto ports=nlohmann::json(cell.pins).dump();
     auto pid=fork();
     if (pid<0) throw std::runtime_error("cannot launch LEF exporter");
     if (!pid) {
-        execlp("python3","python3","-B",script.c_str(),cfg.h240_lef_kit.c_str(),gds.c_str(),dir.c_str(),"--abstract-only","--cdl",cfg.cdl.c_str(),static_cast<char*>(nullptr));
+        execlp("python3","python3","-B",script.c_str(),cfg.h240_lef_kit.c_str(),gds.c_str(),dir.c_str(),"--abstract-only","--ports-json",ports.c_str(),static_cast<char*>(nullptr));
         _exit(127);
     }
     int status=0;
@@ -140,7 +143,12 @@ void print_layout(const stdgen::Placement& layout, const stdgen::Config& config)
 int main(int argc, char** argv) {
     try {
         if (argc < 3) throw std::runtime_error("usage: MGen CONFIG.json CELL_INDEX [debug]");
-        const long index = std::strtol(argv[2], nullptr, 10);
+        const std::string_view argument(argv[2]);
+        std::size_t index{};
+        const char* end = argument.data() + argument.size();
+        const auto parsed = std::from_chars(argument.data(), end, index);
+        if (argument.empty() || parsed.ec != std::errc{} || parsed.ptr != end)
+            throw std::runtime_error("invalid cell index: expected a nonnegative decimal integer");
         std::cout << "Config address: " << argv[1] << '\n';
         auto cfg = load_config(argv[1]);
         // Retain the process watchdog for input and for non-cooperative backends.
@@ -152,7 +160,7 @@ int main(int argc, char** argv) {
         alarm(cfg.seconds);
         std::cout << cfg.cdl.string() << "\noutput at " << cfg.output.string() << '\n';
         auto cells = stdgen::read_cdl(cfg.cdl,cfg.technology=="tsmc7-h240-p57-svt");
-        if (index < 0 || static_cast<unsigned long>(index) >= cells.size())
+        if (index >= cells.size())
             throw std::runtime_error("cell index outside input netlist");
         const auto& cell = cells[index];
         if (cell.name.empty() || std::filesystem::path(cell.name).filename() != cell.name)

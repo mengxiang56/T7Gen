@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
-from check_layout import check as calibre
+from check_layout import check as calibre, lvs_input_hashes
 from prepare_routed_fixture import isolated_body_port_model
 from row_sweep import fingerprint, save_index
 
@@ -24,20 +24,26 @@ def verify(work,pdk,cell):
         raise ValueError(f'LVS did not finish in {work}')
 
 
+def verify_inputs(invocation, source, model):
+    if invocation.get('port_model') != model:
+        raise ValueError(f'LVS evidence in {source} requires port model {model}')
+    for key, digest in lvs_input_hashes(source).items():
+        if invocation.get(key) != digest:
+            raise ValueError(f'LVS evidence in {source} does not match {key}')
+
+
 def read_evidence(work,cell):
     lvs=json.loads((work/'reports/lvs/invocation.json').read_text())
     if lvs['top']!=cell or lvs['returncode'] or lvs['status'] not in ('correct','incorrect'):
         raise ValueError(f'incomplete LVS evidence in {work}')
     summary=dict(lvs=lvs['status'])
-    if isolated_body_port_model(work/'single.gds')=='library-supplies':
+    model=isolated_body_port_model(work/'single.gds')
+    verify_inputs(lvs,work,model)
+    if model=='library-supplies':
         local=json.loads((work/'local-check/lvs/invocation.json').read_text())
-        if (local['status']!='correct' or local['returncode'] or local['port_model']!='body'
-                or local['top']!=cell or lvs['port_model']!='library-supplies'):
+        if local['status']!='correct' or local['returncode'] or local['top']!=cell:
             raise ValueError('missing physical row supply proof')
-        for invocation_data,source in [(local,work/'local-power'),(lvs,work)]:
-            for filename in ('single.gds','single.cdl'):
-                if invocation_data.get(filename+'_sha256')!=hashlib.sha256((source/filename).read_bytes()).hexdigest():
-                    raise ValueError('supply LVS evidence does not match '+str(source/filename))
+        verify_inputs(local,work/'local-power','body')
         summary['local_supply_lvs']='correct'
     return summary
 

@@ -12,6 +12,13 @@ from qualification_report import result,bbox,verify_stream,VOLTAGE_NOTICE,global
 from observed_library_contacts import contact_side
 from routed_neighbor_report import positions
 
+OBSERVED_FIELDS = (
+    'job', 'dut', 'neighbor', 'master', 'side', 'target_orient', 'neighbor_orient',
+    'target_x_parity', 'target_y_parity', 'dx_sites', 'dy_rows', 'placed_gate',
+    'filled_gate', 'placed_pass', 'filled_pass', 'seam_end', 'confirmed_m1', 'seam_box',
+    'placed_seam_rules', 'placed_ids', 'filled_ids',
+)
+
 def write(path,keys,rows):
     with (gzip.open(path,'wt',newline='') if path.suffix=='.gz' else path.open('w',newline='')) as f:
         w=csv.DictWriter(f,keys,lineterminator='\n',extrasaction='ignore');w.writeheader();w.writerows(rows)
@@ -123,7 +130,7 @@ def measure(original):
                 placed_gate=pg,filled_gate=fg,placed_pass=pg and not placed,filled_pass=fg and not filled,
                 seam_end=sum(rules[k] in ('M1.S.4.1','M1.S.3.3') for k in ls if k[0]=='P'),
                 confirmed_m1=found,seam_box=str(seam),placed_seam_rules=' '.join(seam_rules),placed_ids=' '.join(sorted(placed)),filled_ids=' '.join(sorted(filled))))
-    write(dest/'observed.csv.gz',data[0],data)
+    write(dest/'observed.csv.gz',OBSERVED_FIELDS,data)
     write(dest/'confirmed.csv.gz',['job','id','master','rule','box','gap_nm','lower','upper','dut','neighbor'],confirmed)
     out=dict(schema=2,group=original.parent.name,job=original.name,path=str(d),placed_physical=sum(n for _,_,n in ps),placed_rules=dict(Counter({r:sum(n for rr,_,n in ps if rr==r) for r in set(r for r,_,_ in ps)})),
              placed_gate=pg,filled_gate=fg,contacts=len(data),leaf_xor=0,**meta)

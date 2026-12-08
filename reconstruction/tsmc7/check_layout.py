@@ -18,10 +18,17 @@ def change(text, old, new):
     return text.replace(old, new)
 
 
+def lvs_input_hashes(inputs):
+    return {name+'_sha256': hashlib.sha256((inputs/name).read_bytes()).hexdigest()
+            for name in ('single.gds', 'single.cdl')}
+
+
 def check(pdk, inputs, output, check_name, top, port_model="physical"):
     if check_name not in ('lvs', 'context'):
         raise ValueError(f'unsupported Calibre check: {check_name}')
     lvs = check_name == "lvs"
+    if lvs and port_model not in ('physical', 'physical-no-joins', 'body', 'library-supplies'):
+        raise ValueError(f'unsupported LVS port model: {port_model}')
     kind = "lvs" if lvs else "drc"
     source = pdk / DECK_ROOT / (kind + "_online") / STACK
     deck = source / ("calibre." + kind)
@@ -66,8 +73,7 @@ def check(pdk, inputs, output, check_name, top, port_model="physical"):
                       configured_sha256=hashlib.sha256(text).hexdigest(),command=args)
         if lvs:
             record['port_model']=port_model
-            for filename in ('single.gds','single.cdl'):
-                record[filename+'_sha256']=hashlib.sha256((inputs/filename).read_bytes()).hexdigest()
+            record.update(lvs_input_hashes(inputs))
             report=dest/'lvs.rep'
             pattern=r'^\s*(CORRECT|INCORRECT)\s+'+re.escape(top)+r'\s+'+re.escape(top)+r'\s*$'
             match=re.search(pattern,report.read_text(),re.M) if report.is_file() else None

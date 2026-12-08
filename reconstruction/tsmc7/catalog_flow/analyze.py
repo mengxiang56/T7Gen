@@ -13,6 +13,7 @@ from routed_neighbor_report import positions
 
 M1={'M1.S.4.1','M1.S.3.3'}
 STAGES=('placed','routed','filled')
+ROUTED_OBSERVED_FIELDS = old.OBSERVED_FIELDS + ('routed_gate', 'routed_pass', 'routed_calibre_ids', 'innovus_ids')
 def info(box):
     return [v/20 for v in (box.left,box.bottom,box.right,box.top)]
 def analyze_job(original):
@@ -43,7 +44,7 @@ def analyze_job(original):
         a.update(routed_gate=stage_gate,routed_pass=stage_gate and not (rs or ir),routed_calibre_ids=' '.join(sorted(rs)),innovus_ids=' '.join(sorted(ir)))
         if a['master']==MASTER and a['side'] in ('above','below'):orig.append(a)
     pending=folder/'observed.pending.csv.gz'
-    old.write(pending,observations[0],observations)
+    old.write(pending,ROUTED_OBSERVED_FIELDS,observations)
     pending.replace(folder/'observed.csv.gz')
     old.write(folder/'route-markers.csv.gz',['id','rule','box','count'],[dict(id='R'+str(i),rule=r,box=str(b),count=n) for i,(r,b,n) in enumerate(physical)])
     if orig:

@@ -30,6 +30,34 @@ def fingerprint(path):
     return hashlib.sha256(data).hexdigest()
 
 
+def multirow_manifest(path, name, rows, metal_cap):
+    candidates = {}
+    for line_no, line in enumerate(path.read_text().splitlines(), 1):
+        fields = line.split()
+        if len(fields) != 6:
+            raise ValueError(f'{path}:{line_no}: expected six candidate fields')
+        sites, label, top, via, occupied, cross = fields
+        sites, top, via, occupied, cross = map(int, (sites, top, via, occupied, cross))
+        if (sites <= 0 or not 0 <= top <= metal_cap or via < 0 or
+                not 0 <= occupied <= rows or cross < 0):
+            raise ValueError(f'{path}:{line_no}: candidate statistics out of range')
+        if Path(label).name != label:
+            raise ValueError(f'{path}:{line_no}: invalid candidate ID {label}')
+        suffix = '' if label == 'primary' else '.' + label
+        filename = name + suffix + '.gds2'
+        if filename in candidates:
+            raise ValueError(f'{path}:{line_no}: duplicate candidate ID {label}')
+        candidates[filename] = (sites, dict(highest_metal=top, via_count=via,
+                                            occupied_rows=occupied, cross_row_signals=cross))
+    return candidates
+
+
+def fully_occupied(candidate, rows):
+    if candidate.get('occupied_rows') is not None:
+        return candidate['occupied_rows'] == rows
+    return True if rows == 1 else None
+
+
 def run_count(rows, config, args, root, name):
     directory = root / f'r{rows}'
     directory.mkdir()
@@ -60,14 +88,8 @@ def run_count(rows, config, args, root, name):
                   candidates=[])
     stats = {}
     manifest = layouts / (name+'.candidates')
-    if rows>1 and manifest.exists():
-        for line in manifest.read_text().splitlines():
-            fields=line.split()
-            if len(fields)==6 and (fields[1]=='primary' or fields[1].startswith('native-')):
-                top,via,occupied,cross=map(int,fields[2:])
-                stats[fields[1]]=dict(highest_metal=top,via_count=via,occupied_rows=occupied,
-                                      cross_row_signals=cross,fully_occupied=occupied==rows)
-    native_run=rows>1 and (directory/'generation.log').read_text(errors='replace').find('native-layout trial=')>=0
+    if rows > 1 and manifest.exists():
+        stats = multirow_manifest(manifest, name, rows, config['para'].get('max_metal_layer', 2))
     for gds in sorted(layouts.glob('*.gds2')):
         ly = db.Layout()
         ly.read(str(gds))
@@ -78,10 +100,14 @@ def run_count(rows, config, args, root, name):
         if bounds.empty() or bounds.height() != rows*480 or bounds.width()%114:
             raise ValueError(f'unexpected H240 footprint in {gds}')
         w, h = bounds.width()//2, bounds.height()//2
-        label=gds.name[len(name):-len('.gds2')].lstrip('.') or 'primary'
+        details = {}
+        if gds.name in stats:
+            sites, details = stats[gds.name]
+            if sites != bounds.width() // 114:
+                raise ValueError(f'candidate width does not match {gds}')
         result['candidates'].append(dict(file=str(gds.relative_to(root)), primary=gds.name==name+'.gds2',
                                          width_nm=w, height_nm=h, area_nm2=w*h, geometry=fingerprint(gds),
-                                         lvs='unverified',**stats.get(label,{'fully_occupied':False} if native_run else {})))
+                                         lvs='unverified', fully_occupied=fully_occupied(details, rows), **details))
     if status == 'finished' and not any(c['primary'] for c in result['candidates']):
         result['status'] = 'missing_primary'
     (directory / 'result.json').write_text(json.dumps(result, indent=2)+'\n')
@@ -103,10 +129,12 @@ def save_index(root,index):
     picks = csv.writer(selected, delimiter='\t', lineterminator='\n')
     picks.writerow(['rows', 'criterion', 'width_nm', 'height_nm', 'GDS', 'evidence'])
     for row in results:
+        for candidate in row['candidates']:
+            candidate['fully_occupied'] = fully_occupied(candidate, row['rows'])
         for label, eligible in (
             ('generated', row['candidates']),
             ('LVS_correct', [c for c in row['candidates'] if c['lvs']=='correct'])):
-            eligible=[c for c in eligible if c.get('fully_occupied',True)]
+            eligible=[c for c in eligible if c['fully_occupied']]
             if eligible:
                 chosen=min(eligible, key=lambda c:(c['width_nm'], not c['primary'], c['file']))
                 picks.writerow([row['rows'],label,chosen['width_nm'],chosen['height_nm'],
@@ -145,7 +173,11 @@ def main():
     config = json.loads(args.config.read_text())
     if config.get('technology') != 'tsmc7-h240-p57-svt':
         p.error('expected an H240 technology configuration')
-    source = (args.config.resolve().parent / config['paths']['cdlPath']).resolve(strict=True)
+    base = args.config.resolve().parent
+    for key in ('h240LefKit', 'h240FixedDevices', 'h240FixedCpo'):
+        if config['paths'].get(key):
+            config['paths'][key] = str((base / config['paths'][key]).resolve())
+    source = (base / config['paths']['cdlPath']).resolve(strict=True)
     records = list(re.finditer(r'^[ \t]*\.subckt[ \t]+(\S+)[^\n]*\n.*?^[ \t]*\.ends\b[^\n]*',
                                source.read_text(), re.I|re.S|re.M))
     if args.index >= len(records):

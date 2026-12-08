@@ -1,5 +1,6 @@
 """Export the physical LEF abstract of a generated H240 cell."""
 import argparse
+import json
 from pathlib import Path
 import re
 import klayout.db as db
@@ -40,16 +41,21 @@ def isolated_body_port_model(gds):
     return 'body'
 
 
-def logical_interface(lib, name, cdl):
+def logical_interface(lib, name, cdl, pins=None):
     # CDL is authoritative for terminal membership; powered Verilog supplies direction.
-    spice = cdl or next(lib.glob('**/spice/*/*.spi'))
-    text = re.sub(r'\n\s*\+\s*', ' ', spice.read_text())
-    sub = re.search(r'^\.subckt\s+' + re.escape(name) + r'[ \t]+([^\n]+)', text, re.M | re.I)
+    if pins is None:
+        spice = cdl or next(lib.glob('**/spice/*/*.spi'))
+        text = re.sub(r'\n\s*\+\s*', ' ', spice.read_text())
+        sub = re.search(r'^[ \t]*\.subckt[ \t]+' + re.escape(name) + r'[ \t]+([^\n]+)', text, re.M | re.I)
+        if not sub:
+            raise ValueError(f'{name}: missing CDL interface')
+        pins = sub[1].split()
+    elif not isinstance(pins, list) or not all(isinstance(pin, str) for pin in pins):
+        raise ValueError('expected a list of CDL port names')
     verilog = next(lib.glob('**/verilog/*/*_pwr.v')).read_text()
     module = re.search(r'^module\s+' + re.escape(name) + r'\s*\(.*?\);(.*?)^endmodule', verilog, re.M | re.S)
-    if not sub or not module:
-        raise ValueError(f'{name}: missing CDL or powered Verilog interface')
-    pins = sub[1].split()
+    if not module:
+        raise ValueError(f'{name}: missing powered Verilog interface')
     directions = {}
     for direction, names in re.findall(r'^\s*(input|output|inout)\s+([^;]+);', module[1], re.M):
         for pin in names.split(','):
@@ -104,7 +110,7 @@ def edge_types(layout, cell, bounds):
     return hints
 
 
-def prepare(kit, target, output, m2_spacing='default', cdl=None):
+def prepare(kit, target, output, m2_spacing='default', cdl=None, pins=None):
     lib=kit/'standard_cells'/LIB
     leaves=db.Layout()
     leaves.read(str(target))
@@ -115,7 +121,7 @@ def prepare(kit, target, output, m2_spacing='default', cdl=None):
     sites,remainder=divmod(bounds.width(),114)
     rows, residual = divmod(bounds.height(), 480)
     if remainder or residual or rows < 1 or bounds.left or bounds.bottom: raise ValueError('unexpected H240 footprint')
-    directions=logical_interface(lib,name,cdl)
+    directions=logical_interface(lib,name,cdl,pins)
     # The fixture's H240 M2 track pattern is MASK 2 at 20 + 80k nm
     # and MASK 1 at 60 + 80k nm. An integral row translation preserves it.
     # Test both transformations against actual merged metal, including OBS.
@@ -265,7 +271,9 @@ if __name__=='__main__':
     for arg in ('kit','target','output'): parser.add_argument(arg,type=Path)
     parser.add_argument('--m2-spacing',choices=['default','exact','ends','0.060','0.140'],default='default',
                         help='default reserves space for external via pads; exact uses physical metal and via shapes')
-    parser.add_argument('--cdl',type=Path)
+    interface=parser.add_mutually_exclusive_group()
+    interface.add_argument('--cdl',type=Path)
+    interface.add_argument('--ports-json',type=json.loads,help='ordered port names from the selected CDL record')
     parser.add_argument('--abstract-only',action='store_true', help=argparse.SUPPRESS)
     args=parser.parse_args()
-    prepare(args.kit,args.target,args.output,args.m2_spacing,args.cdl)
+    prepare(args.kit,args.target,args.output,args.m2_spacing,args.cdl,args.ports_json)

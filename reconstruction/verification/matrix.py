@@ -225,7 +225,7 @@ def main():
     parser.add_argument("--jobs",type=int,default=2)
     parser.add_argument("--only", nargs="+", help="built-in case IDs or subcircuit names from --cdl")
     parser.add_argument("--cdl", type=Path, help="compare the indicated flat CDL library through its actual subcircuit indices")
-    parser.add_argument("--selection", type=Path, help="repeat the subcircuit names in a saved library results.json")
+    parser.add_argument("--selection", type=Path, help="repeat the subcircuit indices in a saved library results.json")
     parser.add_argument("--rows", type=int, default=1, help="row pairs for --cdl")
     args = parser.parse_args()
     saved_selection = None
@@ -233,7 +233,8 @@ def main():
         if not args.cdl or args.only:
             parser.error("--selection requires --cdl and is exclusive with --only")
         saved_selection = json.loads(args.selection.read_text())
-        args.only = [r["cell"] for r in saved_selection]
+        if not isinstance(saved_selection, list):
+            parser.error("expected a saved results list")
     repo = Path(__file__).resolve().parents[2]
     root = args.new_directory.resolve()
     root.mkdir(parents=True,exist_ok=False)
@@ -266,15 +267,23 @@ def main():
     if args.cdl:
         source = args.cdl.read_text()
         names = re.findall(r"^\s*\.subckt\s+(\S+)", source, flags=re.I|re.M)
-        options = [Case(f"cell-{i}", name, source, {"NUM_ROWS":args.rows}, i)
-                   for i,name in enumerate(names) if not args.only or name in args.only]
-        if args.only and set(args.only) - {c.cell for c in options}:
-            parser.error("requested subcircuit absent from CDL")
         if saved_selection is not None:
-            manifest = [(r["case"], r["cell"], r["rows"]) for r in saved_selection]
-            if [(c.title, c.cell, args.rows) for c in options] != manifest:
-                parser.error("saved subcircuit indices, names or row count differ from requested run")
-        selected = options
+            indices = []
+            for row in saved_selection:
+                case = row.get("case") if isinstance(row, dict) else None
+                match = re.fullmatch(r"cell-(0|[1-9][0-9]*)", case) if isinstance(case, str) else None
+                if not match:
+                    parser.error(f"invalid saved case ID {case!r}")
+                i = int(match[1])
+                if (i >= len(names) or (indices and i <= indices[-1]) or row.get("cell") != names[i]
+                        or type(row.get("rows")) is not int or row["rows"] != args.rows):
+                    parser.error(f"{case}: saved index, order, name or row count differs from requested run")
+                indices.append(i)
+        else:
+            if args.only and set(args.only) - set(names):
+                parser.error("requested subcircuit absent from CDL")
+            indices = [i for i, name in enumerate(names) if not args.only or name in args.only]
+        selected = [Case(f"cell-{i}", names[i], source, {"NUM_ROWS":args.rows}, i) for i in indices]
     else:
         selected = [c for c in cases(repo) if not args.only or c.title in args.only]
     if not selected:
