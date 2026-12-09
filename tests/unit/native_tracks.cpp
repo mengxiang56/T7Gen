@@ -8,12 +8,64 @@
 #include "model_pool.hpp"
 #include <iostream>
 #include <fstream>
+#include <csignal>
+#include <cerrno>
+#include <unistd.h>
 
 namespace {
 using namespace stdgen;
 using namespace stdgen::routing_detail;
 using namespace stdgen::n7;
 void require(bool condition,const char* error) {if (!condition) throw std::runtime_error(error);}
+void check_cancellation() {
+    using namespace std::chrono;
+    Tracks grid(10,2);
+    std::atomic<bool> cancel{false};
+    grid.cancel=&cancel;
+    require(!grid.expired(),"uncancelled grid with unlimited deadline");
+    cancel.store(true);
+    require(grid.expired(),"cancel expires grid with unlimited deadline");
+    grid.physical_rows=0;
+    require(grid.expired(),"cancel also expires a nonphysical grid");
+
+    Placement p{{},{},8};
+    Tracks resources(last_column(p),2);
+    auto graph=sat_grid(resources,{{"port",{{{2,2,0}}},true,{}}},p);
+    auto before=Clock::now();
+    auto result=solve_sat(SatGrid{},before+seconds(5),&cancel);
+    require(result.status==SatStatus::Timeout && result.detail=="cancelled" &&
+            Clock::now()-before<seconds(1),"already cancelled SAT must return immediately");
+
+    // Observe this test thread's actual worker group. Stop it so a fast solver
+    // cannot finish on its own and be mistaken for a successful cancellation.
+    cancel.store(false);
+    pid_t worker=-1;
+    auto flipped=Clock::time_point::max();
+    const auto deadline=Clock::now()+seconds(5);
+    const auto children="/proc/self/task/"+std::to_string(getpid())+"/children";
+    std::thread trigger([&] {
+        while (Clock::now()<deadline) {
+            pid_t pid;
+            std::string name;
+            if (std::ifstream(children)>>pid &&
+                std::ifstream("/proc/"+std::to_string(pid)+"/comm")>>name &&
+                name.rfind("python",0)==0 && getpgid(pid)==pid && kill(pid,SIGSTOP)==0) {
+                worker=pid;
+                flipped=Clock::now();
+                cancel.store(true);
+                return;
+            }
+            std::this_thread::sleep_for(milliseconds(1));
+        }
+    });
+    result=solve_sat(graph,deadline,&cancel);
+    const auto returned=Clock::now();
+    trigger.join();
+    require(worker>0 && result.status==SatStatus::Timeout && result.detail=="cancelled",
+            "cancel a running SAT child before its deadline");
+    require(returned>=flipped && returned-flipped<seconds(1),"prompt active worker cancellation");
+    require(kill(worker,0)==-1 && errno==ESRCH,"cancelled SAT child must be killed and reaped");
+}
 void check_dynamic_tree() {
     Placement placement{{},{},22};
     Tracks grid(last_column(placement),2,2);
@@ -1160,4 +1212,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

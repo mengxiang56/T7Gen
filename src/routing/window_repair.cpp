@@ -1,3 +1,4 @@
+#include "search_log.hpp"
 #include "routing/detail.hpp"
 #include "tech/tsmc7/sat_router.hpp"
 #include <iostream>
@@ -140,9 +141,9 @@ n7::SatRoute repair_window(Tracks grid,const std::vector<Job>& jobs,const Placem
     }
     auto graph=sat_grid(bounded,jobs,p);
     graph.window=std::move(fixed);
-    std::cout<<"window-repair active="<<active.size()<<" frozen="<<graph.window->frozen.size()
-             <<" cols="<<area.left<<".."<<area.right<<" rows="<<area.first_row<<".."<<area.last_row<<std::endl;
-    auto sat=solve_sat(graph,deadline);
+    search_log("window-repair active=",active.size()," frozen=",graph.window->frozen.size(),
+               " cols=",area.left,"..",area.right," rows=",area.first_row,"..",area.last_row);
+    auto sat=solve_sat(graph,deadline,grid.cancel);
     if (sat.status==SatStatus::Sat) {
         auto merged=population;
         for (size_t i:active) merged[i]=std::move(sat.tracks.at(i));

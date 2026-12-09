@@ -4,6 +4,7 @@
 #include "tech/tsmc7/incremental_cuts.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -102,7 +103,11 @@ public:
     int last,top;
     int physical_rows,levels;
     std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::time_point::max();
-    bool expired() const {return physical_rows && std::chrono::steady_clock::now()>=deadline;}
+    const std::atomic<bool>* cancel = nullptr;
+    bool expired() const {
+        return (cancel && cancel->load(std::memory_order_relaxed)) ||
+               (physical_rows && std::chrono::steady_clock::now() >= deadline);
+    }
     struct HaloCache {
         std::mutex mutex;
         std::map<Node,std::vector<size_t>> sites;

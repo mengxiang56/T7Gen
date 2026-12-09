@@ -260,9 +260,12 @@ SatRoute decode(const SatGrid& g,const Json& response) {
 }
 }
 
-SatRoute solve_sat(const SatGrid& g,Clock::time_point deadline) {
+SatRoute solve_sat(const SatGrid& g,Clock::time_point deadline,const std::atomic<bool>* cancel) {
     SatRoute result;
+    auto cancelled=[&]{return cancel && cancel->load(std::memory_order_relaxed);};
+    const SatRoute stopped{SatStatus::Timeout,"cancelled",{},{}};
     try {
+        if (cancelled()) return stopped;
         if (g.nets.empty()) {result.status=SatStatus::Unsupported;result.detail="empty routing graph";return result;}
         if (Clock::now()>=deadline) {result.status=SatStatus::Timeout;result.detail="SAT deadline expired";return result;}
         Scratch tmp;
@@ -271,6 +274,7 @@ SatRoute solve_sat(const SatGrid& g,Clock::time_point deadline) {
         auto in=tmp.path/"input.json",out=tmp.path/"output.json";
         std::ofstream file(in);file.exceptions(std::ios::badbit|std::ios::failbit);
         file<<request(g);file.close();
+        if (cancelled()) return stopped;
         const auto pid=fork();check(pid>=0,"cannot fork SAT worker");
         if (pid==0) {
             setpgid(0,0);prctl(PR_SET_PDEATHSIG,SIGKILL);
@@ -280,12 +284,16 @@ SatRoute solve_sat(const SatGrid& g,Clock::time_point deadline) {
         setpgid(pid,pid);
         int status=0;
         for (;;) {
-            auto rc=waitpid(pid,&status,WNOHANG);
-            if (rc==pid) break;
-            if (rc<0 && errno!=EINTR) throw std::runtime_error("SAT waitpid failed");
-            if (Clock::now()>=deadline) {
-                kill(-pid,SIGKILL);while (waitpid(pid,&status,0)<0 && errno==EINTR) {}
-                result.status=SatStatus::Timeout;result.detail="subprocess wall deadline";return result;
+            const bool stop=cancelled();
+            if (!stop) {
+                auto rc=waitpid(pid,&status,WNOHANG);
+                if (rc==pid) break;
+                if (rc<0 && errno!=EINTR) throw std::runtime_error("SAT waitpid failed");
+            }
+            if (stop || Clock::now()>=deadline) {
+                kill(-pid,SIGKILL);
+                while (waitpid(pid,&status,0)<0 && errno==EINTR) {}
+                return stop ? stopped : SatRoute{SatStatus::Timeout,"subprocess wall deadline",{},{}};
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }

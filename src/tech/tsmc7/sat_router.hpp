@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include "tech/tsmc7/cuts.hpp"
 #include "tech/tsmc7/gate_coloring.hpp"
 #include <array>
@@ -38,5 +39,6 @@ struct WindowBudget {
     int remaining;
     std::vector<CutPlan> rows;
 };
-SatRoute solve_sat(const SatGrid&,std::chrono::steady_clock::time_point deadline);
+SatRoute solve_sat(const SatGrid&,std::chrono::steady_clock::time_point deadline,
+                   const std::atomic<bool>* cancel = nullptr);
 }

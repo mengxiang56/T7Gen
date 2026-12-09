@@ -1,3 +1,4 @@
+#include "search_log.hpp"
 #include "routing/detail.hpp"
 #include "tech/tsmc7/block_contacts.hpp"
 #include "tech/tsmc7/native_contacts.hpp"
@@ -238,12 +239,17 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
     inputs->endpoints=cpo_endpoints(devices,p);
     for (const auto& end:inputs->endpoints) if (mandatory_double_mp(end,jobs)) {
         cpo_rejected=true;
-        std::cout<<"CPO.R.7 mandatory double MP axis_nm="<<end.axis/2.0<<" cut_y_nm="<<end.cut_y/2.0<<std::endl;
+        search_log("CPO.R.7 mandatory double MP axis_nm=",end.axis/2.0," cut_y_nm=",end.cut_y/2.0);
         return {};
     }
     return inputs;
 }
-std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared,WindowBudget* window,RouteEffort effort) {
+std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared,WindowBudget* window,RouteEffort effort,const std::atomic<bool>* cancel) {
+    auto cancelled=[&]{return cancel && cancel->load(std::memory_order_relaxed);};
+    if (cancelled()) {
+        if (fallback) *fallback={SatStatus::Timeout,"cancelled",{},{}};
+        return {};
+    }
     if (!fallback && !cfg.negotiated_routing)
         deadline=std::min(deadline,std::chrono::steady_clock::now()+route_budget(effort).wall);
     if (window) window->rows.clear();
@@ -262,6 +268,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
     grid.static_m0_protection=cfg.static_m0_protection;
     grid.variable_via0=!cfg.negotiated_routing;
     grid.deadline=deadline;
+    grid.cancel=cancel;
     grid.devices_layout=&p;
     // Keep the actual 40 nm M2 end enclosure, including snapped VIA2 axes.
     for (int z:{4,6}) {
@@ -309,21 +316,22 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
     BranchFailures failures;
     if (std::getenv("STDGEN_TRACE_BRANCH_FAILURES")) grid.failures=&failures;
     if (grid.failures) for (const auto& job:jobs) {
-        std::cout<<"branch-terminals net="<<job.name<<" groups_nm=";
+        std::ostringstream line;
+        line<<"branch-terminals net="<<job.name<<" groups_nm=";
         for (const auto& group:job.contacts) {
             for (size_t i=0;i<group.size();++i) {
-                if (i) std::cout<<'|';
-                std::cout<<n7::x(group[i].col)/2.0<<','<<n7::y(group[i].track)/2.0;
+                if (i) line<<'|';
+                line<<n7::x(group[i].col)/2.0<<','<<n7::y(group[i].track)/2.0;
             }
-            std::cout<<';';
+            line<<';';
         }
-        if (job.external) std::cout<<"PORT";
-        std::cout<<'\n';
+        if (job.external) line<<"PORT";
+        search_log(line.str());
     }
     const int w=n7::width(p), h=cfg.rows*n7::height;
     std::vector<NetRoute> result;
     if (fallback) {
-        *fallback=solve_sat(sat_grid(grid,jobs,p),deadline);
+        *fallback=solve_sat(sat_grid(grid,jobs,p),deadline,cancel);
         if (fallback->status==SatStatus::Sat) return std::move(fallback->tracks);
         return {};
     }
@@ -345,17 +353,17 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
             int short_stems=0;
             for (const auto& route:result) for (auto b:routed_metals(route,w,h))
                 short_stems+=b.layer==31 && b.top-b.bottom==200;
-            std::cout<<"population-geometry connected="<<result.size()-missing<<" jobs="<<result.size()
-                     <<" md_bridges="<<prepared->md_bridges<<" short_m1="<<short_stems<<std::endl;
+            search_log("population-geometry connected=",result.size()-missing," jobs=",result.size(),
+                       " md_bridges=",prepared->md_bridges," short_m1=",short_stems);
         }
         const auto begin=std::chrono::steady_clock::now();
-        if (repair && !result.empty() && missing<=3 && (missing || !diagnostics.invalid_cut_rows.empty()) &&
+        if (repair && !cancelled() && !result.empty() && missing<=3 && (missing || !diagnostics.invalid_cut_rows.empty()) &&
             begin<window->deadline) {
             --window->remaining;
             auto sat=repair_window(grid,jobs,p,result,diagnostics,
                 std::min(window->deadline,begin+std::chrono::seconds(std::min(15,cfg.sat_seconds))));
             window->elapsed+=std::chrono::steady_clock::now()-begin;
-            std::cout<<"window-result status="<<int(sat.status)<<" "<<sat.detail<<std::endl;
+            search_log("window-result status=",int(sat.status)," ",sat.detail);
             if (sat.status==SatStatus::Sat) {
                 window->rows=std::move(sat.rows);
                 return std::move(sat.tracks);
@@ -364,14 +372,15 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
     }
     for (const auto& [key,sample]:failures.edges) {
         const auto& [net,i,j,reason]=key;
-        std::cout<<"branch-failure net="<<net<<" edge="<<i<<","<<j<<" reason="<<reason
+        std::ostringstream line;
+        line<<"branch-failure net="<<net<<" edge="<<i<<","<<j<<" reason="<<reason
                  <<" count="<<sample.count;
         if (sample.cuts) for (Node node:{sample.cuts->first,sample.cuts->second}) {
             auto box=n7::footprint(node.col,node.track,node.z,w,h);
-            std::cout<<" cut="<<box.layer<<","<<box.mask<<","<<(box.left+box.right)/4.0
+            line<<" cut="<<box.layer<<","<<box.mask<<","<<(box.left+box.right)/4.0
                      <<","<<(box.bottom+box.top)/4.0;
         }
-        std::cout<<'\n';
+        search_log(line.str());
     }
     return result;
 }

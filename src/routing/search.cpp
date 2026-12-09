@@ -1,3 +1,4 @@
+#include "search_log.hpp"
 #include "routing/detail.hpp"
 #include "tech/tsmc7/access.hpp"
 #include <algorithm>
@@ -142,16 +143,17 @@ std::vector<NetRoute> pathfinder(Tracks grid,const std::vector<Job>& jobs,unsign
             best_kept=kept.size();
         }
         if (trace) {
-            std::cout<<"pf-round round="<<round<<" rerouted="<<rerouted<<" missing="<<congestion.missing
+            std::ostringstream line;
+            line<<"pf-round round="<<round<<" rerouted="<<rerouted<<" missing="<<congestion.missing
                      <<" pairs="<<congestion.pairs<<" sites="<<congestion.sites.size()<<" legal_open="<<count-kept.size()
                      <<" absent=";
-            for (auto i:congestion.active) if (!routes[i].route) std::cout<<jobs[i].name<<',';
-            std::cout<<" edges=";
+            for (auto i:congestion.active) if (!routes[i].route) line<<jobs[i].name<<',';
+            line<<" edges=";
             for (auto i:congestion.active) for (auto j:congestion.neighbors[i]) if (j>i)
-                std::cout<<jobs[i].name<<':'<<jobs[j].name<<',';
-            std::cout<<" locations=";
-            for (auto n:congestion.sites) std::cout<<n.col<<':'<<n.track<<':'<<n.z<<',';
-            std::cout<<'\n';
+                line<<jobs[i].name<<':'<<jobs[j].name<<',';
+            line<<" locations=";
+            for (auto n:congestion.sites) line<<n.col<<':'<<n.track<<':'<<n.z<<',';
+            search_log(line.str());
         }
         for (Node n:congestion.sites) ++costs.history[grid.index(n)];
         active=std::move(congestion.active);
@@ -761,7 +763,7 @@ public:
         if (population.empty()) population.push_back({std::vector<size_t>(jobs.size())});
         double mutation_probability=0.1;
         for (int generation=1;generation<=max_generations && !grid.expired();++generation) {
-            if (!probe) std::cout<<"Generation "<<generation<<'\n';
+            if (!probe) search_log("Generation ",generation);
             std::vector<double> cumulative;
             double sum=0;
             for (const auto& member:population) cumulative.push_back(sum+=member.fitness);
@@ -789,7 +791,7 @@ public:
             for (const auto& c:population) average+=c.fitness;
             average/=population_size;
             const double best=population.front().fitness;
-            if (!probe) std::cout<<"Best fitness: "<<best<<", Average fitness: "<<average<<'\n';
+            if (!probe) search_log("Best fitness: ",best,", Average fitness: ",average);
             if (exhausted && generation==max_generations) *exhausted=true;
             if (((!exhausted && !deep) || std::all_of(population.front().genes.begin(),population.front().genes.end(),
                                           [](auto id){return id!=0;})) &&
@@ -799,9 +801,10 @@ public:
         if (grid.physical_rows) std::stable_sort(population.begin(),population.end(),[](const Candidate& a,const Candidate& b) {return a.fitness>b.fitness;});
         if (grid.physical_rows && population.front().fitness<2) finish_pairs(population);
         if (grid.physical_rows)
-            std::cout<<"incremental-cuts intercepts="<<cut_intercepts<<" directed_rips="<<cut_rips<<" tree_retries="<<tree_retries
-                     <<" held_swaps="<<held_swaps<<" joint_calls="<<joint_calls<<" joint_trials="<<joint_trials
-                     <<" joint_commits="<<joint_commits<<" price_updates="<<cut_history.updates<<'\n';
+            search_log("incremental-cuts intercepts=",cut_intercepts," directed_rips=",cut_rips,
+                       " tree_retries=",tree_retries," held_swaps=",held_swaps," joint_calls=",joint_calls,
+                       " joint_trials=",joint_trials," joint_commits=",joint_commits,
+                       " price_updates=",cut_history.updates);
         if (grid.physical_rows && grid.failures) {
             std::map<Node,unsigned> site_rips;
             unsigned peak_site=0,peak_directed=0;
@@ -810,18 +813,18 @@ public:
                 total+=count;peak_site=std::max(peak_site,total);
                 peak_directed=std::max(peak_directed,count);
             }
-            std::cout<<"cut-rip-peaks site="<<peak_site<<" directed="<<peak_directed<<'\n';
+            search_log("cut-rip-peaks site=",peak_site," directed=",peak_directed);
             std::vector<std::pair<unsigned,std::tuple<size_t,size_t,Node>>> hotspots;
             for (auto [key,count]:cut_hotspots) hotspots.push_back({count,key});
             std::sort(hotspots.rbegin(),hotspots.rend());
             for (size_t i=0;i<std::min<size_t>(5,hotspots.size());++i) {
                 auto [request,owner,n]=hotspots[i].second;
-                std::cout<<"cut-rip-site request="<<jobs[request].name<<" owner="<<jobs[owner].name
-                         <<" layer="<<(n.z==2 ? "VIA0":"M0")<<" x_nm="<<n7::x(n.col)/2.
-                         <<" y_nm="<<n7::y(n.track)/2.<<" count="<<hotspots[i].first<<'\n';
+                search_log("cut-rip-site request=",jobs[request].name," owner=",jobs[owner].name,
+                           " layer=",(n.z==2 ? "VIA0":"M0")," x_nm=",n7::x(n.col)/2.," y_nm=",n7::y(n.track)/2.,
+                           " count=",hotspots[i].first);
             }
             const auto& best=population.front();
-            std::cout<<"targeted-rip owners="<<targeted_rips<<'\n';
+            search_log("targeted-rip owners=",targeted_rips);
             for (size_t net:net_ids) {
                 int sealed=0;
                 for (const auto& group:jobs[net].contacts) {
@@ -834,8 +837,8 @@ public:
                     }
                     sealed+=!open;
                 }
-                std::cout<<"landing-snapshot net="<<jobs[net].name<<" connected="<<bool(best.genes[net])
-                         <<" sealed_groups="<<sealed<<" groups="<<jobs[net].contacts.size()<<'\n';
+                search_log("landing-snapshot net=",jobs[net].name," connected=",bool(best.genes[net]),
+                           " sealed_groups=",sealed," groups=",jobs[net].contacts.size());
             }
         }
         std::vector<NetRoute> result;
@@ -863,14 +866,13 @@ public:
                 for (const auto& net:nets) owners.push_back(&net);
                 auto plan=n7::native_cuts(owners,n7::width(row));
                 if (plan.violations && grid.diagnostics) grid.diagnostics->invalid_cut_rows.insert(r);
-                std::cout<<"population-row row="<<r<<" connected="<<connected<<" jobs="<<jobs.size()
-                         <<" contacts_clear="<<n7::contacts_clear(row,nets)<<" native_cuts="<<!plan.violations<<'\n';
+                search_log("population-row row=",r," connected=",connected," jobs=",jobs.size(),
+                           " contacts_clear=",n7::contacts_clear(row,nets)," native_cuts=",!plan.violations);
                 if (grid.failures && connected==jobs.size()) {
                     CutRows rows(grid.physical_rows);
                     for (size_t i:net_ids) record_cut_route(rows,result[i],i);
                     for (const auto& [t,axis]:rows[r]) for (const auto& [c,site]:axis)
-                        std::cout<<"cut-site row="<<r<<" track="<<t<<" col="<<c<<" via="<<site.via
-                                 <<" net="<<jobs[site.owner].name<<'\n';
+                        search_log("cut-site row=",r," track=",t," col=",c," via=",site.via," net=",jobs[site.owner].name);
                 }
             }
         }
@@ -896,7 +898,7 @@ std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,
         seed=std::stoul(token);
     }
     seed+=variant;
-    if (!probe) std::cout<<"GA seed: "<<seed<<'\n';
+    if (!probe) search_log("GA seed: ",seed);
     Tracks tracks(n7::last_column(placement),1);
     tracks.m2_jumps=placement.m2_jumps;
     tracks.jump_track=placement.jump_track;

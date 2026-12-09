@@ -103,6 +103,8 @@ struct PlacementFeedback {
     std::chrono::steady_clock::time_point deadline;
     std::function<bool(const Placement&)> try_route;
     std::function<std::optional<Placement>()> finish_seed_batch{};
+    std::function<std::optional<Placement>(const std::vector<Placement>&)> try_route_batch{};
+    std::function<bool()> cancelled{};
 };
 Placement place(const Cell&, const Config&, const PlacementFeedback* = nullptr);
 struct H240Candidate {

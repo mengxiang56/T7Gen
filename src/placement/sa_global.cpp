@@ -1,3 +1,4 @@
+#include "search_log.hpp"
 #include "placement/sa_global.hpp"
 #include "tech/tsmc7/native_contacts.hpp"
 #include <cmath>
@@ -333,7 +334,8 @@ bool move_between(Row& wider,Row& narrower,std::mt19937& rng) {
 std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternatives& alternatives,
         const std::vector<int>& rows,const Config& cfg,const PlacementFeedback& feedback,
         unsigned seed,unsigned quota,const std::set<PackingKey>& submitted) {
-    if (Clock::now()>=feedback.deadline) return {};
+    auto expired=[&]{return (feedback.cancelled && feedback.cancelled()) || Clock::now()>=feedback.deadline;};
+    if (expired()) return {};
     const Circuit circuit(alternatives);
     for (const auto& choices:circuit.blocks) if (choices.empty()) return {};
     std::vector<Row> initial(cfg.rows);
@@ -370,7 +372,7 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
         auto current=evaluate(circuit,packed,fixed);
         collect(state,packed,current);
         for (int i=0;i<steps;++i) {
-            if (!(i%32) && Clock::now()>=feedback.deadline) return {};
+            if (!(i%32) && expired()) return {};
             size_t r=rng()%state.size();
             const unsigned kind=rng()%(state.size()>1 ? 6 : 5);
             size_t other=r;
@@ -407,7 +409,7 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
     }
     std::vector<PackedCandidate> result;
     for (auto& entry:pool) {
-        if (Clock::now()>=feedback.deadline) return {};
+        if (expired()) return {};
         auto& c=entry.second;
         c.route_inputs=bool(n7::prepare_row_route(cell,c.layout,cfg,c.double_mp));
         result.push_back(std::move(c));
@@ -431,15 +433,26 @@ std::optional<Placement> route_sa(const Cell& cell,const BlockAlternatives& alte
     unsigned quota=order_limit-submitted.size();
     auto pool=sa_candidates(cell,alternatives,rows,cfg,feedback,seed+submitted.size(),quota,submitted);
     if (Clock::now()>=feedback.deadline) throw std::runtime_error("SA block placement deadline expired");
-    std::cout<<"sa-pool candidates="<<pool.size()<<" quota="<<quota<<std::endl;
-    for (const auto& c:pool) {
-        if (Clock::now()>=feedback.deadline) break;
+    search_log("sa-pool candidates=",pool.size()," quota=",quota);
+    auto submit=[&](const PackedCandidate& c) {
         submitted.insert(c.key);
-        std::cout<<"sa-placement width_cpp="<<n7::width(c.layout)/n7::pitch
-                 <<" od_breaks="<<c.breaks<<" od_islands="<<c.od_islands<<" common_gates="<<c.common_gates
-                 <<" md_bridges="<<c.md_bridges<<" crossing_terminals="<<c.crossing<<" cut_peak="<<c.cut_peak
-                 <<" high_run="<<c.high_run<<" route_inputs="<<c.route_inputs
-                 <<" mandatory_double_mp="<<c.double_mp<<std::endl;
+        search_log("sa-placement width_cpp=",n7::width(c.layout)/n7::pitch," od_breaks=",c.breaks,
+                   " od_islands=",c.od_islands," common_gates=",c.common_gates," md_bridges=",c.md_bridges,
+                   " crossing_terminals=",c.crossing," cut_peak=",c.cut_peak," high_run=",c.high_run,
+                   " route_inputs=",c.route_inputs," mandatory_double_mp=",c.double_mp);
+    };
+    if (feedback.try_route_batch && pool.size()>1) {
+        std::vector<Placement> batch;
+        batch.reserve(pool.size());
+        for (auto& c:pool) {
+            submit(c);
+            batch.push_back(std::move(c.layout));
+        }
+        return feedback.try_route_batch(batch);
+    }
+    for (const auto& c:pool) {
+        if ((feedback.cancelled && feedback.cancelled()) || Clock::now()>=feedback.deadline) break;
+        submit(c);
         if (feedback.try_route(c.layout)) return c.layout;
     }
     return std::nullopt;

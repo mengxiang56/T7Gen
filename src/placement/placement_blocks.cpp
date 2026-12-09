@@ -1,3 +1,4 @@
+#include "search_log.hpp"
 #include "model_pool.hpp"
 #include "tech/tsmc7/block_order.hpp"
 #include "tech/tsmc7/paired_rows.hpp"
@@ -20,6 +21,10 @@
 namespace stdgen {
 namespace {
 using placement::is_supply;
+
+bool cancelled(const PlacementFeedback* feedback) {
+    return feedback && feedback->cancelled && feedback->cancelled();
+}
 
 // Partition a single row by transistor drain/source connectivity.
 std::vector<std::vector<size_t>> single_row_components(const Cell& cell) {
@@ -77,6 +82,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
                  const std::vector<Placement>& blocks, int nrows, int fixed_width_nm,
                  const PlacementFeedback* feedback,
                  const std::function<bool(const std::vector<int>&,unsigned,OrderSearch&)>& visit) {
+    if (cancelled(feedback)) return;
     OrderSearch single_pass;
     if (nrows==1) { visit(std::vector<int>(groups.size()),10,single_pass); return; }
     const bool enumerate=feedback!=nullptr;
@@ -299,6 +305,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
             // spaces, visit bounded batches before requesting further models.
             std::vector<Candidate> batch;
             while (batch.size()<128) {
+                if (cancelled(feedback)) return;
                 auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(
                     feedback->deadline-std::chrono::steady_clock::now()).count();
                 if (ms<=0) throw std::runtime_error("row-assignment search deadline expired");
@@ -334,12 +341,13 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
             });
             for (size_t i=0;i<batch.size();++i) {
                 const auto& v=batch[i];
-                std::cout<<"row-rank rank="<<visited+i+1<<" overflow_columns="<<v.score[0]
+                std::ostringstream line;
+                line<<"row-rank rank="<<visited+i+1<<" overflow_columns="<<v.score[0]
                     <<" max_row_columns="<<v.score[1]<<" cut_peak="<<v.score[2]<<" high_run_sites="<<v.score[3]
                     <<" sum_peaks="<<v.score[4]<<" sum_runs="<<v.score[5]<<" cut_total="<<v.score[6]
                     <<" crossing_terminals="<<v.score[7]<<" rows=";
-                for (size_t j=0;j<v.rows.size();++j) std::cout<<(j?",":"")<<v.rows[j];
-                std::cout<<'\n';
+                for (size_t j=0;j<v.rows.size();++j) line<<(j?",":"")<<v.rows[j];
+                search_log(line.str());
             }
             // Breadth first over a ranked cohort; deepen the same partition
             // only after every member has had a chance to route two orders.
@@ -349,14 +357,16 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
                 std::vector<OrderSearch> history(end-first);
                 for (unsigned quota:{2u,10u}) {
                     for (size_t i=first;i<end;++i) {
+                        if (cancelled(feedback)) return;
                         auto& search=history[i-first];
                         if (search.exhausted) continue;
                         const auto& v=batch[i];
-                        std::cout<<"row-search assignment="<<visited+i+1<<" round="<<(quota==2 ? 1:2)
+                        std::ostringstream line;
+                        line<<"row-search assignment="<<visited+i+1<<" round="<<(quota==2 ? 1:2)
                             <<" quota="<<quota<<" previous_orders="<<(search.flips.size()+search.submitted.size())
                             <<" crossing_terminals="<<v.score[7]<<" rows=";
-                        for (size_t j=0;j<v.rows.size();++j) std::cout<<(j?",":"")<<v.rows[j];
-                        std::cout<<std::endl;
+                        for (size_t j=0;j<v.rows.size();++j) line<<(j?",":"")<<v.rows[j];
+                        search_log(line.str());
                         if (visit(v.rows,quota,search)) return;
                     }
                 }
@@ -368,6 +378,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
     }
     unsigned number=0;
     for (;;) {
+        if (cancelled(feedback)) return;
         placement::remaining(opt,feedback);
         auto status=opt.check();
         if (status==z3::unsat && number) return;
@@ -385,9 +396,10 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
             const auto cost=model.eval(terminal_cost);
             if (!z3::eq(opt.lower(*cost_handle).simplify(),cost.simplify()))
                 throw std::runtime_error("row-assignment minimum not proven before deadline");
-            std::cout<<"row-search assignment="<<number<<" crossing_terminals="<<cost<<" rows=";
-            for (size_t i=0;i<result.size();++i) std::cout<<(i?",":"")<<result[i];
-            std::cout<<std::endl;
+            std::ostringstream line;
+            line<<"row-search assignment="<<number<<" crossing_terminals="<<cost<<" rows=";
+            for (size_t i=0;i<result.size();++i) line<<(i?",":"")<<result[i];
+            search_log(line.str());
         }
         OrderSearch search;
         if (visit(result,10,search) || !enumerate) return;
@@ -516,12 +528,13 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
                            const placement::BlockAlternatives& alternatives, const std::vector<int>& rows,
                            int nrows,const PlacementFeedback* feedback,const Config& config,
                            unsigned order_limit,OrderSearch& search) {
+    if (cancelled(feedback)) return std::nullopt;
     if (feedback && nrows>1 && config.global_placer=="sa")
         return placement::route_sa(cell,alternatives,rows,config,*feedback,order_limit,search.submitted);
     if (config.complex_channel && config.rows==1 &&
         cell.devices.size()>24 && blocks.size()>=5 && blocks.size()<=14) {
         auto result=n7::order_blocks(blocks);
-        std::cout<<"H240 subset placement: "<<blocks.size()<<" blocks, "<<n7::width(result)/2<<" nm"<<std::endl;
+        search_log("H240 subset placement: ",blocks.size()," blocks, ",n7::width(result)/2," nm");
         return result;
     }
     z3::context ctx;
@@ -655,10 +668,11 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
     }
     for (;;) {
         placement::remaining(opt,feedback);
+        if (cancelled(feedback)) return std::nullopt;
         const auto status=opt.check();
         if (status==z3::unsat) {
             search.exhausted=order_limit>2 || search.flips.empty();
-            std::cout<<"block-order unsat distinct="<<search.flips.size()<<std::endl;
+            search_log("block-order unsat distinct=",search.flips.size());
             return std::nullopt;
         }
         if (status!=z3::sat) throw std::runtime_error("block-order solver unknown/timeout");
@@ -679,12 +693,14 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
         auto& patterns=search.flips[order];
         patterns.push_back(flips);
         const auto& canonical=order;
-        std::cout<<"block-order signature=";
+        std::ostringstream line;
+        line<<"block-order signature=";
         for (size_t r=0;r<canonical.size();++r) {
-            if (r) std::cout<<'/';
-            for (size_t j=0;j<canonical[r].size();++j) std::cout<<(j?",":"")<<canonical[r][j];
+            if (r) line<<'/';
+            for (size_t j=0;j<canonical[r].size();++j) line<<(j?",":"")<<canonical[r][j];
         }
-        std::cout<<" flip_attempt="<<patterns.size()<<" distinct="<<search.flips.size()<<std::endl;
+        line<<" flip_attempt="<<patterns.size()<<" distinct="<<search.flips.size();
+        search_log(line.str());
         auto p=read(model);
         if (feedback->try_route(p)) return p;
         if (search.flips.size()>=order_limit) return std::nullopt;
@@ -708,7 +724,7 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
         std::cout << "size: " << group.size() << '\n';
     }
     std::cout << "disperseTransistors to " << groups.size() << std::endl;
-    if (feedback) std::cout<<"eligible_rows="<<std::min(groups.size(),size_t(config.rows))<<" requested_rows="<<config.rows<<std::endl;
+    if (feedback) search_log("eligible_rows=",std::min(groups.size(),size_t(config.rows))," requested_rows=",config.rows);
     if (feedback && groups.size()<size_t(config.rows))
         throw std::runtime_error("insufficient electrical blocks for occupied rows: requested "+
             std::to_string(config.rows)+", available "+std::to_string(groups.size()));
@@ -716,10 +732,10 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
         return placement::solve_single_block(cell,nullptr,feedback,true);
     std::vector<std::vector<Placement>> candidates;
     for (const auto& group : groups) {
-        if (feedback) std::cout<<"local block "<<candidates.size()<<" devices="<<group.size()<<std::endl;
+        if (feedback) search_log("local block ",candidates.size()," devices=",group.size());
         candidates.push_back(partial_placement(cell,group,config,feedback,candidates.size()));
-        if (multi_h240) std::cout<<"local result block="<<candidates.size()-1
-            <<" candidates="<<candidates.back().size()<<" width_columns="<<candidates.back().front().width<<std::endl;
+        if (multi_h240) search_log("local result block=",candidates.size()-1," candidates=",candidates.back().size(),
+                                   " width_columns=",candidates.back().front().width);
     }
     std::vector<Placement> blocks;
     for (const auto& local:candidates) blocks.push_back(local.front());
@@ -727,17 +743,18 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     std::optional<Placement> result;
     if (feedback && config.sat_fallback && config.rows==2 && usable==2 && config.fixed_width_nm) {
         auto seeds=n7::aligned_row_seeds(blocks,2*(config.fixed_width_nm/57-2));
-        if (!seeds.empty()) std::cout<<"netlist-aligned placements="<<seeds.size()<<std::endl;
+        if (!seeds.empty()) search_log("netlist-aligned placements=",seeds.size());
         for (const auto& p:seeds) {
-            if (std::chrono::steady_clock::now()>=feedback->deadline) break;
+            if (cancelled(feedback) || std::chrono::steady_clock::now()>=feedback->deadline) break;
             if (feedback->try_route(p)) return p;
         }
-        if (!seeds.empty() && feedback->finish_seed_batch)
+        if (!cancelled(feedback) && !seeds.empty() && feedback->finish_seed_batch)
             if (auto accepted=feedback->finish_seed_batch()) return *accepted;
     }
     assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search) {
-        std::cout << "RowAssignmentCluster : " << cell.name << " : " << usable << '\n';
-        for (size_t i=0;i<rows.size();++i) std::cout << "cluster_" << i << " : " << rows[i] << '\n';
+        if (cancelled(feedback)) return true;
+        search_log("RowAssignmentCluster : ",cell.name," : ",usable);
+        for (size_t i=0;i<rows.size();++i) search_log("cluster_",i," : ",rows[i]);
         result=global_placement(cell,blocks,candidates,rows,usable,feedback,config,quota,search);
         return result.has_value();
     });
