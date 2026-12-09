@@ -24,9 +24,9 @@ struct Device {
     std::array<int,3> pins;
 };
 struct Profile {
-    int width;
-    std::array<std::array<int,2>,2> faces{};
-    std::array<std::vector<Device>,2> bands;
+    using Bands=std::array<std::vector<Device>,2>;
+    const Placement& layout;
+    std::array<Bands,2> oriented; // each band runs from its left to its right diffusion
 };
 struct Circuit {
     std::vector<std::vector<Profile>> blocks;
@@ -37,20 +37,41 @@ struct Circuit {
         if (added) signal.push_back(!n7::rail(name) && name!="VBB" && name!="VPP");
         return it->second;
     }
+    bool compatible(int a,int b) const {
+        return !a || !b || a==b || (signal[a] && signal[b]);
+    }
+    bool load(Profile& profile) {
+        const auto& p=profile.layout;
+        if (p.width<2 || p.width%2 || (p.n.empty() && p.p.empty())) return false;
+        std::vector<int> n_gates(p.width/2);
+        for (int side:{0,1}) {
+            auto& band=profile.oriented[0][side];
+            for (const auto& d:side ? p.p : p.n) {
+                const auto& f=d.fet;
+                if (d.x<0 || d.x%2 || d.x>p.width-2 || f.pmos!=bool(side)) return false;
+                const int gate=net_id(f.gate);
+                if (side && !compatible(n_gates[d.x/2],gate)) return false;
+                if (!side) n_gates[d.x/2]=gate;
+                band.push_back({d.x,{net_id(d.flipped ? f.source:f.drain),gate,
+                                      net_id(d.flipped ? f.drain:f.source)}});
+            }
+            std::sort(band.begin(),band.end(),[](const Device& a,const Device& b){return a.x<b.x;});
+            for (size_t i=1;i<band.size();++i) {
+                const auto& prev=band[i-1];
+                const auto& next=band[i];
+                if (next.x==prev.x || (next.x==prev.x+2 && next.pins[0]!=prev.pins[2])) return false;
+            }
+            for (auto it=band.rbegin();it!=band.rend();++it)
+                profile.oriented[1][side].push_back({p.width-it->x-2,{it->pins[2],it->pins[1],it->pins[0]}});
+        }
+        return true;
+    }
     explicit Circuit(const BlockAlternatives& alternatives) {
         for (const auto& choices:alternatives) {
             auto& profiles=blocks.emplace_back();
             for (const auto& p:choices) {
-                Profile profile{p.width,{},{}};
-                for (int side:{0,1}) for (const auto& d:side ? p.p : p.n) {
-                    const auto& f=d.fet;
-                    Device device{d.x,{net_id(d.flipped ? f.source:f.drain),net_id(f.gate),
-                                       net_id(d.flipped ? f.drain:f.source)}};
-                    if (!d.x) profile.faces[0][side]=device.pins[0];
-                    if (d.x+2==p.width) profile.faces[1][side]=device.pins[2];
-                    profile.bands[side].push_back(device);
-                }
-                profiles.push_back(std::move(profile));
+                Profile profile{p,{}};
+                if (load(profile)) profiles.push_back(std::move(profile));
             }
         }
     }
@@ -65,48 +86,69 @@ struct PackedRow {
     std::vector<Span> nets;
     std::array<std::vector<int>,2> gates,diffusions;
     std::array<Span,2> extents;
-    int end=0, breaks=0, peak=0, run=0;
+    int end=0, breaks=0, splits=0, peak=0, run=0;
 };
 
 PackedRow pack(const Circuit& circuit,const Row& row) {
     PackedRow out;
     out.nets.resize(circuit.signal.size());
-    int origin=row.shift;
-    std::array<int,2> previous{};
+    std::array<int,2> right_net{};
     for (const auto& block:row.order) {
-        const auto& profile=circuit.blocks[block.id][block.candidate];
-        // In block_spacing an immediate non-joined neighbour has no merge
-        // on its facing end: its gap is +4. The +2 separated case is behind
-        // a joined neighbour, whose extent already occupies at least +2.
-        if (!out.origins.empty() && previous!=profile.faces[block.flipped]) origin+=4;
-        out.origins.push_back(origin);
-        previous=profile.faces[!block.flipped];
+        const auto& bands=circuit.blocks[block.id][block.candidate].oriented[block.flipped];
+        int origin=row.shift;
         for (int side:{0,1}) {
-            out.gates[side].resize((origin+profile.width)/2);
-            out.diffusions[side].resize((origin+profile.width)/2+1);
-            const auto& band=profile.bands[side];
-            for (size_t i=0;i<band.size();++i) {
-                const auto& d=band[block.flipped ? band.size()-1-i : i];
-                int x=origin+(block.flipped ? profile.width-d.x-2 : d.x);
-                auto& extent=out.extents[side];
+            if (bands[side].empty() || !out.extents[side].count) continue;
+            const auto& first=bands[side].front();
+            const int gap=right_net[side]==first.pins[0] ? 0 : 4;
+            origin=std::max(origin,out.extents[side].last+gap-first.x);
+        }
+        auto fits=[&](int at) {
+            for (int side:{0,1}) {
+                const auto& band=bands[side];
+                if (band.empty()) continue;
+                // Sliding off a shared diffusion opens a break with two PODE sites.
+                if (out.extents[side].count && at+band.front().x==out.extents[side].last+2) return false;
+                const auto& opposite=out.gates[1-side];
+                for (const auto& d:band) {
+                    const size_t site=(at+d.x)/2;
+                    if (site>=opposite.size()) break;
+                    if (!circuit.compatible(d.pins[1],opposite[site])) return false;
+                }
+            }
+            return true;
+        };
+        while (!fits(origin)) origin+=2;
+        out.origins.push_back(origin);
+        for (int side:{0,1}) if (!bands[side].empty())
+            out.end=std::max(out.end,origin+bands[side].back().x+2);
+        for (int side:{0,1}) {
+            out.gates[side].resize(out.end/2);
+            out.diffusions[side].resize(out.end/2+1);
+        }
+        for (int side:{0,1}) {
+            const auto& band=bands[side];
+            if (band.empty()) continue;
+            right_net[side]=band.back().pins[2];
+            auto& extent=out.extents[side];
+            for (const auto& d:band) {
+                const int x=origin+d.x;
                 out.breaks+=extent.count && extent.last!=x;
                 extent.add(x);
                 extent.add(x+2);
+                const int other=out.gates[1-side][x/2];
+                out.splits+=other && other!=d.pins[1];
                 out.gates[side][x/2]=d.pins[1];
                 for (int k:{0,1,2}) {
-                    int net=d.pins[block.flipped ? 2-k:k];
+                    int net=d.pins[k];
                     if (k!=1) out.diffusions[side][(x+k)/2]=net;
-                    // A shared N/P gate already forms one local PO terminal.
-                    // Count its demand once before joining domains at row seams.
-                    if (side && k==1 && out.gates[0][x/2]==net) continue;
+                    // Either polarity can be the second half of a shared gate.
+                    if (k==1 && other==net) continue;
                     if (circuit.signal[net]) out.nets[net].add(x+k);
                 }
             }
         }
-        origin+=profile.width;
     }
-    out.end=origin;
-    std::vector<int> delta(origin/2+2);
+    std::vector<int> delta(out.end/2+2);
     for (const auto& span:out.nets) if (span.count) {
         const int first=span.first/2+1, stop=(span.last+1)/2;
         if (first<stop) {++delta[first]; --delta[stop];}
@@ -122,10 +164,10 @@ PackedRow pack(const Circuit& circuit,const Row& row) {
 }
 
 struct Score {
-    int bridges=0, width=0, violations=0, breaks=0, common=0, crossing=0, peak=0, run=0;
+    int bridges=0, width=0, violations=0, breaks=0, splits=0, common=0, crossing=0, peak=0, run=0;
     long long hpwl=0;
     long long cost() const {
-        return 800LL*violations+24LL*width+20LL*breaks-8LL*(common+bridges)+
+        return 800LL*violations+24LL*width+20LL*breaks+4LL*splits-8LL*(common+bridges)+
                6LL*crossing+12LL*std::max(0,peak-4)+4LL*run+hpwl;
     }
 };
@@ -142,6 +184,7 @@ Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fix
         const auto& row=rows[r];
         if (row.origins.empty() && circuit.blocks.size()>=rows.size()) ++s.violations;
         s.breaks+=row.breaks;
+        s.splits+=row.splits;
         s.peak=std::max(s.peak,row.peak);
         s.run=std::max(s.run,row.run);
         for (int side:{0,1}) {
@@ -190,29 +233,31 @@ Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fix
     return s;
 }
 
-PackingKey signature(const std::vector<Row>& state,const std::vector<PackedRow>& packed,int width) {
-    PackingKey key,mirror;
-    for (size_t r=0;r<state.size();++r) {
-        const auto& row=state[r];
-        key.push_back(row.order.size()); mirror.push_back(row.order.size());
-        key.push_back(row.shift); mirror.push_back(width-packed[r].end);
-        for (size_t i=0;i<row.order.size();++i) {
-            const auto& a=row.order[i]; const auto& b=row.order[row.order.size()-1-i];
-            key.insert(key.end(),{a.id,a.candidate,int(a.flipped)});
-            mirror.insert(mirror.end(),{b.id,b.candidate,int(!b.flipped)});
-        }
+PackingKey signature(const Circuit& circuit,const std::vector<Row>& state,
+                     const std::vector<PackedRow>& packed,int width) {
+    PackingKey key(1+4*circuit.blocks.size()),mirror(key);
+    key[0]=mirror[0]=width;
+    for (size_t r=0;r<state.size();++r) for (size_t i=0;i<state[r].order.size();++i) {
+        const auto& b=state[r].order[i];
+        const int offset=1+4*b.id, x=packed[r].origins[i];
+        key[offset]=mirror[offset]=r;
+        key[offset+1]=mirror[offset+1]=b.candidate;
+        key[offset+2]=x;
+        mirror[offset+2]=width-x-circuit.blocks[b.id][b.candidate].layout.width;
+        key[offset+3]=b.flipped;
+        mirror[offset+3]=!b.flipped;
     }
     return std::min(key,mirror);
 }
 
-Placement materialize(const BlockAlternatives& alternatives,const std::vector<Row>& rows,
+Placement materialize(const Circuit& circuit,const std::vector<Row>& rows,
                       const std::vector<PackedRow>& packed,int width) {
     Placement out{{},{},width};
     out.reported_width=width+1;
     out.packed_rows=true;
     for (size_t r=0;r<rows.size();++r) for (size_t i=0;i<rows[r].order.size();++i) {
         const auto& b=rows[r].order[i];
-        const auto& p=alternatives[b.id][b.candidate];
+        const auto& p=circuit.blocks[b.id][b.candidate].layout;
         for (const auto* band:{&p.p,&p.n}) for (auto d:*band) {
             if (b.flipped) {d.x=p.width-d.x-2; d.flipped=!d.flipped;}
             d.x+=packed[r].origins[i]; d.row=r;
@@ -288,6 +333,7 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
         unsigned seed,unsigned quota,const std::set<PackingKey>& submitted) {
     if (Clock::now()>=feedback.deadline) return {};
     const Circuit circuit(alternatives);
+    for (const auto& choices:circuit.blocks) if (choices.empty()) return {};
     std::vector<Row> initial(cfg.rows);
     for (size_t i=0;i<rows.size();++i) initial.at(rows[i]).order.push_back({int(i)});
     const int fixed=cfg.fixed_width_nm ? 2*(cfg.fixed_width_nm/57-2):-1;
@@ -297,10 +343,10 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
     std::map<Rank,PackedCandidate> pool;
     auto collect=[&](const auto& state,const auto& packed,const Score& s) {
         if (s.violations || (pool.size()==capacity && s.cost()>pool.rbegin()->first.first)) return;
-        auto key=signature(state,packed,s.width);
+        auto key=signature(circuit,state,packed,s.width);
         Rank rank{s.cost(),key};
         if (submitted.count(key) || pool.count(rank)) return;
-        auto p=materialize(alternatives,state,packed,s.width);
+        auto p=materialize(circuit,state,packed,s.width);
         int islands=printed_islands(p,cfg.rows);
         if (islands<0) return;
         pool.emplace(std::move(rank),PackedCandidate{std::move(p),std::move(key),s.breaks,islands,s.common,s.bridges,

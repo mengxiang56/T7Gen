@@ -321,6 +321,102 @@ void sa_packing() {
     require(run({}).empty(),"overflowed fixed width");
 }
 
+void sa_band_packing() {
+    auto pack=[](const placement::BlockAlternatives& blocks,int columns) {
+        auto cfg=h240(1);
+        cfg.fixed_width_nm=(columns/2+2)*57;
+        const auto cell=test_cell(blocks);
+        PlacementFeedback feedback{std::chrono::steady_clock::time_point::max(),{}};
+        auto pool=placement::sa_candidates(cell,blocks,std::vector<int>(blocks.size(),0),
+                                           cfg,feedback,17,4,{});
+        for (const auto& c:pool) {
+            const auto& layout=c.layout;
+            require(layout.width==columns && layout.n.size()+layout.p.size()==cell.devices.size(),
+                    "wrong width or device count in band packing");
+            for (auto band:{&layout.n,&layout.p}) {
+                int end=0;
+                for (const auto& d:*band) {
+                    require(d.x>=end && d.x%2==0 && d.x+2<=columns,"unaligned or overlapping device");
+                    end=d.x+2;
+                }
+            }
+            n7::RowGeometry geometry;
+            n7::draw(geometry,layout,{});
+            std::string failure;
+            require(n7::budget_od(geometry,layout,failure),"band packing failed printed OD budget");
+        }
+        return pool;
+    };
+    Placement n{{{fet(0,"X","A","VSS"),0,false}},{},2};
+    Placement p{{},{{fet(1,"Y","A","VDD",true),0,false}},2};
+    for (const char* gate:{"A","B"}) {
+        p.p[0].fet.gate=gate;
+        for (const auto& blocks:{placement::BlockAlternatives{{n},{p}},placement::BlockAlternatives{{p},{n}}}) {
+            const auto pool=pack(blocks,2);
+            require(!pool.empty(),"opposite-band singletons did not stack");
+            for (const auto& c:pool) {
+                require(c.layout.n[0].x==0 && c.layout.p[0].x==0 && c.breaks==0 && c.od_islands==2,
+                        "stacked singletons lost a column or added an OD break");
+                n7::RowGeometry geometry;
+                n7::draw(geometry,c.layout,{});
+                const bool cut=std::any_of(geometry.boxes.begin(),geometry.boxes.end(),[](const auto& box) {
+                    return box.layer==17 && box.mask==11 && box.left<n7::x(1) && box.right>n7::x(1) &&
+                           box.bottom<n7::height/2 && box.top>n7::height/2;
+                });
+                require(cut==(p.p[0].fet.gate!="A"),"wrong mid-row cut on stacked gate");
+            }
+        }
+    }
+    p.p[0].fet.gate="VDD";
+    require(pack({{n},{p}},2).empty(),"different gates stacked on a supply gate");
+
+    // P spans both sites while the inset N device exposes VSS to the N singleton.
+    Placement dual{{{fet(2,"VSS","B","Z"),2,false}},
+                   {{fet(3,"VDD","A","P",true),0,false},{fet(4,"P","B","VDD",true),2,false}},4};
+    const auto abutted=pack({{n},{dual}},4);
+    require(!abutted.empty(),"empty P face prevented N rail sharing");
+    for (const auto& c:abutted)
+        require(c.breaks==0 && c.od_islands==2 && n7::stripe(c.layout.n).at(2)=="VSS",
+                "N devices did not share their rail diffusion");
+
+    // N shares a signal at the join. P already has two empty PODE sites
+    // between its unlike diffusions inside the longer block's footprint.
+    Placement long_n{{{fet(5,"L","A","J"),0,false},{fet(6,"J","A","K"),2,false},
+                      {fet(7,"K","A","X"),4,false}},{{fet(8,"U","A","U",true),0,false}},6};
+    Placement tail{{{fet(9,"X","A","R"),0,false}},{{fet(10,"V","A","V",true),0,false}},2};
+    const auto staggered=pack({{long_n},{tail}},8);
+    require(!staggered.empty(),"asymmetric dual-band faces wasted an existing PODE gap");
+    for (const auto& c:staggered)
+        require(c.breaks==1 && c.od_islands==3 && c.layout.p[1].x-c.layout.p[0].x==6,
+                "asymmetric packing lost the P diffusion break");
+
+    // The N singleton can share the left N diffusion, but its signal gate
+    // must slide past the two interior P supply gates before it can land.
+    Placement rails{{{fet(11,"VSS","A","VSS"),0,false}}, {},8};
+    for (int i=0;i<4;++i)
+        rails.p.push_back({fet(12+i,"VDD",i==0 ? "A" : i==3 ? "B" : "VDD","VDD",true),2*i,false});
+    n.n[0].fet.gate="B";
+    const auto shifted=pack({{rails},{n}},8);
+    require(!shifted.empty(),"supply gate collision prevented a legal later origin");
+    for (const auto& c:shifted) {
+        const auto upper=n7::stripe(c.layout.p);
+        for (const auto& d:c.layout.n)
+            require(upper.at(d.x+1)==d.fet.gate,"signal gate landed on a P supply gate");
+        require(c.breaks==1 && c.od_islands==3,"sliding off a diffusion join lost a PODE break");
+    }
+
+    // A malformed local alternative cannot enter the archive in either orientation.
+    Placement bad=tail;
+    bad.n.push_back(bad.n.front());
+    require(pack({{bad}},2).empty(),"duplicate same-band gate column admitted");
+    bad=dual;
+    bad.n[0].x=1;
+    require(pack({{bad}},4).empty(),"odd local device column admitted");
+    bad=tail;
+    bad.p[0].fet.gate="VDD";
+    require(pack({{bad}},2).empty(),"local supply gate collision admitted");
+}
+
 void sa_seams() {
     auto cfg=h240(3);
     cfg.fixed_width_nm=6*57;
@@ -489,9 +585,10 @@ int main() {
     contact_filter();
     dense_euler_contacts();
     sa_packing();
+    sa_band_packing();
     sa_row_migration();
     sa_seams();
     global_dispatch();
     row_ranking();
-    std::cout<<"PASS rail loads, red-net partitions, Euler contacts and supply faces, row ranking, SA migration, printed seams and Z3 fallback\n";
+    std::cout<<"PASS rail loads, red-net partitions, Euler contacts and supply faces, row ranking, SA band packing and migration, printed seams and Z3 fallback\n";
 }
