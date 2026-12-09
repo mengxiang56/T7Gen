@@ -1,4 +1,5 @@
 #include "tech/tsmc7/pin_landing.hpp"
+#include "tech/tsmc7/physical_tracks.hpp"
 #include "tech/tsmc7/paired_diffusion.hpp"
 #include "tech/tsmc7/dual_trails.hpp"
 #include "tech/tsmc7/block_order.hpp"
@@ -12,6 +13,22 @@ static void require(bool ok,const char* message) {
 }
 
 int main() {
+    const Rectangle bar{32,255,0,0,368,40};
+    for (int mask:{255,256}) {
+        const int limit=mask==bar.mask ? 200:120;
+        auto corner=[&](int dx,int dy){
+            Rectangle other{32,mask,368+dx,40+dy,736+dx,80+dy};
+            require(track_conflict(bar,other)==track_conflict(other,bar),"symmetric M2 corner spacing");
+            return track_conflict(bar,other);
+        };
+        require(corner(limit-1,limit-1) && corner(0,limit-1) && corner(limit-1,0),
+                "M2 projected corner spacing includes zero PRL");
+        require(!corner(limit,limit-1) && !corner(limit-1,limit),"exact M2 corner limit is legal");
+        const Rectangle other{32,mask,456,200,824,240};
+        require(legal_m2_corners({bar,other})==(mask!=bar.mask),"same-net corner uses mask spacing");
+        require(legal_m2_corners({bar,other,{32,255,240,0,608,40}}),
+                "an interior pad end on a continuous run is not a printed corner");
+    }
     Cell repeated{"parallel",{},{}};
     for (int i=0;i<5000;++i) for (bool pmos:{false,true}) {
         std::string rail=pmos ? "VDD" : "VSS";

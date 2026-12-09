@@ -1,12 +1,98 @@
 #include "routing/detail.hpp"
 #include "tech/tsmc7/access.hpp"
 #include "tech/tsmc7/gate_coloring.hpp"
+#include "tech/tsmc7/physical_tracks.hpp"
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <unordered_map>
 #include <ext/pb_ds/priority_queue.hpp>
 
 namespace stdgen::routing_detail {
+
+namespace {
+bool window_open(const std::vector<size_t>& blockers,const Tracks::Bits& used) {
+    return std::none_of(blockers.begin(),blockers.end(),[&](size_t i){return Tracks::has(used,i);});
+}
+} // namespace
+
+const std::vector<size_t>& Tracks::window_blockers(int col,int t) const {
+    std::lock_guard<std::mutex> lock(window_halos->mutex);
+    auto [it,fresh]=window_halos->sites.try_emplace(Node{col,t,3});
+    auto& hits=it->second;
+    if (!fresh) return hits;
+    const int w=n7::x(last)+n7::pitch,h=physical_rows*n7::height;
+    const int px=n7::x(col),k=n7::y(t);
+    const n7::Rectangle cut{51,n7::m1_mask(col),px-20,k-20,px+20,k+20};
+    const n7::Rectangle pad{32,(k/80)%2 ? 255:256,px-80,k-20,px+80,k+20};
+    // Bound the scan even for inward-slid M2: full bar + end gap + access
+    // pad radius in X, largest forbidden parallel gap plus pad width in Y.
+    constexpr int dc=(368+232+80)/(n7::pitch/2)+1, dt=(758+40)/40+1;
+    for (int row=std::max(0,t-dt);row<=std::min(top,t+dt);++row)
+        for (int c=std::max(0,col-dc);c<=std::min(last,col+dc);++c)
+            for (int z=4;z<=5 && z<levels;++z) {
+                auto other=n7::footprint(c,row,z,w,h);
+                // Each printed VIA1 has a colored cut and its coincident
+                // mask-250 copy. Coverage by that copy always conflicts
+                // with the colored cut at the same location.
+                if (n7::track_conflict(z==4 ? cut:pad,other)) hits.push_back(index({c,row,z}));
+            }
+    return hits;
+}
+
+Tracks::PinWindows Tracks::pin_windows(int col,int bottom,int stem_top,const Bits& used) const {
+    PinWindows windows;
+    const int w=n7::x(last)+n7::pitch,h=physical_rows*n7::height,px=n7::x(col);
+    if (px-80<0 || px+80>w) return windows;
+    // k = 40 + 80*i, with 80 half-nm enclosure at both M1 ends (access_sites).
+    for (int t=0;t<=top;t+=2) {
+        const int k=n7::y(t);
+        if (k-80<bottom || k+80>stem_top || k-20<0 || k+20>h) continue;
+        const auto& hits=window_blockers(col,t);
+        if (window_open(hits,used)) windows.push_back(&hits);
+    }
+    return windows;
+}
+
+const Tracks::PinWindows* Tracks::lost_pin(const Bits& used) const {
+    for (const auto& pin:pins) {
+        int available=0;
+        for (auto hits:pin) if (window_open(*hits,used) && ++available==2) break;
+        if (available<2) return &pin;
+    }
+    return nullptr;
+}
+
+void Tracks::protect_pins(const Bits& used) {
+    for (const auto& pin:pins) {
+        PinWindows live;
+        for (auto hits:pin) if (window_open(*hits,used)) live.push_back(hits);
+        if (live.size()==2) {
+            for (auto hits:live) for (size_t i:*hits) mark(blocked,i);
+        } else {
+            std::unordered_map<size_t,size_t> counts;
+            for (auto hits:live) for (size_t i:*hits)
+                if (++counts[i]+1==live.size()) mark(blocked,i);
+        }
+    }
+}
+
+bool Tracks::accept_pin_access(const NetRoute& net,const Bits& added) {
+    if (!physical_rows || (pins.empty() && net.pin.z!=3)) return true;
+    Bits used=occupied;
+    for (size_t i=0;i<used.size();++i) used[i]|=added[i];
+    if (lost_pin(used)) return false;
+    if (net.pin.z!=3) return true;
+    int px=n7::x(net.pin.col),py=n7::y(net.pin.y/18);
+    for (auto b:n7::routed_metals(net,n7::x(last)+n7::pitch,physical_rows*n7::height)) {
+        if (b.layer!=31 || px<b.left || px>b.right || py<b.bottom || py>b.top) continue;
+        auto windows=pin_windows(net.pin.col,b.bottom,b.top,used);
+        if (windows.size()<2) return false;
+        pins.push_back(std::move(windows));
+        return true;
+    }
+    return false;
+}
 
 namespace {
 struct Frontier {
@@ -22,9 +108,9 @@ struct Later {
 
 // In single-row search, each point is visited on its first enqueue.
 // The pairing heap prefers higher g for equal f.
-template<class Goal,class Estimate>
+template<class Goal,class Estimate,class Accept>
 std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& starts,
-                                          Goal goal,Estimate estimate,const std::set<Node>& in_use) {
+                                          Goal goal,Estimate estimate,const std::set<Node>& in_use,Accept accept) {
     std::vector<Node> parent(tracks.node_count(),Node{0,0,-1});
     __gnu_pbds::priority_queue<Frontier,Later,__gnu_pbds::pairing_heap_tag> queue;
     std::vector<std::int64_t> best_cost;
@@ -46,13 +132,12 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
         if (reached) {
             std::vector<Node> path{a};
             for (;;) {
-                Node prev=parent[tracks.index(a)];
-                if (prev==a) break;
+                Node prev=parent[tracks.index(path.back())];
+                if (prev==path.back()) break;
                 path.push_back(prev);
-                a=prev;
             }
             std::reverse(path.begin(),path.end());
-            return path;
+            if (accept(path)) return path;
         }
         for (Node b:tracks.neighbors(a)) {
             Node& prev=parent[tracks.index(b)];
@@ -294,6 +379,74 @@ std::optional<std::pair<int,Node>> cut_victim(const CutWitness& witness,size_t f
 // branch points. A diffusion or gate can acquire more than one contact
 // without an unnecessary metal wire.
 namespace {
+// Include the implicit VIA1 of a 3<->5 transition as well as explicit M2.
+std::vector<Node> upper_obstacles(const Access& path) {
+    std::vector<Node> nodes;
+    for (size_t i=0;i<path.size();++i) {
+        auto n=path[i];
+        if (n.z==5) nodes.push_back(n);
+        if (i && std::min(path[i-1].z,n.z)==3 && std::max(path[i-1].z,n.z)==5)
+            nodes.push_back({n.col,n.track,4});
+    }
+    return nodes;
+}
+
+using Extensions=std::vector<Access>;
+std::optional<Extensions> fit_pin(const Tracks& grid,const std::set<Node>& tree,
+                                  const Access& path,const Tracks::Bits& used) {
+    const Node pin=path.back();
+    const int w=n7::x(grid.last)+n7::pitch,h=grid.physical_rows*n7::height;
+    std::set<int> tracks;
+    for (Node n:path) if (n.z==3 && n.col==pin.col) tracks.insert(n.track);
+    for (auto it=tree.lower_bound({pin.col,0,0});it!=tree.end() && it->col==pin.col;++it)
+        if (it->z==3) tracks.insert(it->track);
+    auto box=[&](int t){return n7::footprint(pin.col,t,3,w,h);};
+    auto span=[&](int low,int high) {
+        // The writer merges touching pads, including electrically joined
+        // branches which reached this column through different vias.
+        for (auto it=tracks.lower_bound(low);it!=tracks.begin();) {
+            int t=*--it;
+            if (box(t).top<box(low).bottom) break;
+            low=t;
+        }
+        for (auto it=tracks.upper_bound(high);it!=tracks.end();++it) {
+            if (box(*it).bottom>box(high).top) break;
+            high=*it;
+        }
+        return std::make_pair(low,high);
+    };
+    auto [first,last]=span(pin.track,pin.track);
+    // One graph step is 20 nm. Try up to two 40 nm access pitches,
+    // including intermediate vertices and growth at both ends.
+    for (int steps=0;steps<=4;++steps) for (int down=0;down<=steps;++down) {
+        int lo=first-down,hi=last+steps-down;
+        if (lo<0 || hi>grid.top) continue;
+        auto [low,high]=span(lo,hi);
+        int bottom=box(low).bottom,top=box(high).top;
+        if (!n7::legal_m1_length(top-bottom)) continue;
+        auto below=tracks.lower_bound(low),above=tracks.upper_bound(high);
+        if ((below!=tracks.begin() && bottom-box(*std::prev(below)).top<240) ||
+            (above!=tracks.end() && box(*above).bottom-top<240)) continue;
+        Extensions extensions;
+        auto extend=[&](int start,int end,int step) {
+            if (start==end) return true;
+            auto& branch=extensions.emplace_back();
+            branch.push_back({pin.col,start,3});
+            for (int t=start;t!=end;) {
+                t+=step;
+                Node n{pin.col,t,3};
+                auto i=grid.index(n);
+                if (Tracks::has(grid.blocked,i) || Tracks::has(grid.occupied,i)) return false;
+                branch.push_back(n);
+            }
+            return true;
+        };
+        if (extend(first,lo,-1) && extend(last,hi,1) &&
+            grid.pin_windows(pin.col,bottom,top,used).size()>=2) return extensions;
+    }
+    return std::nullopt;
+}
+
 std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
         const std::vector<size_t>& link_order,BranchCutCheck* check,std::optional<size_t> first,
         std::optional<size_t>& retry_group) {
@@ -326,6 +479,12 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
     if (tracks.physical_rows) own_cuts.emplace(tracks);
     CutRows prefix=check ? check->occupied : CutRows{};
     const bool dynamic=own_cuts && job.contacts.size()>=2;
+    const bool pin_access=tracks.physical_rows && !tracks.negotiation;
+    Tracks::Bits upper_used;
+    if (pin_access && (job.external || !tracks.pins.empty())) {
+        upper_used=tracks.occupied;
+        own_cuts->protect_pins(upper_used);
+    }
     bool commit_failed=false;
     auto connect=[&](size_t i,size_t j,size_t link) {
         if (check) {check->blockers.clear();check->failed_link=link;}
@@ -346,7 +505,9 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
         };
         std::optional<std::vector<Node>> path;
         std::optional<std::pair<Node,Node>> observed_pair;
-        if (!own_cuts) path=shortest(tracks,source.sites,goal,estimate,in_use);
+        Extensions extensions;
+        auto any_path=[](const Access&){return true;};
+        if (!own_cuts) path=shortest(tracks,source.sites,goal,estimate,in_use,any_path);
         else {
             // A short crossing can put its ascent and descent on cuts
             // that cannot coexist. Try excluding either landing in this
@@ -356,7 +517,16 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
             for (size_t i=0;i<exclusions.size() && i<32 && !tracks.expired();++i) {
                 Tracks trial=*own_cuts;
                 for (auto n:exclusions[i]) Tracks::mark(trial.blocked,trial.index(n));
-                path=shortest(trial,source.sites,goal,estimate,in_use);
+                auto accept=[&](const Access& candidate) {
+                    if (!pin_access || !to_port) return true;
+                    auto used=upper_used;
+                    for (Node n:upper_obstacles(candidate)) Tracks::mark(used,tracks.index(n));
+                    auto fit=fit_pin(trial,in_use,candidate,used);
+                    if (!fit) return false;
+                    extensions=std::move(*fit);
+                    return true;
+                };
+                path=shortest(trial,source.sites,goal,estimate,in_use,accept);
                 if (!path) continue;
                 // Coincident equivalent endpoints still need a printed M0 pad
                 // in the edge list used for occupancy and cut legalization.
@@ -418,6 +588,25 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
                     }
                     new_cuts.push_back(cut);
                 }
+                // Several individually legal obstacles on this branch can
+                // jointly close a pin. Retry A* excluding each contributor.
+                auto used=upper_used;
+                if (path && !used.empty()) {
+                    auto added=upper_obstacles(*path);
+                    for (Node n:added) Tracks::mark(used,tracks.index(n));
+                    if (auto pin=trial.lost_pin(used)) {
+                        for (Node n:added) {
+                            auto k=tracks.index(n);
+                            if (Tracks::has(upper_used,k)) continue;
+                            if (std::none_of(pin->begin(),pin->end(),[&](auto hits){
+                                return std::binary_search(hits->begin(),hits->end(),k) && window_open(*hits,upper_used);
+                            })) continue;
+                            auto next=exclusions[i];next.insert(n);
+                            if (visited.insert(next).second) exclusions.push_back(std::move(next));
+                        }
+                        path.reset();continue;
+                    }
+                }
                 if (path && check) {
                     auto proposed=prefix;
                     std::set<int> touched;
@@ -446,7 +635,14 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
                     }
                     if (path) prefix=std::move(proposed);
                 }
-                if (path) {own_cuts->contacts=std::move(contacts);break;}
+                if (path) {
+                    own_cuts->contacts=std::move(contacts);
+                    if (used!=upper_used) {
+                        upper_used=std::move(used);
+                        own_cuts->protect_pins(upper_used);
+                    }
+                    break;
+                }
             }
         }
         if (!path) {
@@ -507,6 +703,15 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
                 branch.push_back(tracks.physical(via));
             }
             branch.push_back(tracks.physical(b));
+        }
+        for (const auto& extension:extensions) {
+            auto& wire=branches.emplace_back();
+            for (Node n:extension) {
+                source.add(n);
+                in_use.insert(n);
+                wire.push_back(tracks.physical(n));
+            }
+            for (size_t i=1;i<extension.size();++i) add_edge(extension[i-1],extension[i]);
         }
         std::replace(parent.begin(),parent.end(),dst,src);
         return true;
@@ -570,6 +775,13 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
     } else for (auto link:link_order) {
         auto [i,j]=job.spanning_tree[link];
         if (!connect(i,j,link)) return std::nullopt;
+    }
+    if (tracks.physical_rows) {
+        std::vector<n7::Rectangle> bars;
+        for (Node n:in_use) if (n.z==5)
+            bars.push_back(n7::footprint(n.col,n.track,5,n7::x(tracks.last)+n7::pitch,
+                                         tracks.physical_rows*n7::height));
+        if (!n7::legal_m2_corners(std::move(bars))) return std::nullopt;
     }
     NetRoute result{job.name,{},{},port,true,std::move(branches)};
     for (Node n:terminals) result.terminals.push_back(tracks.physical(n));
@@ -673,10 +885,13 @@ std::optional<PairSolution> joint_cut_routes(const Tracks& background,const CutR
                     if (side!=first) return result;
                     record_cut_route(rows,result[side],ids[side]);
                     shared.contacts.record(result[side]);
+                    Tracks::Bits added(shared.occupied.size());
                     for (const auto& edge:result[side].edges) for (Point p:{edge.first,edge.second}) {
                         Node v{p.col,p.y/18,p.z};
-                        Tracks::mark(shared.occupied,shared.index(v));shared.mark_keepout(shared.blocked,v);
+                        Tracks::mark(added,shared.index(v));shared.mark_keepout(shared.blocked,v);
                     }
+                    if (!shared.accept_pin_access(result[side],added)) break;
+                    for (size_t k=0;k<added.size();++k) shared.occupied[k]|=added[k];
                 }
             }
         }

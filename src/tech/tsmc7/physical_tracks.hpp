@@ -77,6 +77,32 @@ inline bool centered_via0(const Rectangle& cut,const Rectangle* m1) {
         std::abs((m1->left+m1->right)-(cut.left+cut.right))<=20 &&
         std::min(m1->top,cut.top)-std::max(m1->bottom,cut.bottom)>=25;
 }
+inline bool m2_corner_conflict(int dx,int dy,bool same_mask) {
+    // M2.S.5 and M2.CS.6.1 corner-projected spacing, in half nm.
+    const int spacing=same_mask ? 200 : 120;
+    return dx>=0 && dy>=0 && dx<spacing && dy<spacing;
+}
+// Within a net only the ends of the merged runs are physical corners.
+// Pads along a continuous M2 wire may overlap pads on its own track.
+inline bool legal_m2_corners(std::vector<Rectangle> bars) {
+    std::sort(bars.begin(),bars.end(),[](const Rectangle& a,const Rectangle& b){
+        return std::tie(a.bottom,a.left)<std::tie(b.bottom,b.left);
+    });
+    size_t count=0;
+    for (auto b:bars) {
+        if (count && bars[count-1].bottom==b.bottom && bars[count-1].right>=b.left)
+            bars[count-1].right=std::max(bars[count-1].right,b.right);
+        else bars[count++]=b;
+    }
+    for (size_t i=0;i<count;++i) for (size_t j=i;j>0;) {
+        const auto& a=bars[i];
+        const auto& b=bars[--j];
+        const int dy=a.bottom-b.top;
+        if (dy>=200) break;
+        if (m2_corner_conflict(std::max(a.left-b.right,b.left-a.right),dy,a.mask==b.mask)) return false;
+    }
+    return true;
+}
 inline bool track_conflict(const Rectangle& a,const Rectangle& b,
                            NetRelation relation=NetRelation::Unknown,
                            const Rectangle* m1a=nullptr,const Rectangle* m1b=nullptr) {
@@ -106,6 +132,7 @@ inline bool track_conflict(const Rectangle& a,const Rectangle& b,
         int gx=std::max(dx,0),gy=std::max(dy,0);
         return gx*gx+gy*gy<distance*distance;
     }
+    if (a.layer==32 && m2_corner_conflict(dx,dy,a.mask==b.mask)) return true;
     if (a.layer==32 && a.mask==b.mask && dx<0) {
         if (dy<280 && dy!=120 && dy!=124 && dy!=128) return true;
         for (auto range:{std::pair<int,int>{374,438},{514,598},{674,758}})

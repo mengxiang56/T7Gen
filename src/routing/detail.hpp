@@ -109,6 +109,16 @@ public:
     };
     std::shared_ptr<HaloCache> halos=std::make_shared<HaloCache>();
     std::shared_ptr<HaloCache> same_net_halos=std::make_shared<HaloCache>();
+    // Each window references its immutable list of VIA1/M2 blockers in the
+    // shared cache. Only the list of registered pins is private to a grid.
+    std::shared_ptr<HaloCache> window_halos=std::make_shared<HaloCache>();
+    using PinWindows=std::vector<const std::vector<size_t>*>;
+    std::vector<PinWindows> pins;
+    const std::vector<size_t>& window_blockers(int col,int track) const;
+    PinWindows pin_windows(int col,int bottom,int stem_top,const Bits& used) const;
+    const PinWindows* lost_pin(const Bits& used) const;
+    void protect_pins(const Bits& used);
+    bool accept_pin_access(const NetRoute&,const Bits& added);
     const std::vector<int>* landing_cost=nullptr;
     const std::vector<int>* cut_prices=nullptr;
     const std::vector<int>* owner_prices=nullptr;

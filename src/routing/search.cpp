@@ -254,6 +254,8 @@ class Population : private SlotStats {
     }
     double uniform() { return std::generate_canonical<double,53>(rng); }
     void occupy(Tracks& tracks,std::size_t id) const {
+        if (!tracks.accept_pin_access(entry(id).route,entry(id).occupied))
+            throw std::logic_error("population replay lost M1 pin access");
         tracks.reserve(entry(id).occupied,entry(id).keepout);
         tracks.contacts.record(entry(id).route);
     }
@@ -586,14 +588,15 @@ class Population : private SlotStats {
                 for (const auto& pt:net.route.terminals)
                     if (!contacts.add({pt.col,pt.y/18,0})) {conflict=true;break;}
                 if (conflict) continue;
+                auto proposed=rows;
                 if (!rows.empty()) {
-                    auto proposed=rows;
                     record_cut_route(proposed,net.route,i);
                     for (const auto& row:proposed)
                         if (!n7::cut_conflict(row,n7::x(grid.last)+n7::pitch).empty()) {conflict=true;break;}
                     if (conflict) {++cut_intercepts;continue;}
-                    rows=std::move(proposed);
                 }
+                if (!reserved.accept_pin_access(net.route,net.occupied)) continue;
+                rows=std::move(proposed);
                 result.genes[i]=id;
                 reserved.contacts=std::move(contacts);
                 reserved.reserve(net.occupied,net.keepout);

@@ -289,6 +289,108 @@ void check_contact_reselection() {
     std::cout<<"Mirrored MD, five-contact clique and vertical rail seam landing tests passed\n";
 }
 
+void check_population_pin_windows() {
+    Placement p{{},{},28};
+    Config cfg{};cfg.rows=2;
+    Tracks grid(last_column(p),cfg.rows);
+    Job pin{"port",{{{12,4,0}}},true,{}};
+    Job jumper{"jumper",{{{2,6,0}},{{24,6,0}}},false,{}};
+    for (auto* job:{&pin,&jumper}) {
+        make_spanning_tree(*job);
+        for (const auto& group:job->contacts) for (Node n:group) Tracks::mark(grid.devices,grid.index(n));
+    }
+    for (int c=0;c<=grid.last;++c) for (int t=0;t<=grid.top;++t) {
+        bool end=c==2 || c==24;
+        if (!(end && t==6) && !(c==12 && t==4)) Tracks::mark(grid.blocked,grid.index({c,t,1}));
+        if (!end && !(c==12 && t>=4 && t<=6)) Tracks::mark(grid.blocked,grid.index({c,t,3}));
+        if (!end || t!=6) Tracks::mark(grid.blocked,grid.index({c,t,4}));
+        if (t!=6) Tracks::mark(grid.blocked,grid.index({c,t,5}));
+    }
+    const Cell cell{"fixture",{pin.name},{}};
+    auto audit=[&](const std::vector<NetRoute>& routes) {
+        RowGeometry raw;
+        draw_routing(raw,p,cfg,routes);
+        std::string reason;
+        return pin_windows(raw,cell,width(p),cfg.rows,reason);
+    };
+    auto one=run_population(grid,{pin},1,true);
+    require(one.size()==1 && one[0].connected && audit(one),"raw population pin has two printed windows");
+    verify_negotiated_routes(grid,one);
+    auto stub=grid;
+    for (int t:{5,6}) Tracks::mark(stub.blocked,stub.index({12,t,3}));
+    require(!route_job(stub,pin,{0}),"refuse an isolated 100 nm external stub");
+    // Open an M0 escape to another M1 column after the nearest stem fails.
+    for (int c=13;c<=16;++c) {
+        auto k=stub.index({c,4,1});
+        stub.blocked[k/64]&=~(uint64_t(1)<<(k%64));
+    }
+    for (int t=4;t<=6;++t) {
+        auto k=stub.index({16,t,3});
+        stub.blocked[k/64]&=~(uint64_t(1)<<(k%64));
+    }
+    auto alternate=route_job(stub,pin,{0});
+    require(alternate && alternate->pin.col==16 && audit({*alternate}),"select another legal M1 column");
+
+    auto reserve=[&](Tracks& trial,const NetRoute& route,bool check) {
+        Tracks::Bits occupied(trial.occupied.size()),blocked(occupied);
+        for (const auto& edge:route.edges) for (auto pt:{edge.first,edge.second}) {
+            Node n{pt.col,pt.y/18,pt.z};
+            Tracks::mark(occupied,trial.index(n));
+            trial.mark_keepout(blocked,n);
+        }
+        if (check && !trial.accept_pin_access(route,occupied)) return false;
+        trial.reserve(occupied,blocked);
+        return true;
+    };
+    auto control=grid;
+    reserve(control,one[0],false);
+    auto crossing=route_job(control,jumper,{0});
+    require(crossing && !audit({one[0],*crossing}),"M2 crossing consumes the second window");
+    verify_negotiated_routes(grid,{one[0],*crossing});
+    auto protected_grid=grid;
+    require(reserve(protected_grid,one[0],true) && !route_job(protected_grid,jumper,{0}),
+            "A* rejects the forced jumper over a committed pin");
+    require(!reserve(protected_grid,*crossing,true),"crossover rejects a jumper over an inherited pin");
+    auto reversed=grid;
+    require(reserve(reversed,*crossing,true) && !reserve(reversed,one[0],true) && !route_job(reversed,pin,{0}),
+            "pin selection and crossover count previously committed M2");
+
+    // On a three-window stem compare each grid obstacle against the writer,
+    // including colored VIA1 plus its uncolored copy and inward-slid M2.
+    Tracks tall(grid.last,cfg.rows);
+    NetRoute stem{pin.name,{},{},tall.physical({12,4,3})};
+    for (int t=4;t<8;++t) stem.edges.emplace_back(tall.physical({12,t,3}),tall.physical({12,t+1,3}));
+    require(reserve(tall,stem,true),"register three-window stem");
+    tall.protect_pins(tall.occupied);
+    for (int c=0;c<=tall.last;++c) for (int t=0;t<=tall.top;t+=2) for (int z:{4,5}) {
+        Node node{c,t,z};
+        Point pt=tall.physical(node);
+        NetRoute obstacle{jumper.name,{},{{pt,pt}},{0,0,-1}};
+        require(Tracks::has(tall.blocked,tall.index(node))==!audit({stem,obstacle}),
+                "A* VIA1 and M2 exclusions agree with printed access");
+    }
+    NetRoute pair{jumper.name,{},{},{0,0,-1}};
+    for (int t:{4,8}) {
+        auto pt=tall.physical({12,t,5});
+        require(!Tracks::has(tall.blocked,tall.index({12,t,5})),"one spare window may be consumed");
+        pair.edges.emplace_back(pt,pt);
+    }
+    require(!audit({stem,pair}) && !reserve(tall,pair,true),"joint loss of two out of three windows");
+
+    // Give the second net one longer crossing outside the port's windows.
+    auto open=[&](Node n) {
+        auto i=grid.index(n);
+        grid.blocked[i/64]&=~(uint64_t(1)<<(i%64));
+    };
+    for (int c=0;c<=grid.last;++c) open({c,12,5});
+    for (int c:{2,24}) open({c,12,4});
+    grid.static_m0_protection=false; // sample both net orders on the isolated M0 landings
+    auto both=run_population(grid,{pin,jumper},1,true);
+    require(both.size()==2 && both[0].connected && both[1].connected && audit(both),
+            "population takes the legal M2 detour with both pin windows intact");
+    verify_negotiated_routes(grid,both);
+}
+
 void check_window_port_access() {
     Placement p{{},{},2};
     p.n.push_back({{"n0","VSS","g0","active","VSS",false,2},0,false,0});
@@ -303,12 +405,11 @@ void check_window_port_access() {
         Tracks::mark(grid.devices,grid.index({n.col,n.track,0}));
     }
     for (auto& job:jobs) make_spanning_tree(job);
-    auto outer=route_job(grid,jobs.front(),{0});
-    require(outer && outer->pin.z==3,"frozen population port route");
-    auto boxes=routed_metals(*outer,width(p),2*height);
-    require(boxes.size()==1 && boxes[0].layer==31 && boxes[0].top-boxes[0].bottom==200,
-            "outer port has a single raw 100 nm M1 pad");
-    std::vector<NetRoute> routes={*outer,{"active",{},{},{0,0,-1},false}};
+    // Replay a legacy frozen tree with just a single 100 nm M1 pad.
+    // Window repair must still handle routes predating population pin checks.
+    NetRoute outer{"outer",{grid.physical({2,20,0})},{},grid.physical({2,20,3})};
+    for (int z=0;z<3;++z) outer.edges.emplace_back(grid.physical({2,20,z}),grid.physical({2,20,z+1}));
+    std::vector<NetRoute> routes={outer,{"active",{},{},{0,0,-1},false}};
     // Leave the active port one accessible M1 axis with just enough
     // vertical travel to cover two M2 windows.
     for (int c=0;c<=grid.last;++c) for (int t=0;t<12;++t)
@@ -747,6 +848,17 @@ void check_grid() {
     require(track_conflict(a,b),"M2 forbidden parallel spacing");
     b.mask=256;
     require(!track_conflict(a,b),"independent mask phase");
+    Placement p{{},{},28};
+    Tracks grid(last_column(p),2);
+    const auto graph=sat_grid(grid,{{"signal",{{{4,2,0}}},true,{}}},p);
+    Node start{4,2,5};
+    for (Node end:{Node{12,4,5},Node{13,6,5}}) {
+        const auto& halo=grid.halo(start,NetRelation::Different);
+        require(std::find(halo.begin(),halo.end(),grid.index(end))!=halo.end(),"M2 corner in population halo");
+        require(std::any_of(graph.conflicts.begin(),graph.conflicts.end(),[&](const auto& pair) {
+            return pair[0]==int(grid.index(start)) && pair[1]==int(grid.index(end)) && pair[2];
+        }),"M2 corner in SAT inter-net conflicts");
+    }
 }
 void check_pode_opening() {
     Placement p{{},{},6};
@@ -1048,4 +1160,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
