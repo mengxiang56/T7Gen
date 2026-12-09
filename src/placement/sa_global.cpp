@@ -112,7 +112,9 @@ PackedRow pack(const Circuit& circuit,const Row& row) {
                 for (const auto& d:band) {
                     const size_t site=(at+d.x)/2;
                     if (site>=opposite.size()) break;
-                    if (!circuit.compatible(d.pins[1],opposite[site])) return false;
+                    // Do not synthesize unchecked cross-block split-gate columns:
+                    // worker.py by_gate allows at most one gate contact per (row, col).
+                    if (opposite[site] && opposite[site]!=d.pins[1]) return false;
                 }
             }
             return true;

@@ -349,26 +349,17 @@ void sa_band_packing() {
     };
     Placement n{{{fet(0,"X","A","VSS"),0,false}},{},2};
     Placement p{{},{{fet(1,"Y","A","VDD",true),0,false}},2};
-    for (const char* gate:{"A","B"}) {
-        p.p[0].fet.gate=gate;
-        for (const auto& blocks:{placement::BlockAlternatives{{n},{p}},placement::BlockAlternatives{{p},{n}}}) {
-            const auto pool=pack(blocks,2);
-            require(!pool.empty(),"opposite-band singletons did not stack");
-            for (const auto& c:pool) {
-                require(c.layout.n[0].x==0 && c.layout.p[0].x==0 && c.breaks==0 && c.od_islands==2,
-                        "stacked singletons lost a column or added an OD break");
-                n7::RowGeometry geometry;
-                n7::draw(geometry,c.layout,{});
-                const bool cut=std::any_of(geometry.boxes.begin(),geometry.boxes.end(),[](const auto& box) {
-                    return box.layer==17 && box.mask==11 && box.left<n7::x(1) && box.right>n7::x(1) &&
-                           box.bottom<n7::height/2 && box.top>n7::height/2;
-                });
-                require(cut==(p.p[0].fet.gate!="A"),"wrong mid-row cut on stacked gate");
-            }
-        }
+    for (const auto& blocks:{placement::BlockAlternatives{{n},{p}},placement::BlockAlternatives{{p},{n}}}) {
+        const auto pool=pack(blocks,2);
+        require(!pool.empty(),"same-gate opposite-band singletons did not stack");
+        for (const auto& c:pool)
+            require(c.layout.n[0].x==0 && c.layout.p[0].x==0 && c.breaks==0 && c.od_islands==2,
+                    "stacked singletons lost a column or added an OD break");
     }
-    p.p[0].fet.gate="VDD";
-    require(pack({{n},{p}},2).empty(),"different gates stacked on a supply gate");
+    for (const char* gate:{"B","VDD"}) {
+        p.p[0].fet.gate=gate;
+        require(pack({{n},{p}},2).empty(),"unlike gates stacked across separate blocks");
+    }
 
     // P spans both sites while the inset N device exposes VSS to the N singleton.
     Placement dual{{{fet(2,"VSS","B","Z"),2,false}},

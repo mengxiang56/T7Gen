@@ -228,7 +228,8 @@ def solve(q):
             for v in levels[5]:
                 dx,dy=gap((axis-80,k-20,axis+80,k+20),box(v))
                 same=graph.nodes[v][4]==(255 if (k//80)%2 else 256)
-                if ((dx<40 and dy<40) or (same and ((dy<0 and dx<232) or
+                corner=dx>=0 and dy>=0 and dx<(200 if same else 120) and dy<(200 if same else 120)
+                if (corner or (dx<40 and dy<40) or (same and ((dy<0 and dx<232) or
                      (dx<0 and ((dy<280 and dy not in (120,124,128)) or 374<=dy<=438 or 514<=dy<=598 or 674<=dy<=758))))):
                     other.append(v)
             windows[k]=z3.And([owner[v]==0 for v in other])
