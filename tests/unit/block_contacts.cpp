@@ -38,6 +38,22 @@ void dense_contacts(Deadline end) {
     for (auto& g:groups) for (auto& site:g.sites) if (site.first>4) site.first+=2;
     if (!block_contacts_feasible(groups,end)) throw std::logic_error("rejected widened 6-CPP gate/MD pattern");
 }
+
+void gate_escape(Deadline end) {
+    for (int t:{4,6}) {
+        // The fixed odd sites at 1 and 5 require a cut at 2 and 4,
+        // respectively, isolating the gate at 3 from every VIA0.
+        std::vector<DiffusionGroup> trapped{{"L",{{1,t}}},{"G",{{3,t}}},{"R",{{5,t}}}};
+        if (block_contacts_feasible(trapped,end)) throw std::logic_error("accepted isolated odd gate");
+        for (int neighbor:{0,2}) {
+            auto open=trapped;
+            open[neighbor].net="G";
+            if (!block_contacts_feasible(open,end)) throw std::logic_error("rejected one-sided gate escape");
+        }
+        trapped[1].sites.emplace_back(3,10-t);
+        if (!block_contacts_feasible(trapped,end)) throw std::logic_error("unused trapped gate choice constrained M0");
+    }
+}
 }
 
 int main() {
@@ -101,5 +117,6 @@ int main() {
     if (!block_contacts_feasible(groups,deadline)) throw std::logic_error("rejected legal MD/CM0 window");
     gate_choices(deadline);
     dense_contacts(deadline);
-    std::cout<<"PASS six MD groups 0/64, gate clearance and column capacity, cross-block projection, widened gate/MD pattern\n";
+    gate_escape(deadline);
+    std::cout<<"PASS six MD groups 0/64, gate clearance and column capacity, one-sided gate escape, cross-block projection, widened gate/MD pattern\n";
 }

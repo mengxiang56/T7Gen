@@ -140,6 +140,7 @@ Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fix
     std::vector<int> merged(circuit.signal.size());
     for (size_t r=0;r<rows.size();++r) {
         const auto& row=rows[r];
+        if (row.origins.empty() && circuit.blocks.size()>=rows.size()) ++s.violations;
         s.breaks+=row.breaks;
         s.peak=std::max(s.peak,row.peak);
         s.run=std::max(s.run,row.run);
@@ -193,6 +194,7 @@ PackingKey signature(const std::vector<Row>& state,const std::vector<PackedRow>&
     PackingKey key,mirror;
     for (size_t r=0;r<state.size();++r) {
         const auto& row=state[r];
+        key.push_back(row.order.size()); mirror.push_back(row.order.size());
         key.push_back(row.shift); mirror.push_back(width-packed[r].end);
         for (size_t i=0;i<row.order.size();++i) {
             const auto& a=row.order[i]; const auto& b=row.order[row.order.size()-1-i];
@@ -239,11 +241,12 @@ int printed_islands(const Placement& p,int rows) {
     return count;
 }
 
-bool move(Row& row,const Circuit& circuit,std::mt19937& rng,int max_shift) {
+bool move(Row& row,const Circuit& circuit,std::mt19937& rng,int max_shift,unsigned kind) {
     auto& order=row.order;
+    if (order.empty()) return false;
     const int i=rng()%order.size(), j=rng()%order.size();
     auto& b=order[i];
-    switch (rng()%5) {
+    switch (kind) {
     case 0: std::swap(order[i],order[j]); return i!=j;
     case 1: {
         Block item=b;
@@ -262,6 +265,21 @@ bool move(Row& row,const Circuit& circuit,std::mt19937& rng,int max_shift) {
         row.shift=next; return true;
     }
     }
+}
+
+// The caller orders these rows by occupied width, excluding their translations.
+bool move_between(Row& wider,Row& narrower,std::mt19937& rng) {
+    if (wider.order.empty()) return false;
+    auto from=wider.order.begin()+rng()%wider.order.size();
+    if (wider.order.size()>1 && (narrower.order.empty() || rng()%2)) {
+        auto at=narrower.order.begin()+rng()%(narrower.order.size()+1);
+        narrower.order.insert(at,*from);
+        wider.order.erase(from);
+        return true;
+    }
+    if (narrower.order.empty()) return false;
+    std::swap(*from,narrower.order[rng()%narrower.order.size()]);
+    return true;
 }
 }
 
@@ -306,11 +324,23 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
         for (int i=0;i<steps;++i) {
             if (!(i%32) && Clock::now()>=feedback.deadline) return {};
             size_t r=rng()%state.size();
+            const unsigned kind=rng()%(state.size()>1 ? 6 : 5);
+            size_t other=r;
             auto proposal=state[r];
-            // A shorter row can slide across all existing whitespace. Allow
-            // two extra FILL3 pitches for otherwise incompatible OD ends.
-            int max_shift=fixed>=0 ? fixed : current.width-packed[r].end+proposal.shift+12;
-            if (!move(proposal,circuit,rng,max_shift)) continue;
+            Row second;
+            PackedRow second_packed;
+            if (kind==5) {
+                other=(r==0 || (r+1<state.size() && rng()%2)) ? r+1 : r-1;
+                second=state[other];
+                bool wider=packed[r].end-proposal.shift>=packed[other].end-second.shift;
+                if (!move_between(wider ? proposal : second,wider ? second : proposal,rng)) continue;
+                second_packed=pack(circuit,second);
+                std::swap(second_packed,packed[other]); std::swap(second,state[other]);
+            } else {
+                // Allow two extra FILL3 pitches beyond existing whitespace.
+                int max_shift=fixed>=0 ? fixed : current.width-packed[r].end+proposal.shift+12;
+                if (!move(proposal,circuit,rng,max_shift,kind)) continue;
+            }
             auto changed=pack(circuit,proposal);
             std::swap(changed,packed[r]); std::swap(proposal,state[r]);
             auto score=evaluate(circuit,packed,fixed);
@@ -319,7 +349,12 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
             const auto delta=score.cost()-current.cost();
             if (delta<=0 || std::generate_canonical<double,32>(rng)<std::exp(-double(delta)/t))
                 current=score;
-            else {std::swap(changed,packed[r]); std::swap(proposal,state[r]);}
+            else {
+                std::swap(changed,packed[r]); std::swap(proposal,state[r]);
+                if (kind==5) {
+                    std::swap(second_packed,packed[other]); std::swap(second,state[other]);
+                }
+            }
         }
     }
     std::vector<PackedCandidate> result;

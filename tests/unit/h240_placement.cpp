@@ -61,7 +61,11 @@ void partitions() {
     Cell c{"roles",{},{fet(0,"X","A","VSS"),fet(1,"VSS","A","X"),fet(2,"X","B","VDD",true),
                        fet(3,"Y","X","VSS"),fet(4,"Y","X","VDD",true)}};
     const auto groups=placement::components_for_h240(c);
-    require(groups==placement::DeviceGroups{{0,1,2},{3,4}},"CMOS D/S stage grouping or D/S->gate cut lost");
+    require(groups==placement::DeviceGroups{{0,1},{2},{3,4}},"different gates paired across a red net");
+    c.devices[2].gate="A";
+    require(placement::components_for_h240(c)==placement::DeviceGroups{{0,1,2},{3,4}},
+            "lost parallel fingers or complementary red-net pairing");
+    c.devices[2].gate="B";
     z3::context ctx;
     const auto cost=placement::crossing_terminals(c,{0,0,1,2,2},
                                                    {ctx.int_val(0),ctx.int_val(1),ctx.int_val(0)},2);
@@ -127,6 +131,74 @@ void right_fill() {
         }
     }
     require(obstructed,"missing obstructed FILL3 example");
+}
+
+void red_net_stages() {
+    using placement::DeviceGroups;
+    // AO22 pull-down with two series arms and its dual pull-up. Loading
+    // the output with an inverter turns it red without splitting the core.
+    Cell ao{"ao",{},{
+        fet(0,"X","A","L"),fet(1,"L","B","VSS"),fet(2,"X","C","R"),fet(3,"R","D","VSS"),
+        fet(4,"VDD","A","J",true),fet(5,"VDD","B","J",true),
+        fet(6,"J","C","X",true),fet(7,"J","D","X",true)}};
+    DeviceGroups core{{0,1,2,3,4,5,6,7}};
+    require(placement::components_for_h240(ao)==core,"AO22 core fractured");
+    ao.devices.push_back(fet(8,"Y","X","VSS"));
+    ao.devices.push_back(fet(9,"Y","X","VDD",true));
+    core.push_back({8,9});
+    require(placement::components_for_h240(ao)==core,"loaded AO22 core fractured");
+
+    // Two tristate drivers share OUT. Each data input controls the
+    // complementary rail edges. Their output-side clock gates cross.
+    Cell latch{"latch",{},{
+        fet(0,"OUT","E","N0"),fet(1,"N0","D","VSS"),
+        fet(2,"OUT","EB","P0",true),fet(3,"P0","D","VDD",true),
+        fet(4,"OUT","EB","N1"),fet(5,"N1","FB","VSS"),
+        fet(6,"OUT","E","P1",true),fet(7,"P1","FB","VDD",true),
+        fet(8,"FB","OUT","VSS"),fet(9,"FB","OUT","VDD",true),
+        fet(10,"EB","E","VSS"),fet(11,"EB","E","VDD",true)}};
+    const DeviceGroups branches{{0,1,2,3},{4,5,6,7},{8,9},{10,11}};
+    require(placement::components_for_h240(latch)==branches,"cross-paired clocked latch drivers");
+    auto external_clocks=latch;
+    external_clocks.devices.resize(10);
+    require(placement::components_for_h240(external_clocks)==DeviceGroups(branches.begin(),branches.end()-1),
+            "clocked latch pairing depended on a local clock inverter");
+    // The MUX version uses one common D/S node within each data branch.
+    for (int i:{2,6}) {
+        latch.devices[i].source=latch.devices[i-2].source;
+        latch.devices[i+1].drain=latch.devices[i-1].drain;
+    }
+    require(placement::components_for_h240(latch)==branches,"cross-paired MUX transmission branches");
+    // Exact netlists may strap these internal nodes with D==G==S dummy devices.
+    // Self-shorted straps do not turn internal stack nodes into red nets, and
+    // must keep each data arm intact without merging distinct arms.
+    latch.devices.push_back(fet(12,"N0","N0","N0",true));
+    latch.devices.push_back(fet(13,"N1","N1","N1"));
+    const DeviceGroups strapped_branches{{0,1,2,3,12},{4,5,6,7,13},{8,9},{10,11}};
+    require(placement::components_for_h240(latch)==strapped_branches,
+            "strapped MUX shattered or merged distinct data arms");
+
+    Cell tied{"straps",{},{
+        fet(0,"X","X","X"),fet(1,"X","X","X"),fet(2,"X","X","X",true),
+        fet(3,"Y","X","VSS"),fet(4,"Y","X","VDD",true)}};
+    require(placement::components_for_h240(tied)==DeviceGroups{{0,1,2},{3,4}},
+            "lost or incorrectly joined signal-strapped fingers");
+}
+
+void euler_supply_faces() {
+    // Each band has a two-edge Euler circuit. Starting both on the
+    // supply gives two complete rail faces at the minimum width.
+    Cell ring{"ring",{},{
+        fet(0,"X","A","VSS"),fet(1,"X","B","VSS"),
+        fet(2,"Y","B","VDD",true),fet(3,"Y","A","VDD",true)}};
+    auto end=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    auto pool=placement::euler_candidates(ring,ring,end);
+    require(!pool.empty() && pool.front().width==4,"Euler circuit lost its minimum width");
+    const auto& best=pool.front();
+    const auto n=n7::stripe(best.n),p=n7::stripe(best.p);
+    for (int x:{0,best.width})
+        require(n.at(x)=="VSS" && p.at(x)=="VDD","closed Euler circuit lost a supply face");
+    for (int x:{1,3}) require(n.at(x)==p.at(x),"split gate outranked a shared gate at equal width");
 }
 void euler() {
     // Four odd vertices on the X star, a separate F-H component and three
@@ -293,6 +365,37 @@ void sa_seams() {
     }
 }
 
+void sa_row_migration() {
+    auto cfg=h240(2);
+    cfg.fixed_width_nm=5*57; // exactly three contiguous devices per band
+    placement::BlockAlternatives blocks;
+    for (int i=0;i<6;++i) {
+        Placement pair{{},{},2};
+        for (bool p:{false,true}) {
+            const std::string rail=p ? "VDD" : "VSS";
+            (p ? pair.p : pair.n).push_back({fet(2*i+p,rail,"G"+std::to_string(i),rail,p),0,false});
+        }
+        blocks.push_back({pair});
+    }
+    auto cell=test_cell(blocks);
+    PlacementFeedback feedback{std::chrono::steady_clock::time_point::max(),{}};
+    auto pool=placement::sa_candidates(cell,blocks,{0,0,0,0,0,1},cfg,feedback,17,4,{});
+    require(!pool.empty(),"failed to migrate from a 5:1 assignment into a 3:3 fixed width");
+    for (const auto& candidate:pool) {
+        std::set<std::string> seen;
+        for (int r:{0,1}) {
+            auto row=n7::row_view(candidate.layout,r);
+            require(row.n.size()==3 && row.p.size()==3 && row.width==6,"unbalanced migrated rows");
+            for (const auto* band:{&row.n,&row.p}) for (const auto& d:*band)
+                require(seen.insert(d.fet.name).second,"migration duplicated a transistor");
+            n7::RowGeometry g;
+            n7::draw(g,row,{});
+            std::string reason;
+            require(n7::budget_od(g,row,reason),"migrated row failed printed OD budget");
+        }
+    }
+}
+
 void global_dispatch() {
     auto cfg=h240();
     Cell cell{"dispatch",{},{fet(0,"X","A","VSS"),fet(1,"X","A","VDD",true),
@@ -308,6 +411,20 @@ void global_dispatch() {
     auto legacy=run();
     require(!legacy.packed_rows && legacy.width==2 && legacy.n.size()==2 && legacy.p.size()==2,
             "legacy Z3 assembly did not dispatch");
+}
+
+void row_ranking() {
+    // With identical block widths and mutually distinct signal ends, a
+    // 4:2 or 5:1 partition makes the widest row longer than a 3:3 split.
+    Cell cell{"rows",{},{}};
+    for (int i=0;i<6;++i) for (bool p:{false,true})
+        cell.devices.push_back(fet(2*i+p,"Q"+std::to_string(i),"A",p ? "VDD" : "VSS",p));
+    auto cfg=h240();
+    cfg.global_placer="z3"; // observe the ranked assignment before SA migration
+    PlacementFeedback feedback{std::chrono::steady_clock::now()+std::chrono::seconds(10),
+                               [](const Placement&){return true;}};
+    const auto p=place(cell,cfg,&feedback);
+    for (int r:{0,1}) require(n7::row_view(p,r).n.size()==3,"row ranking lost width balance");
 }
 
 void contact_filter() {
@@ -365,12 +482,16 @@ int main() {
     setenv("STDGEN_SEED","1",1);
     rail_loads();
     partitions();
+    red_net_stages();
     right_fill();
     euler();
+    euler_supply_faces();
     contact_filter();
     dense_euler_contacts();
     sa_packing();
+    sa_row_migration();
     sa_seams();
     global_dispatch();
-    std::cout<<"PASS rail loads, role-aware partitions, crossing terminals and contact-checked Euler candidates, SA packing, printed seams and Z3 fallback\n";
+    row_ranking();
+    std::cout<<"PASS rail loads, red-net partitions, Euler contacts and supply faces, row ranking, SA migration, printed seams and Z3 fallback\n";
 }

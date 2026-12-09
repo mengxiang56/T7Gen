@@ -158,22 +158,21 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
         opt.add(widest<=static_cast<int>(cell.devices.size()*2)/nrows);
         opt.add(peak>=widest);
     }
+    opt.minimize(peak);
     auto terminal_cost=zero;
     std::optional<z3::optimize::handle> cost_handle;
     if (enumerate) {
         terminal_cost=placement::crossing_terminals(cell,group_of,row,nrows);
         cost_handle=opt.minimize(terminal_cost);
-        if (fixed_width_nm) {
-            // Blocks on the same row may share an endpoint but cannot overlap in width.
-            for (int r=0;r<nrows;++r) {
-                auto extent=zero;
-                for (size_t b=0;b<blocks.size();++b)
-                    extent=extent+z3::ite(row[b]==r,c.int_val(blocks[b].width),zero);
-                opt.add(extent<=2*(fixed_width_nm/57-2));
-            }
+        // Blocks on the same row may share an endpoint but cannot overlap.
+        for (int r=0;r<nrows;++r) {
+            auto extent=zero;
+            for (size_t b=0;b<blocks.size();++b)
+                extent=extent+z3::ite(row[b]==r,c.int_val(blocks[b].width),zero);
+            opt.add(2*peak>=extent);
+            if (fixed_width_nm) opt.add(extent<=2*(fixed_width_nm/57-2));
         }
     }
-    opt.minimize(peak);
     auto vertical=c.int_const("vertical_wl");
     auto wire_sum=zero;
     for (const auto& name:nets) {
@@ -222,8 +221,8 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
         }
         // Rank within the fixed width first. Overflow is an estimate, never
         // a rejection. The actual spacing and OD models still decide legality.
-        struct Demand {int overflow,peak,run,total;};
-        auto key=[](Demand d){return std::make_tuple(d.overflow,d.peak,d.run,d.total);};
+        struct Demand {int width,peak,run,total;};
+        auto key=[](Demand d){return std::make_tuple(d.width,d.peak,d.run,d.total);};
         auto estimate=[&](const std::vector<int>& order,const std::vector<int>& flips) {
             int x=0;
             std::vector<std::pair<int,int>> span(signal_ids.size(),{0,-1});
@@ -246,8 +245,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
                 int first=lo/2+1,stop=(hi+1)/2;
                 if (first<stop) {++delta[first];--delta[stop];}
             }
-            int overflow=fixed_width_nm ? std::max(0,x-2*(fixed_width_nm/57-2)) : 0;
-            Demand d{overflow,0,0,0};
+            Demand d{x,0,0,0};
             int active=0,run=0;
             for (int change:delta) {
                 active+=change;
@@ -292,7 +290,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
         z3::solver feasible(c);
         feasible.add(opt.assertions());
         feasible.add(row.front()==0); // one representative of each row exchange
-        using Score=std::array<int,7>;
+        using Score=std::array<int,8>;
         struct Candidate {Score score;std::vector<int> rows;};
         unsigned visited=0;
         bool exhausted=false;
@@ -321,7 +319,12 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
                 }
                 feasible.add(z3::mk_or(different));
                 auto a=row_score(members[0]),b=row_score(members[1]);
-                Score score{std::max(a.overflow,b.overflow),std::max(a.peak,b.peak),
+                // The row parity estimates are in CPP. Include both them and
+                // the sampled block spacings in the half-CPP width ranking.
+                int width=std::max({a.width,b.width,2*model.eval(estimates[0]).get_numeral_int(),
+                                    2*model.eval(estimates[1]).get_numeral_int()});
+                int overflow=fixed_width_nm ? std::max(0,width-2*(fixed_width_nm/57-2)) : 0;
+                Score score{overflow,width,std::max(a.peak,b.peak),
                     std::max(a.run,b.run),a.peak+b.peak,a.run+b.run,a.total+b.total,
                     model.eval(terminal_cost).get_numeral_int()};
                 batch.push_back({score,std::move(assignment)});
@@ -332,9 +335,9 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
             for (size_t i=0;i<batch.size();++i) {
                 const auto& v=batch[i];
                 std::cout<<"row-rank rank="<<visited+i+1<<" overflow_columns="<<v.score[0]
-                    <<" cut_peak="<<v.score[1]<<" high_run_sites="<<v.score[2]
-                    <<" sum_peaks="<<v.score[3]<<" sum_runs="<<v.score[4]<<" cut_total="<<v.score[5]
-                    <<" crossing_terminals="<<v.score[6]<<" rows=";
+                    <<" max_row_columns="<<v.score[1]<<" cut_peak="<<v.score[2]<<" high_run_sites="<<v.score[3]
+                    <<" sum_peaks="<<v.score[4]<<" sum_runs="<<v.score[5]<<" cut_total="<<v.score[6]
+                    <<" crossing_terminals="<<v.score[7]<<" rows=";
                 for (size_t j=0;j<v.rows.size();++j) std::cout<<(j?",":"")<<v.rows[j];
                 std::cout<<'\n';
             }
@@ -351,7 +354,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
                         const auto& v=batch[i];
                         std::cout<<"row-search assignment="<<visited+i+1<<" round="<<(quota==2 ? 1:2)
                             <<" quota="<<quota<<" previous_orders="<<(search.flips.size()+search.submitted.size())
-                            <<" crossing_terminals="<<v.score[6]<<" rows=";
+                            <<" crossing_terminals="<<v.score[7]<<" rows=";
                         for (size_t j=0;j<v.rows.size();++j) std::cout<<(j?",":"")<<v.rows[j];
                         std::cout<<std::endl;
                         if (visit(v.rows,quota,search)) return;

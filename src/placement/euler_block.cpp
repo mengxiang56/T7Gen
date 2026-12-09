@@ -23,7 +23,9 @@ struct Site {
     }
 };
 using Bands=std::array<std::vector<Site>,2>;
-using Score=std::array<int,4>; // width, island breaks, negative shared gates, signal span
+// Width, split columns, breaks, negative shared gates, negative full supply
+// faces, negative individual supply ends, and signal span (in that order).
+using Score=std::array<int,7>;
 using Face=std::array<int,5>; // width and both diffusion ends of both bands
 constexpr size_t pool_limit=128;
 constexpr size_t candidates_per_face=4;
@@ -34,6 +36,7 @@ class EulerSearch {
     std::array<std::vector<bool>,2> used;
     Bands bands;
     std::vector<bool> signal;
+    std::array<int,2> rail;
     std::vector<std::array<int,2>> gates_left;
     std::multimap<Score,Candidate> pool;
     std::map<Face,unsigned> per_face;
@@ -60,17 +63,24 @@ class EulerSearch {
         return last.x+(last.step.right==step.left ? 2 : 6);
     }
 
-    void remember(int width,int breaks,int shared) {
-        Score score{width,breaks,-shared,0};
-        if (pool.size()==pool_limit && score>pool.rbegin()->first) return;
+    void remember(int width,int breaks,int shared,int splits) {
+        Score score{width,splits,breaks,-shared,0,0,0};
         Face face{width,-1,-1,-1,-1};
-        std::vector<std::pair<int,int>> spans(signal.size(),{width,0});
         for (int s:{0,1}) {
             const auto& band=bands[s];
             if (band.empty()) continue;
             if (!band.front().x) face[1+2*s]=band.front().step.left;
             if (band.back().x+2==width) face[2+2*s]=band.back().step.right;
-            for (const auto& site:band) {
+        }
+        for (int end:{0,1}) {
+            const bool n=face[1+end]==rail[0],p=face[3+end]==rail[1];
+            score[4]-=(n && p);
+            score[5]-=int(n)+int(p);
+        }
+        if (pool.size()==pool_limit && score>pool.rbegin()->first) return;
+        std::vector<std::pair<int,int>> spans(signal.size(),{width,0});
+        for (int s:{0,1}) {
+            for (const auto& site:bands[s]) {
                 int x=site.x;
                 for (auto net:{site.step.left,edges[s][site.step.edge].gate,site.step.right}) {
                     auto& span=spans[net];
@@ -81,7 +91,7 @@ class EulerSearch {
             }
         }
         for (size_t i=0;i<signal.size();++i)
-            if (signal[i]) score[3]+=std::max(0,spans[i].second-spans[i].first);
+            if (signal[i]) score[6]+=std::max(0,spans[i].second-spans[i].first);
 
         // Shared-only and split-gate passes may visit the same layout.
         const auto range=pool.equal_range(score);
@@ -104,7 +114,7 @@ class EulerSearch {
         ++per_face[face];
     }
 
-    void dfs(int next,int breaks,int shared,size_t quota,int depth) {
+    void dfs(int next,int breaks,int shared,int splits,size_t quota,int depth) {
         if (nodes>=quota || Clock::now()>=deadline) return;
         ++nodes;
         int remaining=std::max(edges[0].size()-bands[0].size(),edges[1].size()-bands[1].size());
@@ -113,12 +123,12 @@ class EulerSearch {
             for (auto count:gates_left) remaining+=std::max(count[0],count[1]);
         }
         if (!remaining) {
-            if (previous_width<next && next<=width_limit) remember(next,breaks,shared);
+            if (previous_width<next && next<=width_limit) remember(next,breaks,shared,splits);
             return;
         }
         if (next+2*remaining>width_limit || (pool.size()==pool_limit && next+2*remaining>pool.rbegin()->first[0])) return;
 
-        struct Move {std::array<Step,2> pair;int x,breaks,shared;};
+        struct Move {std::array<Step,2> pair;int x,breaks,shared,split,supply_start;};
         std::vector<Move> moves;
         auto nsteps=steps(0),psteps=steps(1);
         for (const auto& n:nsteps) for (const auto& p:psteps) {
@@ -127,7 +137,8 @@ class EulerSearch {
             const bool shared_gate=paired && edges[0][n.edge].gate==edges[1][p.edge].gate;
             if (paired && !shared_gate && (!split_gates ||
                 !signal[edges[0][n.edge].gate] || !signal[edges[1][p.edge].gate])) continue;
-            Move m{{n,p},std::max({next,earliest(0,n),earliest(1,p)}),0,shared_gate};
+            Move m{{n,p},std::max({next,earliest(0,n),earliest(1,p)}),0,shared_gate,
+                   paired && !shared_gate,next==0 ? int(n.left==rail[0])+int(p.left==rail[1]) : 0};
             for (int s:{0,1}) if (m.pair[s].edge>=0 && !bands[s].empty()) {
                 const auto& last=bands[s].back();
                 if (m.x!=last.x+2) ++m.breaks;
@@ -135,7 +146,8 @@ class EulerSearch {
             moves.push_back(m);
         }
         std::stable_sort(moves.begin(),moves.end(),[](const Move& a,const Move& b) {
-            return std::make_tuple(a.x,a.breaks,-a.shared)<std::make_tuple(b.x,b.breaks,-b.shared);
+            return std::make_tuple(a.x,a.split,a.breaks,-a.shared,-a.supply_start)<
+                   std::make_tuple(b.x,b.split,b.breaks,-b.shared,-b.supply_start);
         });
         // Share the root quota among starting edges so an arbitrary first net
         // cannot consume the search before other Euler endpoints are visited.
@@ -147,7 +159,7 @@ class EulerSearch {
                 used[s][m.pair[s].edge]=true;
                 bands[s].push_back({m.pair[s],m.x});
             }
-            dfs(m.x+2,breaks+m.breaks,shared+m.shared,std::min(quota,nodes+slice),depth+1);
+            dfs(m.x+2,breaks+m.breaks,shared+m.shared,splits+m.split,std::min(quota,nodes+slice),depth+1);
             for (int s:{0,1}) if (m.pair[s].edge>=0) {
                 ++gates_left[edges[s][m.pair[s].edge].gate][s];
                 used[s][m.pair[s].edge]=false;
@@ -164,6 +176,7 @@ public:
             if (added) signal.push_back(!is_supply(net) && net!="VBB" && net!="VPP");
             return it->second;
         };
+        rail={id("VSS"),id("VDD")};
         std::map<std::tuple<bool,int,int,int>,int> last;
         for (const auto& f:part.devices) {
             auto& side=edges[f.pmos];
@@ -196,7 +209,7 @@ public:
             for (bool split:{false,true}) {
                 split_gates=split;
                 limit+=16000;
-                dfs(0,0,0,limit,0);
+                dfs(0,0,0,0,limit,0);
             }
             try {
                 for (const auto& [score,candidate]:pool) {

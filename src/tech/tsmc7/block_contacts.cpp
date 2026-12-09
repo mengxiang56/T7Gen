@@ -54,16 +54,16 @@ bool block_contacts_feasible(const std::vector<DiffusionGroup>& groups,
         }
     }
     std::map<Site,z3::expr> pieces,cuts;
-    for (int t:{2,4,6,8}) for (int col=first;col<=last;++col) {
+    for (int t:{2,4,6,8}) for (int col=md_first;col<=md_last;++col) {
         auto piece=ctx.bv_const(named("owner",col,t).c_str(),owner_bits);
         auto cut=ctx.bool_const(named("cut",col,t).c_str());
         pieces.emplace(Site{col,t},piece);
         cuts.emplace(Site{col,t},cut);
-        if (col>first) solver.add(z3::implies(!cut && !cuts.at({col-1,t}),piece==pieces.at({col-1,t})));
+        if (col>md_first) solver.add(z3::implies(!cut && !cuts.at({col-1,t}),piece==pieces.at({col-1,t})));
     }
-    for (int t:{2,4}) for (int col=first;col<=last;++col) {
+    for (int t:{2,4}) for (int col=md_first;col<=md_last;++col) {
         auto a=cuts.at({col,t}),b=cuts.at({col,t+4});
-        for (int k=col-1;k>=first && !cm0_pair_ok(x(col)-x(k),false);--k) {
+        for (int k=col-1;k>=md_first && !cm0_pair_ok(x(col)-x(k),false);--k) {
             auto u=cuts.at({k,t}),v=cuts.at({k,t+4});
             bool exception=m0_mask(t)==256 && cm0_pair_ok(x(col)-x(k),true);
             solver.add(z3::implies((a||b) && (u||v),exception ? a&&b&&u&&v : ctx.bool_val(false)));
@@ -74,7 +74,14 @@ bool block_contacts_feasible(const std::vector<DiffusionGroup>& groups,
     for (const auto& g:groups) {
         z3::expr_vector choices(ctx);
         for (auto [col,t]:g.sites) {
-            auto ok=!cuts.at({col,t}) && pieces.at({col,t})==nets.at(g.net);
+            const int owner=nets.at(g.net);
+            auto ok=!cuts.at({col,t}) && pieces.at({col,t})==owner;
+            if (col%2) {
+                // The even-rounded domain contains both neighbours of every
+                // odd gate. Its first M0 step towards any VIA0 must use one.
+                auto adjacent=[&](int x){return !cuts.at({x,t}) && pieces.at({x,t})==owner;};
+                ok=ok && (adjacent(col-1) || adjacent(col+1));
+            }
             auto chosen=ctx.bool_const(("site"+std::to_string(next_choice++)).c_str());
             if (t==4 || t==6) {
                 int side=t==4 ? 1 : 2;

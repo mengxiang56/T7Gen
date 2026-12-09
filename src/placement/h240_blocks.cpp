@@ -75,14 +75,73 @@ DeviceGroups components_for_h240(const Cell& cell) {
     DisjointSets sets(cell.devices.size());
     std::map<FingerKey,size_t> fingers;
     std::map<std::string,size_t> diffusion;
+    using Inputs=std::array<std::set<std::string>,2>;
+    std::map<std::string,Inputs> rail_inputs;
+    auto dummy_strap=[](const Fet& f) { return f.drain==f.gate && f.source==f.gate; };
+    std::set<std::string> gate_nets;
+    for (const auto& f:cell.devices)
+        if (signal(f.gate) && !dummy_strap(f)) gate_nets.insert(f.gate);
     for (size_t i=0;i<cell.devices.size();++i) {
         const auto& f=cell.devices[i];
         sets.join(i,fingers.emplace(finger_key(f),i).first->second);
-        // Merge devices sharing a non-supply drain/source net (keeps pull-up
-        // and pull-down of each CMOS stage together), while cutting D/S->gate
-        // edges by never merging through gate terminals.
-        for (auto net:{&f.source,&f.drain}) if (signal(*net))
+        for (auto net:{&f.source,&f.drain}) if (signal(*net) && !gate_nets.count(*net))
             sets.join(i,diffusion.emplace(*net,i).first->second);
+        const char* rail=f.pmos ? "VDD" : "VSS";
+        if (signal(f.gate)) {
+            if (f.source==rail && signal(f.drain)) rail_inputs[f.drain][f.pmos].insert(f.gate);
+            if (f.drain==rail && signal(f.source)) rail_inputs[f.source][f.pmos].insert(f.gate);
+        }
+    }
+    // Index the original components: a gate acquired from a later merge
+    // must never become evidence for pairing another driver of the red net.
+    using Boundary=std::pair<std::string,std::string>;
+    // At a shared output record the data input behind each N/P switch.
+    // Looking across an internal strap here describes the switch arm only;
+    // it does not union devices through a gate-bearing diffusion.
+    std::map<Boundary,Inputs> arms;
+    struct Pins {std::set<std::string> gates,red; bool occupied=false;};
+    std::map<size_t,std::array<Pins,2>> stage;
+    for (size_t i=0;i<cell.devices.size();++i) {
+        const auto& f=cell.devices[i];
+        auto& pins=stage[sets.root(i)][f.pmos];
+        pins.occupied=true;
+        if (signal(f.gate)) pins.gates.insert(f.gate);
+        for (auto net:{&f.drain,&f.source}) if (gate_nets.count(*net)) {
+            pins.red.insert(*net);
+            const auto& far=net==&f.drain ? f.source : f.drain;
+            auto arm=rail_inputs.find(far);
+            if (far==*net || arm==rail_inputs.end()) continue;
+            const auto& inputs=arm->second[f.pmos];
+            auto& data=arms[{*net,f.gate}][f.pmos];
+            data.insert(inputs.begin(),inputs.end());
+        }
+    }
+    // A select connecting N(data A) to P(data B) is ambiguous only when
+    // the same output also has the reversed switch N(data B)/P(data A).
+    // Pair by common data in that case, even for externally supplied clocks.
+    using Arm=std::tuple<std::string,std::string,std::string>;
+    std::map<Arm,std::vector<Boundary>> switches;
+    for (const auto& [pin,data]:arms)
+        if (data[0].size()==1 && data[1].size()==1 && data[0]!=data[1])
+            switches[{pin.first,*data[0].begin(),*data[1].begin()}].push_back(pin);
+    std::set<Boundary> crossed_selects;
+    for (const auto& [arm,pins]:switches) {
+        const auto& [net,n,p]=arm;
+        if (switches.count({net,p,n})) crossed_selects.insert(pins.begin(),pins.end());
+    }
+    std::map<Boundary,std::array<std::vector<size_t>,2>> drivers;
+    for (const auto& [root,sides]:stage) for (int s:{0,1}) {
+        // A pure-D/S component containing both polarities already forms
+        // its own branch (e.g. data inverter plus transmission gate).
+        if (sides[1-s].occupied) continue;
+        for (const auto& net:sides[s].red) for (const auto& gate:sides[s].gates)
+            if (!crossed_selects.count({net,gate})) drivers[{net,gate}][s].push_back(root);
+    }
+    for (const auto& entry:drivers) {
+        const auto& sides=entry.second;
+        if (sides[0].empty() || sides[1].empty()) continue;
+        for (auto n:sides[0]) sets.join(n,sides[1].front());
+        for (auto p:sides[1]) sets.join(sides[0].front(),p);
     }
     DeviceGroups natural,result;
     std::map<size_t,size_t> groups;
