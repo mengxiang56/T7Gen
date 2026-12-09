@@ -251,8 +251,10 @@ bool Tracks::geometry_conflict(Node a,Node b,n7::NetRelation relation) const {
 }
 
 const std::vector<size_t>& Tracks::halo(Node n,n7::NetRelation relation) const {
+    // Published vectors are immutable and map insertion preserves their addresses.
     auto& cache=relation==n7::NetRelation::Same ? *same_net_halos : *halos;
-    auto [it,inserted]=cache.try_emplace(n);
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto [it,inserted]=cache.sites.try_emplace(n);
     if (inserted) {
         // M0 pads only cover the adjacent half-CPP columns on this track.
         const int dc=n.z==1 ? 1:20, dt=n.z==1 ? 0:36;

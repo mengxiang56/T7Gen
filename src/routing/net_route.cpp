@@ -39,7 +39,7 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
         if (tracks.expired()) return std::nullopt;
         auto [a,rank,cost]=queue.top(); queue.pop();
         if (!best_cost.empty() && cost!=best_cost[tracks.index(a)]) continue;
-        if (Tracks::has(tracks.blocked,tracks.index(a))) continue;
+        if (Tracks::has(tracks.blocked,tracks.index(a)) || Tracks::has(tracks.occupied,tracks.index(a))) continue;
         const bool reached=goal(a);
         // A z=0 leaf can only land at a source or a reached target.
         if (a.z==0 && (reached || parent[tracks.index(a)]==a) && !tracks.contacts.allows(a)) continue;
@@ -116,6 +116,10 @@ struct ContactRows::Rules {
     std::chrono::steady_clock::time_point deadline;
     bool rails_valid=true;
 };
+
+void ContactRows::detach_cache() {
+    if (rules) rules=std::make_shared<Rules>(*rules);
+}
 
 void ContactRows::initialize(const Placement& placement,int rows,std::chrono::steady_clock::time_point deadline) {
     rules=std::make_shared<Rules>();
@@ -241,13 +245,13 @@ void CutHistory::contest(const Tracks& grid,size_t owner,Node n) {
 void CutHistory::learn(const Tracks& grid,const CutWitness& conflict) {
     std::set<Node> sites;
     for (const auto& entry:conflict) sites.insert(entry.second);
-    for (Node site:sites) {
-        auto idx=grid.index(site);
-        unsigned n=++hits[idx];
-        // Logarithmic growth keeps a frequently congested mandatory
-        // landing usable. Every transition retains its hard spacing tests.
-        if ((n&(n-1))==0) {prices[idx]+=3;++updates;}
-    }
+    for (Node site:sites) hit(grid.index(site));
+}
+
+void CutHistory::hit(size_t index) {
+    if (journal) journal->push_back(index);
+    unsigned n=++hits[index];
+    if ((n&(n-1))==0) {prices[index]+=3;++updates;}
 }
 
 PairWindows::Action PairWindows::observe(size_t a,size_t b,Node n) {
@@ -289,8 +293,10 @@ std::optional<std::pair<int,Node>> cut_victim(const CutWitness& witness,size_t f
 // connecting two sets, retain both sets AND the completed metal as future
 // branch points. A diffusion or gate can acquire more than one contact
 // without an unnecessary metal wire.
-std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
-                                  const std::vector<std::size_t>& link_order,BranchCutCheck* check) {
+namespace {
+std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
+        const std::vector<size_t>& link_order,BranchCutCheck* check,std::optional<size_t> first,
+        std::optional<size_t>& retry_group) {
     struct Component {
         Access sites;
         std::set<Node> members;
@@ -319,11 +325,13 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
     std::set<Node> holes;
     if (tracks.physical_rows) own_cuts.emplace(tracks);
     CutRows prefix=check ? check->occupied : CutRows{};
-    for (auto link:link_order) {
+    const bool dynamic=own_cuts && job.contacts.size()>=2;
+    bool commit_failed=false;
+    auto connect=[&](size_t i,size_t j,size_t link) {
         if (check) {check->blockers.clear();check->failed_link=link;}
-        auto [i,j]=job.spanning_tree[link];
         auto src=parent[i],dst=parent[j];
-        if (groups[src].virtual_pin || (!groups[dst].virtual_pin && groups[src].sites.size()<groups[dst].sites.size()))
+        if (!dynamic && (groups[src].virtual_pin ||
+            (!groups[dst].virtual_pin && groups[src].sites.size()<groups[dst].sites.size())))
             std::swap(src,dst);
         auto& source=groups[src]; auto& target=groups[dst];
         const bool to_port=target.virtual_pin;
@@ -350,6 +358,17 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
                 for (auto n:exclusions[i]) Tracks::mark(trial.blocked,trial.index(n));
                 path=shortest(trial,source.sites,goal,estimate,in_use);
                 if (!path) continue;
+                // Coincident equivalent endpoints still need a printed M0 pad
+                // in the edge list used for occupancy and cut legalization.
+                if (path->size()==1 && path->front().z==0) {
+                    Node pad=path->front();pad.z=1;
+                    if (Tracks::has(trial.blocked,trial.index(pad)) || Tracks::has(trial.occupied,trial.index(pad))) {
+                        auto next=exclusions[i];next.insert(path->front());
+                        if (visited.insert(next).second) exclusions.push_back(std::move(next));
+                        path.reset();continue;
+                    }
+                    path->push_back(pad);
+                }
                 std::vector<Node> candidate_contacts;
                 for (auto n:*path) if (n.z==0 && !terminals.count(n)) {
                     auto collides=[&](Node prior){return !(prior==n) && tracks.geometry_conflict(prior,n,n7::NetRelation::Same);};
@@ -444,7 +463,7 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
             if (tracks.failures) tracks.failures->add(job.name,i,j,tracks.expired() ? "deadline" :
                 check && !check->blockers.empty() ? "row-cut-domain" :
                 observed_pair ? "same-branch-cut" : "no-path",observed_pair);
-            return std::nullopt;
+            return false;
         }
         if (to_port) {
             port=tracks.physical(path->back());
@@ -452,7 +471,13 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
         } else for (Node a:target.sites) source.add(a);
         for (auto it=path->rbegin();it!=path->rend();++it) source.add(*it);
         in_use.insert(path->begin(),path->end());
-        for (Node n:*path) if (n.z==0) terminals.insert(n);
+        for (Node n:*path) if (n.z==0) {
+            bool fresh=terminals.insert(n).second;
+            if (!fresh || !own_cuts) continue;
+            own_cuts->mark_keepout(own_cuts->blocked,n,n7::NetRelation::Same);
+            auto k=tracks.index(n);
+            own_cuts->blocked[k/64]&=~(std::uint64_t(1)<<(k%64));
+        }
         auto& branch=branches.emplace_back();
         branch.push_back(tracks.physical(path->front()));
         for (std::size_t k=1;k<path->size();++k) {
@@ -471,7 +496,8 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
                             }
                             tracks.failures->add(job.name,i,j,"blocked-commit",observed_pair);
                         }
-                        return std::nullopt;
+                        commit_failed=true;
+                        return false;
                     }
                     own_cuts->mark_keepout(own_cuts->blocked,via,n7::NetRelation::Same);
                     auto index=tracks.index(via);
@@ -483,10 +509,87 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
             branch.push_back(tracks.physical(b));
         }
         std::replace(parent.begin(),parent.end(),dst,src);
+        return true;
+    };
+    if (dynamic) {
+        auto legal=[&](Node n) {
+            auto k=tracks.index(n);
+            auto pad=tracks.index({n.col,n.track,1});
+            return !Tracks::has(own_cuts->blocked,k) && !Tracks::has(own_cuts->occupied,k) &&
+                   !Tracks::has(own_cuts->blocked,pad) && !Tracks::has(own_cuts->occupied,pad) &&
+                   own_cuts->contacts.allows(n);
+        };
+        auto count=[&](size_t group) {
+            return std::count_if(groups[group].sites.begin(),groups[group].sites.end(),legal);
+        };
+        size_t root=0;
+        auto fewest=count(root);
+        for (size_t i=1;i<job.contacts.size();++i) {
+            auto free=count(i);
+            if (free<fewest) {root=i;fewest=free;}
+        }
+        // An MST edge is only a seeded tie-breaker and diagnostic identifier.
+        // Every committed branch enlarges this same component, including the
+        // other legal landings on the newly reached diffusion or gate.
+        std::vector<size_t> rank(groups.size(),link_order.size()),links(groups.size());
+        for (size_t k=0;k<link_order.size();++k) {
+            auto [a,b]=job.spanning_tree[link_order[k]];
+            for (auto g:{a,b}) if (k<rank[g]) {rank[g]=k;links[g]=link_order[k];}
+        }
+        for (size_t step=1;step<job.contacts.size();++step) {
+            std::vector<std::tuple<size_t,int,size_t,size_t>> options;
+            for (size_t g=0;g<job.contacts.size();++g) if (parent[g]!=root) {
+                size_t free=0;
+                int nearest=std::numeric_limits<int>::max();
+                for (Node n:groups[g].sites) if (legal(n)) {
+                    ++free;
+                    for (Node a:groups[root].sites) nearest=std::min(nearest,distance(a,n));
+                }
+                options.emplace_back(free,nearest,rank[g],g);
+            }
+            std::sort(options.begin(),options.end());
+            if (first && step==1) {
+                auto it=std::find_if(options.begin(),options.end(),[&](const auto& choice){
+                    return std::get<3>(choice)==*first;
+                });
+                if (it!=options.end()) std::rotate(options.begin(),it,std::next(it));
+            }
+            bool joined=false;
+            for (const auto& option:options) {
+                if (tracks.expired()) return std::nullopt;
+                size_t g=std::get<3>(option);
+                if (connect(root,g,links[g])) {joined=true;break;}
+                if (commit_failed) return std::nullopt;
+            }
+            if (!joined) {
+                if (step>1) retry_group=std::get<3>(options.front());
+                return std::nullopt;
+            }
+        }
+        if (job.external && !connect(root,job.contacts.size(),links.back())) return std::nullopt;
+    } else for (auto link:link_order) {
+        auto [i,j]=job.spanning_tree[link];
+        if (!connect(i,j,link)) return std::nullopt;
     }
     NetRoute result{job.name,{},{},port,true,std::move(branches)};
     for (Node n:terminals) result.terminals.push_back(tracks.physical(n));
     for (auto [a,b]:edges) result.edges.emplace_back(tracks.physical(a),tracks.physical(b));
+    return result;
+}
+
+} // namespace
+
+std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
+                                  const std::vector<size_t>& links,BranchCutCheck* check) {
+    std::optional<size_t> retry;
+    auto result=route_tree(tracks,job,links,check,std::nullopt,retry);
+    if (!result && retry && !tracks.expired()) {
+        // A preceding branch can consume the only compatible contact or cut.
+        // Roll back the whole net and try the stranded group first.
+        auto blockers=check ? check->blockers:CutWitness{};
+        result=route_tree(tracks,job,links,check,retry,retry);
+        if (!result && check && check->blockers.empty()) check->blockers=std::move(blockers);
+    }
     return result;
 }
 

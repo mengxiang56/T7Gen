@@ -243,7 +243,9 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
     }
     return inputs;
 }
-std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared,WindowBudget* window) {
+std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared,WindowBudget* window,RouteEffort effort) {
+    if (!fallback && !cfg.negotiated_routing)
+        deadline=std::min(deadline,std::chrono::steady_clock::now()+route_budget(effort).wall);
     if (window) window->rows.clear();
     if (!prepared) {
         bool rejected=false;
@@ -337,7 +339,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
         RouteDiagnostics diagnostics;
         bool repair=cfg.sat_fallback && window && window->remaining>0;
         if (repair) grid.diagnostics=&diagnostics;
-        result=run_population(grid,jobs,seed,true,exhausted);
+        result=run_population(grid,jobs,seed,true,exhausted,effort);
         const auto missing=std::count_if(result.begin(),result.end(),[](const NetRoute& n){return !n.connected;});
         if (cfg.sat_fallback) {
             int short_stems=0;

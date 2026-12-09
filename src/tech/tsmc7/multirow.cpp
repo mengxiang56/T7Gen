@@ -15,6 +15,31 @@ namespace {
 using Clock=std::chrono::steady_clock;
 int row_y(int r,int local) {return r*height+(r%2 ? height-local:local);}
 
+// Charge only Deep routing time to the placement search's escalation budget.
+class DeepRouteBudget {
+    static constexpr unsigned max_trials=12;
+    using Device=std::tuple<int,int,bool,std::string,std::string,std::string>;
+    std::set<std::pair<int,std::vector<Device>>> placements;
+    Clock::duration remaining;
+public:
+    explicit DeepRouteBudget(int seconds)
+        :remaining(seconds ? std::chrono::milliseconds(400LL*seconds):max_trials*route_budget(RouteEffort::Deep).wall) {}
+    std::optional<Clock::time_point> begin(const Placement& p,int missing,bool access_failed,
+                                          Clock::time_point now,Clock::time_point deadline) {
+        if (placements.size()>=max_trials || remaining<=Clock::duration::zero() || now>=deadline ||
+            !(missing==1 || missing==2 || (missing==0 && access_failed))) return {};
+        std::vector<Device> devices;
+        for (auto band:{&p.n,&p.p}) for (const auto& d:*band) {
+            const auto& f=d.fet;
+            devices.emplace_back(d.row,d.x,f.pmos,d.flipped?f.drain:f.source,f.gate,d.flipped?f.source:f.drain);
+        }
+        std::sort(devices.begin(),devices.end());
+        if (!placements.emplace(p.width,std::move(devices)).second) return {};
+        return std::min({deadline,now+remaining,now+route_budget(RouteEffort::Deep).wall});
+    }
+    void charge(Clock::duration elapsed) {remaining-=elapsed;}
+};
+
 #ifndef MGEN_TEST_DRAW_DEVICES
 // Give the whole-cell router two access sites on either side of the devices.
 void reserve_access_sites(Placement& p,int rows) {
@@ -226,7 +251,6 @@ void draw_routing(RowGeometry& g,const Placement& p,const Config& cfg,const std:
     }
 }
 }
-#ifndef MGEN_TEST_DRAW_DEVICES
 namespace {
 // Audit the final physical rectangles, after any access legalization.
 bool separate_rails_ok(const RowGeometry& g,const Placement& placement,int rows,std::string& failure) {
@@ -296,6 +320,7 @@ bool legal_m1_stripes(const RowGeometry& g) {
 }
 }
 
+#ifndef MGEN_TEST_DRAW_DEVICES
 void generate_native_rows(const Cell& cell,const Config& cfg) {
     if (cfg.rows>(std::numeric_limits<int>::max()-height)/height)
         throw std::runtime_error("requested routing grid exceeds supported cell size");
@@ -318,8 +343,9 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     unsigned seed=1;
     if (auto env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
     unsigned trials=0;
+    DeepRouteBudget deep_budget(cfg.seconds);
     auto accept=[&](const Placement& p,const std::vector<NetRoute>& routes,const std::vector<CutPlan>* whole_cell_cuts,
-                    const std::string& id,unsigned route_seed,int cross,const std::set<int>& occupied,bool wrote) {
+                    const std::string& id,unsigned route_seed,int cross,const std::set<int>& occupied,bool wrote,bool* access_failed=nullptr) {
         int cell_width=width(p);
         RowGeometry g;
         const auto* cuts=whole_cell_cuts;
@@ -360,6 +386,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 std::cout<<"power rejected "<<id<<" "<<failure<<std::endl; return;
             }
             if (!pin_windows(geometry,cell,cell_width,cfg.rows,failure)) {
+                if (access_failed) *access_failed=true;
                 std::cout<<"access rejected "<<id<<" "<<failure<<std::endl;
                 return;
             }
@@ -410,9 +437,31 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         auto access=legalize_row_access(g,cell_width,cfg.rows,
                 cfg.seconds ? std::min(deadline,Clock::now()+std::chrono::seconds(3)) : deadline,route_seed);
         if (access) archive(*access,id+"-access");
-        if (!access)
+        if (!access) {
+            if (access_failed) *access_failed=true;
             std::cout<<"access rejected: no verified landing at this placement / rail choice"<<std::endl;
+        }
         return wrote;
+    };
+    auto try_deep=[&](const Placement& p,unsigned trial,unsigned variant,int missing,bool access_failed,
+                      int cross,const std::set<int>& occupied,std::shared_ptr<const RowRouteInputs> inputs) {
+        if (cfg.negotiated_routing) return false;
+        const auto begin=Clock::now();
+        auto until=deep_budget.begin(p,missing,access_failed,begin,deadline);
+        if (!until) return false;
+        window.rows.clear();
+        auto deep=route_whole(cell,p,cfg,seed+variant,*until,nullptr,nullptr,nullptr,
+                              std::move(inputs),nullptr,RouteEffort::Deep);
+        auto spent=Clock::now()-begin;
+        deep_budget.charge(spent);
+        double seconds=std::chrono::duration<double>(spent).count();
+        route_seconds+=seconds;
+        auto disconnected=std::count_if(deep.begin(),deep.end(),[](const auto& n){return !n.connected;});
+        std::cout<<"deep-route trial="<<trial<<" variant="<<variant<<" prior_missing="<<missing
+                 <<" seconds="<<seconds<<" jobs="<<deep.size()<<" disconnected="<<disconnected<<std::endl;
+        return !deep.empty() && !disconnected &&
+               accept(p,deep,nullptr,"deep-"+std::to_string(trial)+"-"+std::to_string(variant),
+                      seed+variant,cross,occupied,false);
     };
     struct Retry {
         Placement p;std::string key;
@@ -496,7 +545,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             } else if (checkpoint.restore(record,routes,exhausted)) {
                 std::cout<<"checkpoint-population-hit trial="<<trials<<" variant="<<variant<<std::endl;
             } else if (screen->second.inputs) {
-                routes=route_whole(cell,p,cfg,seed+variant,cfg.seconds ? std::min(deadline,Clock::now()+std::chrono::seconds(5)) : deadline,
+                routes=route_whole(cell,p,cfg,seed+variant,cfg.seconds ? std::min(deadline,Clock::now()+route_budget(RouteEffort::Screen).wall) : deadline,
                                    nullptr,cfg.sat_fallback?&exhausted:nullptr,nullptr,screen->second.inputs,&window);
                 checkpoint.save(record,trials,variant,cell_width/2,routes,exhausted);
             }
@@ -532,16 +581,19 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                      <<" jobs="<<routes.size()<<" disconnected="<<missing<<" missing=";
             for (const auto& route:routes) if (!route.connected) std::cout<<route.name<<',';
             std::cout<<std::endl;
+            bool access_failed=false;
             if (routes.empty() || missing) {
-                // Extended PO can change the terminal domains at the same columns.
                 if (cpo_rejected) remember(int(spans.size()));
                 else if (exhausted) remember(missing);
                 std::cout<<"route rejected jobs="<<routes.size()<<" disconnected="<<missing<<std::endl;
-                continue;
+            } else {
+                const std::string method=window.rows.empty()?"native-":"window-";
+                wrote=accept(p,routes,nullptr,method+std::to_string(trials)+"-"+std::to_string(variant),
+                             seed+variant,cross,occupied,wrote,&access_failed);
+                if (!wrote) remember(0);
             }
-            const std::string method=window.rows.empty()?"native-":"window-";
-            wrote=accept(p,routes,nullptr,method+std::to_string(trials)+"-"+std::to_string(variant),seed+variant,cross,occupied,wrote);
-            if (!wrote) remember(0);
+            if (!wrote && !routes.empty())
+                wrote=try_deep(p,trials,variant,missing,access_failed,cross,occupied,screen->second.inputs);
             if (wrote && !cfg.emit_route_alternatives) break;
         }
         return wrote;
@@ -564,15 +616,18 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 window.deadline=deadline;
                 auto prior_window=window.elapsed;
                 auto nets=route_whole(cell,item.p,cfg,seed+item.variant,
-                    cfg.seconds ? std::min(deadline,before+std::chrono::seconds(5)) : deadline,
+                    cfg.seconds ? std::min(deadline,before+route_budget(RouteEffort::Screen).wall) : deadline,
                     nullptr,nullptr,nullptr,{},&window);
                 double elapsed=std::chrono::duration<double>(Clock::now()-before).count();
                 route_seconds+=elapsed-std::chrono::duration<double>(window.elapsed-prior_window).count();
                 auto misses=std::count_if(nets.begin(),nets.end(),[](const auto& n){return !n.connected;});
                 std::cout<<"pode-population stops="<<stops<<" nets="<<nets.size()<<" missing="<<misses<<std::endl;
+                bool access_failed=false;
                 if (!nets.empty() && !misses && accept(item.p,nets,nullptr,
                     std::string(window.rows.empty()?"pode-":"window-pode-")+std::to_string(item.trial),
-                    seed+item.variant,item.cross,item.occupied,false)) return item.p;
+                    seed+item.variant,item.cross,item.occupied,false,&access_failed)) return item.p;
+                if (!nets.empty() && try_deep(item.p,item.trial,item.variant,misses,access_failed,
+                                              item.cross,item.occupied,{})) return item.p;
             }
             SatRoute result;auto before=Clock::now();
             auto routes=route_whole(cell,item.p,cfg,seed+item.variant,

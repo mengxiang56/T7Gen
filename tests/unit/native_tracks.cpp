@@ -14,6 +14,143 @@ using namespace stdgen;
 using namespace stdgen::routing_detail;
 using namespace stdgen::n7;
 void require(bool condition,const char* error) {if (!condition) throw std::runtime_error(error);}
+void check_dynamic_tree() {
+    Placement placement{{},{},22};
+    Tracks grid(last_column(placement),2,2);
+    grid.contacts.initialize(placement,2,grid.deadline);
+    // Isolate two M0 tracks. The distant diffusion is continuous and has
+    // a landing in each corridor. The nearest pair alone cannot connect.
+    for (int t=0;t<=grid.top;++t) for (int c=0;c<=grid.last;++c)
+        Tracks::mark(grid.blocked,grid.index({c,t,2}));
+    Job job{"tree",{{{2,2,0}},{{4,8,0}},{{18,2,0},{18,8,0}}},false,{}};
+    make_spanning_tree(job);
+    require(job.spanning_tree.front()==std::make_pair(size_t(0),size_t(1)),"obstacle cuts first MST edge");
+    for (const auto& group:job.contacts) for (Node n:group) Tracks::mark(grid.devices,grid.index(n));
+    auto pair=job;
+    pair.contacts.resize(2);
+    pair.spanning_tree.resize(1);
+    require(!route_job(grid,pair,{0}),"static first pair has no metal crossing");
+    CutRows rows(2);
+    unsigned intercepts=0;
+    BranchCutCheck check{rows,0,width(placement),intercepts,{},0,nullptr};
+    auto net=route_job(grid,job,{0,1},&check);
+    require(net && net->paths.size()==2 && net->terminals.size()==4 && net->pin.z==-1,
+            "dynamic tree must join both tracks through the equivalent landings");
+    require(net->paths.front().front().col==2 && net->paths.front().back().col==18 &&
+            net->paths.back().front().col==18 && net->paths.back().back().col==4,
+            "start at constrained group zero, then grow from the reached diffusion");
+    verify_negotiated_routes(grid,{*net});
+    record_cut_route(rows,*net,0);
+    require(row_witness(rows[0],0,width(placement)).empty(),"tree cut domains");
+    std::set<std::pair<Node,Node>> edges;
+    auto node=[](Point p){return Node{p.col,p.y/18,p.z};};
+    for (const auto& path:net->paths) for (size_t k=1;k<path.size();++k) {
+        Node a=node(path[k-1]),b=node(path[k]);
+        edges.emplace(std::min(a,b),std::max(a,b));
+    }
+    require(net->edges.size()==edges.size(),"each committed path segment has one edge");
+    for (const auto& [a,b]:net->edges) require(edges.count({node(a),node(b)}),"edge belongs to a branch");
+
+    Job trunk{"trunk",{{{2,4,0},{2,6,0},{2,8,0}},{{18,4,0}},{{8,4,0},{10,4,0}}},false,{}};
+    make_spanning_tree(trunk);
+    for (const auto& group:trunk.contacts) for (Node n:group) Tracks::mark(grid.devices,grid.index(n));
+    for (int t:{6,8}) Tracks::mark(grid.blocked,grid.index({2,t,0}));
+    auto tee=route_job(grid,trunk,{0,1},&check);
+    require(tee && tee->paths.size()==2 && tee->paths[0].front().col==2 && tee->paths[0].back().col==18,
+            "root choice counts live landings even when the raw group is larger");
+    require(tee->paths[1].size()==2 && tee->paths[1].front().z==1 && tee->paths[1].back().z==0,
+            "third terminal taps the interior of the committed M0 trunk");
+    verify_negotiated_routes(grid,{*tee});
+
+    Job overlap{"overlap",{{{2,4,0}},{{2,4,0}}},false,{}};
+    make_spanning_tree(overlap);
+    auto common=route_job(grid,overlap,{0},&check);
+    require(common && common->terminals.size()==1 && common->edges.size()==1 &&
+            common->edges.front().first.z==0 && common->edges.front().second.z==1,
+            "coincident group endpoints reserve both the contact and its pad");
+}
+
+std::string route_bytes(const std::vector<NetRoute>& routes) {
+    std::ostringstream out;
+    auto point=[&](Point p){out<<'('<<p.x<<','<<p.y<<','<<p.z<<','<<p.col<<')';};
+    for (const auto& n:routes) {
+        out<<n.name<<' '<<n.connected;point(n.pin);
+        for (Point t:n.terminals) point(t);
+        out<<'|';
+        for (const auto& [a,b]:n.edges) {point(a);point(b);}
+        for (const auto& path:n.paths) {out<<'/';for (Point p:path) point(p);}
+        out<<'\n';
+    }
+    return out.str();
+}
+
+void check_parallel_tiers() {
+    Placement p{{},{},8};
+    for (int r:{0,1}) for (int col:{0,6}) for (bool high:{false,true}) {
+        const char* rail=high ? "VDD":"VSS";
+        (high?p.p:p.n).push_back({{high?"p":"n",rail,col==0?"a":"b",rail,rail,high,2},col,false,r});
+    }
+    Cell cell{"fixture",{"a","b"},{}};
+    Config cfg{};cfg.rows=2;cfg.negotiated_routing=false;
+    const auto prior=std::getenv("STDGEN_ROUTE_THREADS");
+    const std::optional<std::string> saved=prior ? std::optional<std::string>(prior):std::nullopt;
+    auto run=[&](const char* threads,RouteEffort effort) {
+        setenv("STDGEN_ROUTE_THREADS",threads,1);
+        auto routes=route_whole(cell,p,cfg,1,Clock::now()+std::chrono::seconds(5),
+                                nullptr,nullptr,nullptr,{},nullptr,effort);
+        require(routes.size()==2 && routes[0].connected && routes[1].connected,"both GA pins routed");
+        Tracks grid(last_column(p),2);
+        verify_negotiated_routes(grid,routes);
+        RowGeometry g;
+        require(draw_devices(g,p,cfg,routes),"color, contact and cut acceptance");
+        for (const auto& endpoint:cpo_endpoints(g,p)) require(!endpoint.violated(),"CPO.R.7");
+        draw_routing(g,p,cfg,routes);
+        g=shape_pin_stems(g,width(p),2);
+        std::string reason;
+        require(pin_windows(g,cell,width(p),2,reason) && separate_rails_ok(g,p,2,reason) &&
+                legal_m1_stripes(g) && native_metal_edges_ok(g,width(p),2),"pin, rail and metal acceptance");
+        return route_bytes(routes);
+    };
+    auto first=run("4",RouteEffort::Screen);
+    require(first==run("4",RouteEffort::Screen) && first==run("1",RouteEffort::Screen),
+            "all route fields replay across slots and worker counts");
+    run("4",RouteEffort::Deep);
+    if (saved) setenv("STDGEN_ROUTE_THREADS",saved->c_str(),1);
+    else unsetenv("STDGEN_ROUTE_THREADS");
+
+    using namespace std::chrono;
+    auto now=Clock::now();
+    DeepRouteBudget budget(60);
+    require(!budget.begin(p,3,false,now,now+seconds(60)) && !budget.begin(p,0,false,now,now+seconds(60)),
+            "escalate only near misses or pin-access rejections");
+    require(budget.begin(p,0,true,now,now+seconds(60))==now+seconds(24),"40 percent deep cap");
+    p.plan_contacts=true;
+    require(!budget.begin(p,1,false,now,now+seconds(60)),"deduplicate placement across contact modes");
+    budget.charge(seconds(23));
+    p.width+=2;
+    require(budget.begin(p,2,false,now,now+seconds(60))==now+seconds(1),"charge actual deep time");
+    budget.charge(seconds(1));
+    p.width+=2;
+    require(!budget.begin(p,1,false,now,now+seconds(60)),"exhausted deep budget");
+    DeepRouteBudget unlimited(0);
+    for (int i=0;i<12;++i) {
+        ++p.width;
+        auto cap=i ? seconds(45):seconds(2);
+        require(unlimited.begin(p,1,false,now,now+(i ? seconds(90):cap))==now+cap,"deep deadline cap");
+    }
+    ++p.width;
+    require(!unlimited.begin(p,1,false,now,now+seconds(90)),"maximum deep escalations");
+    Tracks blocked(10,2);
+    Job impossible{"open",{{{0,2,0}},{{6,2,0}}},false,{}};
+    make_spanning_tree(impossible);
+    Tracks::mark(blocked.blocked,blocked.index({0,2,0}));
+    blocked.deadline=Clock::now()+milliseconds(20);
+    bool exhausted=false;
+    auto partial=run_population(blocked,{impossible},1,true,&exhausted,RouteEffort::Deep);
+    require(partial.size()==1 && !partial.front().connected && !exhausted &&
+            Clock::now()<blocked.deadline+seconds(1),"deadline interrupts a deep search cleanly");
+}
+
 void check_population_contact_coloring() {
     Placement p{{},{},2};
     p.plan_contacts=true;
@@ -911,4 +1048,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

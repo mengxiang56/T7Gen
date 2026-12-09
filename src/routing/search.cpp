@@ -2,6 +2,11 @@
 #include "tech/tsmc7/access.hpp"
 #include <algorithm>
 #include <cmath>
+#include <atomic>
+#include <charconv>
+#include <future>
+#include <string_view>
+#include <thread>
 #include <cstdlib>
 #include <iostream>
 #include <iterator>
@@ -159,6 +164,7 @@ namespace {
 // Spatial chromosomes keep one complete route per connected net. A zero gene
 // denotes a failed or ripped-up route. The pool shares identical geometries.
 struct RoutedNet {
+    size_t net;
     NetRoute route;
     Tracks::Bits keepout;
     Tracks::Bits occupied;
@@ -178,9 +184,45 @@ struct Region {
     }
 };
 
-class Population {
+unsigned route_threads(size_t slots) {
+    unsigned count=std::min(4u,std::max(1u,std::thread::hardware_concurrency()));
+    if (const char* env=std::getenv("STDGEN_ROUTE_THREADS")) {
+        std::string_view value(env);
+        auto parsed=std::from_chars(value.begin(),value.end(),count);
+        if (parsed.ec!=std::errc{} || parsed.ptr!=value.end() || !count)
+            throw std::invalid_argument("STDGEN_ROUTE_THREADS must be a positive integer");
+    }
+    return std::min<size_t>(count,slots);
+}
+
+struct SlotStats {
+    unsigned joint_calls=0,joint_commits=0,joint_trials=0,held_swaps=0;
+    unsigned targeted_rips=0,cut_intercepts=0,cut_rips=0,tree_retries=0;
+    std::map<std::tuple<size_t,size_t,Node>,unsigned> cut_hotspots;
+    void merge(const SlotStats& s) {
+        joint_calls+=s.joint_calls;joint_commits+=s.joint_commits;joint_trials+=s.joint_trials;
+        held_swaps+=s.held_swaps;targeted_rips+=s.targeted_rips;cut_intercepts+=s.cut_intercepts;
+        cut_rips+=s.cut_rips;tree_retries+=s.tree_retries;
+        for (const auto& [key,count]:s.cut_hotspots) cut_hotspots[key]+=count;
+    }
+};
+struct Slot {
+    Candidate member;
+    std::vector<RoutedNet> additions;
+    std::vector<size_t> hits;
+    std::vector<std::tuple<size_t,size_t,Node>> contests;
+    SlotStats stats;
+    BranchFailures failures;
+    RouteDiagnostics diagnostics;
+    bool complete=false;
+};
+
+class Population : private SlotStats {
     Tracks grid;
-    const std::vector<Job> jobs;
+    const std::vector<Job>& jobs;
+    const Population* snapshot=nullptr;
+    Slot* slot_result=nullptr;
+    unsigned long master_seed;
     std::minstd_rand0 rng;
     // The native worker creates a fresh minstd_rand0 for each net-order and
     // MST shuffle. Generate their seeds from a repeatable stream instead of
@@ -194,7 +236,6 @@ class Population {
     CutRows compulsory;
     CutHistory cut_history;
     PairWindows pair_windows;
-    unsigned joint_calls=0,joint_commits=0,joint_trials=0,held_swaps=0;
     std::vector<Tracks::Bits> compulsory_keepouts;
     // Many of a thousand candidates encounter precisely the same occupancy,
     // especially on NAND2. Cache both successes and failures of the inner search.
@@ -203,28 +244,46 @@ class Population {
     std::vector<std::map<Signature,std::size_t>> interned;
     std::vector<std::size_t> net_ids;
 
+    size_t inherited() const {return snapshot ? snapshot->pool.size():0;}
+    const RoutedNet& entry(size_t id) const {
+        if (id<=inherited()) return snapshot->pool[id-1];
+        return pool[id-inherited()-1];
+    }
     int roll(int inclusive_max) {
         return std::uniform_int_distribution<int>(0,inclusive_max)(rng);
     }
     double uniform() { return std::generate_canonical<double,53>(rng); }
     void occupy(Tracks& tracks,std::size_t id) const {
-        tracks.reserve(pool[id-1].occupied,pool[id-1].keepout);
-        tracks.contacts.record(pool[id-1].route);
+        tracks.reserve(entry(id).occupied,entry(id).keepout);
+        tracks.contacts.record(entry(id).route);
     }
-    std::size_t store(std::size_t net,NetRoute route) {
+    std::pair<size_t,bool> intern(size_t net,const NetRoute& route) {
         Signature signature;
         signature.push_back({route.pin.col,route.pin.y,route.pin.z,-1,-1,-1});
         for (auto pt:route.terminals) signature.push_back({pt.col,pt.y,pt.z,-2,-2,-2});
         for (const auto& branch:route.paths) {
             signature.push_back({-1,-1,-1,-1,-1,-1});
+            if (!branch.empty()) {
+                const auto& first=branch.front();
+                signature.push_back({first.col,first.y,first.z,-3,-3,-3});
+            }
             for (std::size_t k=1;k<branch.size();++k) {
                 const auto& a=branch[k-1]; const auto& b=branch[k];
                 signature.push_back({a.col,a.y,a.z,b.col,b.y,b.z});
             }
         }
-        auto [it,inserted]=interned[net].try_emplace(std::move(signature),pool.size()+1);
-        if (!inserted) return it->second;
-        RoutedNet entry{std::move(route),Tracks::Bits(grid.blocked.size()),Tracks::Bits(grid.blocked.size()),0};
+        if (snapshot) {
+            const auto& known=snapshot->interned[net];
+            auto found=known.find(signature);
+            if (found!=known.end()) return {found->second,false};
+        }
+        auto [it,inserted]=interned[net].try_emplace(std::move(signature),inherited()+pool.size()+1);
+        return {it->second,inserted};
+    }
+    size_t store(size_t net,NetRoute route) {
+        auto [id,inserted]=intern(net,route);
+        if (!inserted) return id;
+        RoutedNet entry{net,std::move(route),Tracks::Bits(grid.blocked.size()),Tracks::Bits(grid.blocked.size()),0};
         auto add_vertex=[&](Node n) {
             if (grid.physical_rows || (n.z!=2 && n.z!=4)) {
                 Tracks::mark(entry.occupied,grid.index(n));
@@ -238,10 +297,8 @@ class Population {
             else if (a.z==0 || a.z==1 || a.z==3) entry.wire_cost+=5;
         }
         pool.push_back(std::move(entry));
-        return it->second;
+        return id;
     }
-    unsigned targeted_rips=0,cut_intercepts=0,cut_rips=0,tree_retries=0;
-    std::map<std::tuple<size_t,size_t,Node>,unsigned> cut_hotspots;
     size_t landing(Node a) const { return grid.index({a.col,a.track,1}); }
 
     // A contact is lost even if a foreign M0 pad only shadows it. Charge
@@ -288,10 +345,10 @@ class Population {
             rows=compulsory;
             for (size_t i:net_ids) if (auto id=member.genes[i]) {
                 occupy(tracks,id);
-                record_cut_route(rows,pool[id-1].route,i);
+                record_cut_route(rows,entry(id).route,i);
             }
         };
-        for (size_t i:net_ids) if (auto id=member.genes[i]) record_cut_route(rows,pool[id-1].route,i);
+        for (size_t i:net_ids) if (auto id=member.genes[i]) record_cut_route(rows,entry(id).route,i);
         std::map<size_t,Node> avoid;
         std::set<size_t> repaired;
         // A failed repair must not discard the previous complete owner.
@@ -359,7 +416,7 @@ class Population {
             member.genes[net]=id;
             if (id) {
                 occupy(tracks,id);
-                record_cut_route(rows,pool[id-1].route,net);
+                record_cut_route(rows,entry(id).route,net);
             } else if (!repaired.count(net) && !tracks.expired()) {
                 // Reopen the conflict site, let the failed net choose its route
                 // first, then retry the displaced owner away from its old site.
@@ -367,6 +424,7 @@ class Population {
                 while (auto victim=cut_victim(blockers,net,member.genes,excluded,jobs)) {
                     auto [owner,node]=*victim;
                     excluded.insert(owner);
+                    if (slot_result) slot_result->contests.emplace_back(net,owner,node);
                     auto action=pair_windows.observe(net,owner,node);
                     cut_history.contest(grid,owner,node);
                     if (action==PairWindows::Action::Hold) {++held_swaps;continue;}
@@ -408,11 +466,11 @@ class Population {
         std::size_t connected=0;
         for (auto id:member.genes) if (id) {
             ++connected;
-            cost+=pool[id-1].wire_cost;
+            cost+=entry(id).wire_cost;
         }
         if (!grid.physical_rows) {
             std::vector<const NetRoute*> owners;
-            for (auto id : member.genes) if (id) owners.push_back(&pool[id-1].route);
+            for (auto id : member.genes) if (id) owners.push_back(&entry(id).route);
             const auto plan=n7::plan_cuts(owners,n7::x(grid.last)+n7::pitch,grid.stagger);
             cost+=1000LL*plan.violations+plan.cuts.size();
             if (grid.plan_contacts) {
@@ -423,7 +481,7 @@ class Population {
         int landing_errors=0;
         if (grid.devices_layout && connected==jobs.size()) {
             std::vector<NetRoute> routes;
-            for (auto id:member.genes) routes.push_back(pool[id-1].route);
+            for (auto id:member.genes) routes.push_back(entry(id).route);
             for (int r=0;r<grid.physical_rows;++r) {
                 auto row=n7::row_view(*grid.devices_layout,r);
                 auto nets=n7::device_access(routes,r);
@@ -454,7 +512,7 @@ class Population {
                 if (member.genes[a]) std::swap(a,b);
                 if (member.genes[a] || !member.genes[b]) continue;
                 for (auto w:group) if (w.visits>=2 &&
-                    Tracks::has(pool[member.genes[b]-1].occupied,grid.index(w.center)))
+                    Tracks::has(entry(member.genes[b]).occupied,grid.index(w.center)))
                     windows.emplace_back(w.visits,a,b,w.center);
             }
             for (size_t a:net_ids) if (!member.genes[a]) for (const auto& terminals:jobs[a].contacts) {
@@ -464,7 +522,7 @@ class Population {
                     auto k=landing(n);
                     bool open=true;
                     for (size_t b:net_ids) if (member.genes[b]) {
-                        const auto& line=pool[member.genes[b]-1];
+                        const auto& line=entry(member.genes[b]);
                         if (!Tracks::has(line.keepout,k)) continue;
                         open=false;
                         for (int c=std::max(0,n.col-1);c<=std::min(grid.last,n.col+1);++c) {
@@ -482,12 +540,12 @@ class Population {
             for (auto [count,a,b,site]:windows) {
                 (void)count;
                 if (grid.expired()) break;
-                if (member.genes[a] || !Tracks::has(pool[member.genes[b]-1].occupied,grid.index(site))) continue;
+                if (member.genes[a] || !Tracks::has(entry(member.genes[b]).occupied,grid.index(site))) continue;
                 auto tracks=grid;
                 CutRows rows=compulsory;
                 for (auto net:net_ids) if (net!=b && member.genes[net]) {
                     occupy(tracks,member.genes[net]);
-                    record_cut_route(rows,pool[member.genes[net]-1].route,net);
+                    record_cut_route(rows,entry(member.genes[net]).route,net);
                 }
                 ++joint_calls;
                 auto result=joint_cut_routes(tracks,rows,{&jobs[a],&jobs[b]},{a,b},
@@ -518,7 +576,7 @@ class Population {
             for (auto i:net_ids) {
                 auto id=parent.genes[i];
                 if (!id || result.genes[i]) continue;
-                const auto& net=pool[id-1];
+                const auto& net=entry(id);
                 if (region.hits(net.route)) continue;
                 bool conflict=false;
                 for (std::size_t k=0;k<net.occupied.size();++k)
@@ -557,7 +615,7 @@ class Population {
                     for (Node a:group) {
                         std::vector<size_t> owners;
                         for (size_t other:net_ids) if (auto id=member.genes[other])
-                            if (Tracks::has(pool[id-1].keepout,landing(a))) owners.push_back(other);
+                            if (Tracks::has(entry(id).keepout,landing(a))) owners.push_back(other);
                         if (owners.empty()) {cheapest.clear();break;}
                         if (cheapest.empty() || owners.size()<cheapest.size()) cheapest=std::move(owners);
                     }
@@ -577,12 +635,90 @@ class Population {
         int c=roll(grid.top+1)*18, d=roll(grid.top+1)*18;
         Region cut{std::min(a,b),std::min(c,d),std::max(a,b),std::max(c,d)};
         for (auto& id:member.genes)
-            if (id && cut.hits(pool[id-1].route)) id=0;
+            if (id && cut.hits(entry(id).route)) id=0;
         reroute(member);
     }
+    Population(const Population& parent,Slot& output,unsigned generation,unsigned k)
+        :grid(parent.grid),jobs(parent.jobs),snapshot(&parent),slot_result(&output),master_seed(parent.master_seed),
+         compulsory(parent.compulsory),cut_history(parent.cut_history),pair_windows(parent.pair_windows),
+         compulsory_keepouts(parent.compulsory_keepouts),interned(jobs.size()),net_ids(parent.net_ids) {
+        std::seed_seq seed{uint32_t(master_seed),uint32_t(uint64_t(master_seed)>>32),generation,k};
+        rng.seed(seed);
+        worker_seeds.seed(seed);
+        grid.contacts.detach_cache();
+        if (grid.physical_rows) grid.cut_prices=&cut_history.prices;
+        cut_history.journal=&output.hits;
+        if (grid.diagnostics) grid.diagnostics=&output.diagnostics;
+        if (grid.failures) grid.failures=&output.failures;
+    }
+
+    void merge_observations(const Slot& slot) {
+        SlotStats::merge(slot.stats);
+        for (size_t k:slot.hits) cut_history.hit(k);
+        for (auto [a,b,n]:slot.contests) {
+            pair_windows.observe(a,b,n);
+            cut_history.contest(grid,b,n);
+        }
+        if (grid.failures) for (const auto& [key,value]:slot.failures.edges) {
+            auto& sample=grid.failures->edges[key];
+            if (!sample.count) sample.cuts=value.cuts;
+            sample.count+=value.count;
+        }
+        if (grid.diagnostics) for (const auto& [name,f]:slot.diagnostics.nets) {
+            auto& target=grid.diagnostics->nets[name];
+            target.left=std::min(target.left,f.left); target.right=std::max(target.right,f.right);
+            target.first_row=std::min(target.first_row,f.first_row); target.last_row=std::max(target.last_row,f.last_row);
+            target.blockers.insert(f.blockers.begin(),f.blockers.end());
+            target.cut_rows.insert(f.cut_rows.begin(),f.cut_rows.end());
+        }
+    }
+
+    // Both one-worker and parallel evaluations read exactly the same generation.
+    // Local gene IDs above the snapshot size are translated only after all joins.
+    template<class Build>
+    std::vector<Candidate> evaluate(unsigned generation,size_t size,unsigned threads,Build build) {
+        std::vector<Slot> slots(size);
+        std::atomic<size_t> next{0};
+        auto work=[&] {
+            for (;;) {
+                size_t k=next.fetch_add(1,std::memory_order_relaxed);
+                if (k>=size || grid.expired()) return;
+                auto& out=slots[k];
+                Population worker(*this,out,generation,k);
+                out.member=build(worker);
+                out.complete=!grid.expired();
+                out.additions=std::move(worker.pool);
+                out.stats=std::move(static_cast<SlotStats&>(worker));
+            }
+        };
+        std::vector<std::future<void>> workers;
+        for (unsigned i=1;i<threads;++i) workers.push_back(std::async(std::launch::async,work));
+        work();
+        for (auto& task:workers) task.get();
+        // Never use a half-routed offspring. If initialization times out,
+        // retain the first completed seed candidate as the baseline.
+        bool complete=std::all_of(slots.begin(),slots.end(),[](const Slot& s){return s.complete;});
+        if (!complete && generation) return {};
+        const size_t base=pool.size();
+        std::vector<Candidate> result;
+        for (auto& slot:slots) {
+            if (!slot.complete) break;
+            merge_observations(slot);
+            std::vector<size_t> ids;
+            for (auto& route:slot.additions) {
+                auto [id,inserted]=intern(route.net,route.route);
+                if (inserted) pool.push_back(std::move(route));
+                ids.push_back(id);
+            }
+            for (auto& id:slot.member.genes) if (id>base) id=ids.at(id-base-1);
+            result.push_back(std::move(slot.member));
+            if (!complete) break;
+        }
+        return result;
+    }
 public:
-    Population(Tracks tracks,std::vector<Job> requested,unsigned long seed)
-        : grid(std::move(tracks)),jobs(std::move(requested)),rng(seed),worker_seeds(seed),
+    Population(Tracks tracks,const std::vector<Job>& requested,unsigned long seed)
+        : grid(std::move(tracks)),jobs(requested),master_seed(seed),rng(seed),worker_seeds(seed),
           cut_history(grid.physical_rows ? grid.node_count():0),
           interned(jobs.size()),net_ids(jobs.size()) {
         for (const auto& job:jobs) for (const auto& group:job.contacts) for (Node a:group)
@@ -607,40 +743,43 @@ public:
             }
         }
     }
-    std::vector<NetRoute> run(bool probe,bool* exhausted=nullptr) {
+    std::vector<NetRoute> run(bool probe,bool* exhausted,n7::RouteEffort effort) {
         if (jobs.empty()) return {};
-        // Serial population evaluation makes a seed repeatable.
-        const std::size_t population_size=grid.physical_rows ? 16 : probe ? 48 : 1000;
-        const int max_generations=grid.physical_rows ? 12 : probe ? 1 : 5000;
-        std::vector<Candidate> population(population_size,
-                                         Candidate{std::vector<std::size_t>(jobs.size())});
-        for (auto& member:population) reroute(member);
+        const bool deep=effort==n7::RouteEffort::Deep;
+        const auto budget=n7::route_budget(effort);
+        const size_t population_size=grid.physical_rows ? budget.population : probe ? 48:1000;
+        const int max_generations=grid.physical_rows ? budget.generations : probe ? 1:5000;
+        unsigned threads=route_threads(population_size);
+        auto population=evaluate(0,population_size,threads,[&](Population& worker) {
+            Candidate member{std::vector<size_t>(jobs.size())};
+            worker.reroute(member);
+            return member;
+        });
+        if (population.empty()) population.push_back({std::vector<size_t>(jobs.size())});
         double mutation_probability=0.1;
         for (int generation=1;generation<=max_generations && !grid.expired();++generation) {
             if (!probe) std::cout<<"Generation "<<generation<<'\n';
             std::vector<double> cumulative;
             double sum=0;
             for (const auto& member:population) cumulative.push_back(sum+=member.fitness);
-            auto select=[&]() -> const Candidate& {
-                auto it=std::lower_bound(cumulative.begin(),cumulative.end(),uniform()*sum);
-                return population[static_cast<std::size_t>(it-cumulative.begin())];
-            };
-            std::vector<Candidate> offspring;
-            offspring.reserve(population_size);
-            while (offspring.size()<population_size) {
+            auto offspring=evaluate(generation,population_size,threads,[&](Population& worker) {
+                auto select=[&]() -> const Candidate& {
+                    auto it=std::lower_bound(cumulative.begin(),cumulative.end(),worker.uniform()*sum);
+                    return population[static_cast<size_t>(it-cumulative.begin())];
+                };
                 const auto& p=select();
                 const auto& q=select();
                 Region lo{0,0,grid.last+1,18*(grid.top+1)},hi=lo;
-                if (roll(1)) lo.x1=hi.x0=roll(grid.last+1);
-                else lo.y1=hi.y0=roll(grid.top+1)*18;
-                auto a=child(p,lo,q,hi);
-                auto b=child(q,hi,p,lo);
-                mutate(a,mutation_probability); mutate(b,mutation_probability);
-                offspring.push_back(std::move(a)); offspring.push_back(std::move(b));
-            }
+                if (worker.roll(1)) lo.x1=hi.x0=worker.roll(grid.last+1);
+                else lo.y1=hi.y0=worker.roll(grid.top+1)*18;
+                auto member=worker.child(p,lo,q,hi);
+                worker.mutate(member,mutation_probability);
+                return member;
+            });
+            if (offspring.empty()) break;
             population.insert(population.end(),std::make_move_iterator(offspring.begin()),
                               std::make_move_iterator(offspring.end()));
-            std::sort(population.begin(),population.end(),
+            std::stable_sort(population.begin(),population.end(),
                              [](const Candidate& a,const Candidate& b){return a.fitness>b.fitness;});
             population.resize(population_size);
             double average=0;
@@ -649,7 +788,7 @@ public:
             const double best=population.front().fitness;
             if (!probe) std::cout<<"Best fitness: "<<best<<", Average fitness: "<<average<<'\n';
             if (exhausted && generation==max_generations) *exhausted=true;
-            if ((!exhausted || std::all_of(population.front().genes.begin(),population.front().genes.end(),
+            if (((!exhausted && !deep) || std::all_of(population.front().genes.begin(),population.front().genes.end(),
                                           [](auto id){return id!=0;})) &&
                 (best>=2 || std::abs(best-average)<1e-6)) break;
             mutation_probability=std::pow(10.0,2*(average/best-1));
@@ -687,7 +826,7 @@ public:
                     for (Node a:group) {
                         bool blocked=false;
                         for (size_t other:net_ids) if (other!=net && best.genes[other])
-                            blocked|=Tracks::has(pool[best.genes[other]-1].keepout,landing(a));
+                            blocked|=Tracks::has(entry(best.genes[other]).keepout,landing(a));
                         if (!blocked) {open=true;break;}
                     }
                     sealed+=!open;
@@ -699,7 +838,7 @@ public:
         std::vector<NetRoute> result;
         for (auto i:net_ids) {
             const auto id=population.front().genes[i];
-            if (id) result.push_back(pool[id-1].route);
+            if (id) result.push_back(entry(id).route);
             else {
                 result.push_back({jobs[i].name,{},{},{0,0,-1},false});
                 if (grid.diagnostics) {
@@ -707,7 +846,7 @@ public:
                     for (const auto& group:jobs[i].contacts) for (Node n:group) {
                         f.include(n);
                         for (size_t other:net_ids) if (auto gene=population.front().genes[other])
-                            if (Tracks::has(pool[gene-1].keepout,landing(n))) f.blockers.insert(other);
+                            if (Tracks::has(entry(gene).keepout,landing(n))) f.blockers.insert(other);
                     }
                 }
             }
@@ -738,9 +877,9 @@ public:
 } // namespace
 
 std::vector<NetRoute> run_population(Tracks grid, std::vector<Job> jobs, unsigned long seed,
-                                     bool probe, bool* exhausted) {
-    Population population(std::move(grid),std::move(jobs),seed);
-    return population.run(probe,exhausted);
+                                     bool probe, bool* exhausted,n7::RouteEffort effort) {
+    Population population(std::move(grid),jobs,seed);
+    return population.run(probe,exhausted,effort);
 }
 
 std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,bool probe,unsigned variant,const std::vector<Job>* assigned) {

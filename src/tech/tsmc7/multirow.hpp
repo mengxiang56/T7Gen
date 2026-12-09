@@ -25,8 +25,18 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry&,int width,int 
 struct SatRoute;
 struct WindowBudget;
 struct RowRouteInputs;
+enum class RouteEffort { Screen, Deep };
+struct RouteBudget {
+    size_t population;
+    int generations;
+    std::chrono::seconds wall;
+};
+constexpr RouteBudget route_budget(RouteEffort effort) {
+    return effort==RouteEffort::Deep ? RouteBudget{48,64,std::chrono::seconds(45)}
+                                    : RouteBudget{16,12,std::chrono::seconds(5)};
+}
 std::shared_ptr<const RowRouteInputs> prepare_row_route(const Cell&,const Placement&,const Config&,bool& cpo_rejected);
-std::vector<NetRoute> route_whole(const Cell&,const Placement&,const Config&,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback=nullptr,bool* exhausted=nullptr,bool* cpo_rejected=nullptr,std::shared_ptr<const RowRouteInputs> prepared={},WindowBudget* window=nullptr);
+std::vector<NetRoute> route_whole(const Cell&,const Placement&,const Config&,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback=nullptr,bool* exhausted=nullptr,bool* cpo_rejected=nullptr,std::shared_ptr<const RowRouteInputs> prepared={},WindowBudget* window=nullptr,RouteEffort effort=RouteEffort::Screen);
 void generate_native_rows(const Cell&,const Config&);
 void write_rows(const std::filesystem::path&,const Cell&,const RowGeometry&);
 

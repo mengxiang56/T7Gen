@@ -9,6 +9,7 @@
 #include <map>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <set>
@@ -89,6 +90,7 @@ class ContactRows {
     void record(Node);
 public:
     void initialize(const Placement&,int rows,std::chrono::steady_clock::time_point deadline);
+    void detach_cache(); // private color memo and preferred assignment for one GA slot
     bool allows(Node landing) const;
     bool add(Node landing);  // leave the row unchanged on failure
     void record(const NetRoute&); // replay an already checked tree
@@ -101,7 +103,10 @@ public:
     int physical_rows,levels;
     std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::time_point::max();
     bool expired() const {return physical_rows && std::chrono::steady_clock::now()>=deadline;}
-    using HaloCache=std::map<Node,std::vector<std::size_t>>;
+    struct HaloCache {
+        std::mutex mutex;
+        std::map<Node,std::vector<size_t>> sites;
+    };
     std::shared_ptr<HaloCache> halos=std::make_shared<HaloCache>();
     std::shared_ptr<HaloCache> same_net_halos=std::make_shared<HaloCache>();
     const std::vector<int>* landing_cost=nullptr;
@@ -150,6 +155,8 @@ struct CutHistory {
     std::map<size_t,std::vector<int>> owner_cost;
     const std::vector<int>* for_owner(size_t net) const;
     void contest(const Tracks& grid,size_t owner,Node n);
+    std::vector<size_t>* journal=nullptr;
+    void hit(size_t index);
     unsigned updates=0;
     explicit CutHistory(size_t count):prices(count),hits(count) {}
     void learn(const Tracks& grid,const CutWitness& conflict);
@@ -214,7 +221,7 @@ void verify_negotiated_routes(const Tracks& grid,const std::vector<NetRoute>& re
 std::vector<NetRoute> pathfinder(Tracks grid,const std::vector<Job>& jobs,unsigned seed);
 
 std::vector<NetRoute> run_population(Tracks grid, std::vector<Job> jobs, unsigned long seed,
-                                     bool probe, bool* exhausted=nullptr);
+                                     bool probe, bool* exhausted=nullptr, n7::RouteEffort effort=n7::RouteEffort::Screen);
 std::vector<NetRoute> search_routes(const Cell& cell, const Placement& placement, bool probe,
                                      unsigned variant=0, const std::vector<Job>* assigned=nullptr);
 
