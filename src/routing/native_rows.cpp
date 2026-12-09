@@ -15,6 +15,7 @@ namespace stdgen::routing_detail {
 n7::SatGrid sat_grid(Tracks& grid,const std::vector<Job>& jobs,const Placement& p) {
     n7::SatGrid out{};
     out.rows=grid.physical_rows;out.width=n7::width(p);out.last_column=grid.last;out.plan_contacts=p.plan_contacts;
+    for (int r=0;r<out.rows;++r) out.contact_rows.emplace_back(n7::row_view(p,r));
     std::set<Node> seen;
     std::vector<Node> pending;
     for (const Job& job:jobs) {

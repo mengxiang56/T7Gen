@@ -209,10 +209,12 @@ class Population {
     double uniform() { return std::generate_canonical<double,53>(rng); }
     void occupy(Tracks& tracks,std::size_t id) const {
         tracks.reserve(pool[id-1].occupied,pool[id-1].keepout);
+        tracks.contacts.record(pool[id-1].route);
     }
     std::size_t store(std::size_t net,NetRoute route) {
         Signature signature;
         signature.push_back({route.pin.col,route.pin.y,route.pin.z,-1,-1,-1});
+        for (auto pt:route.terminals) signature.push_back({pt.col,pt.y,pt.z,-2,-2,-2});
         for (const auto& branch:route.paths) {
             signature.push_back({-1,-1,-1,-1,-1,-1});
             for (std::size_t k=1;k<branch.size();++k) {
@@ -522,6 +524,10 @@ class Population {
                 for (std::size_t k=0;k<net.occupied.size();++k)
                     if (net.occupied[k]&reserved.blocked[k]) {conflict=true;break;}
                 if (conflict) continue;
+                auto contacts=reserved.contacts;
+                for (const auto& pt:net.route.terminals)
+                    if (!contacts.add({pt.col,pt.y/18,0})) {conflict=true;break;}
+                if (conflict) continue;
                 if (!rows.empty()) {
                     auto proposed=rows;
                     record_cut_route(proposed,net.route,i);
@@ -530,7 +536,9 @@ class Population {
                     if (conflict) {++cut_intercepts;continue;}
                     rows=std::move(proposed);
                 }
-                result.genes[i]=id; occupy(reserved,id);
+                result.genes[i]=id;
+                reserved.contacts=std::move(contacts);
+                reserved.reserve(net.occupied,net.keepout);
             }
         }
         reroute(result);
@@ -582,6 +590,7 @@ public:
         std::iota(net_ids.begin(),net_ids.end(),0);
         compulsory.resize(grid.physical_rows);
         if (grid.physical_rows) {
+            if (grid.devices_layout) grid.contacts.initialize(*grid.devices_layout,grid.physical_rows,grid.deadline);
             grid.cut_prices=&cut_history.prices;
             // A one-site physical terminal must own its M0 pad in every
             // completed tree. Include it before a different net takes a cut

@@ -25,13 +25,98 @@ struct Scratch {
 };
 void check(bool ok,const char* reason) { if (!ok) throw std::runtime_error(reason); }
 
+// Keep geometry in native half-nm units, using vg_edge for every graph.
+// Vertex i in the reflected copy has the same family as i in the cell,
+// but the two vertices may take independent masks in the joined layout.
+struct ColorVertex {GateVia via; int id;};
+// Maximum vg_edge projection/corner reach plus two rail half-widths.
+constexpr int color_reach=218+2*20;
+using ColorEdges=std::set<std::pair<int,int>>;
+ColorEdges color_edges(std::vector<ColorVertex> holes) {
+    std::sort(holes.begin(),holes.end(),[](auto a,auto b){return a.via.cx<b.via.cx;});
+    ColorEdges edges;
+    for (size_t i=0;i<holes.size();++i) for (size_t j=i+1;j<holes.size();++j) {
+        const auto a=holes[i],b=holes[j];
+        if (b.via.cx-a.via.cx>=color_reach) break;
+        if (vg_edge(a.via,b.via)) edges.insert(std::minmax(a.id,b.id));
+    }
+    return edges;
+}
+
+Json color_graph(const GateContext& ctx,const std::vector<std::pair<int,GateVia>>& sites) {
+    std::vector<ColorVertex> base;
+    std::vector<int> owners;
+    for (auto [id,via]:sites) {
+        base.push_back({via,int(base.size())});
+        owners.push_back(id);
+    }
+    for (auto rail:ctx.rails) {
+        base.push_back({rail,int(base.size())});
+        owners.push_back(-1);
+    }
+    const auto edges=color_edges(base);
+    Json scenarios=Json::array();
+    // Send changes to the base graph, so consecutive tap phases only cost
+    // space proportional to their local interactions.
+    auto join=[&](int seam,std::vector<ColorVertex> joined,std::vector<ColorVertex> other,
+                  const ColorEdges& original,bool mirror) {
+        for (auto b:other) {
+            auto matched=joined.end();
+            if (b.via.hx==20 && std::abs(b.via.cy-seam)==34)
+                matched=std::find_if(joined.begin(),joined.end(),[&](const auto& a){
+                    return a.via.hx==20 && a.via.cx==b.via.cx && a.via.cy+b.via.cy==2*seam && a.via.cy!=b.via.cy;
+                });
+            if (matched==joined.end()) joined.push_back(b);
+            else {matched->via.cy=seam;matched->via.hy=54;}
+        }
+        auto actual=color_edges(std::move(joined));
+        ColorEdges normal=original,added,removed;
+        if (mirror) for (auto [a,b]:edges)
+            normal.emplace(a+base.size(),b+base.size());
+        std::set_difference(actual.begin(),actual.end(),normal.begin(),normal.end(),std::inserter(added,added.end()));
+        if (added.empty()) return; // Disjoint copies of a colorable base remain colorable.
+        std::set_difference(normal.begin(),normal.end(),actual.begin(),actual.end(),std::inserter(removed,removed.end()));
+        scenarios.push_back({mirror,added,removed});
+    };
+    auto by_x=base;
+    std::sort(by_x.begin(),by_x.end(),[](auto a,auto b){return a.via.cx<b.via.cx;});
+    for (int seam:{0,height}) {
+        for (bool flip:{false,true}) {
+            auto copy=base;
+            for (auto& v:copy) {
+                if (flip) v.via.cx=ctx.w-v.via.cx;
+                v.via.cy=2*seam-v.via.cy;
+                v.id+=base.size();
+            }
+            join(seam,base,std::move(copy),edges,true);
+        }
+        // GateContext(row) in draw_devices uses the ordinary two-tap neighbor.
+        const int outer=seam==0 ? -34 : height+34;
+        for (int cx=-pitch;cx<=ctx.w;cx+=pitch) {
+            // Only the new taps and the rails they merge can change edges.
+            auto begin=std::lower_bound(by_x.begin(),by_x.end(),cx-color_reach,
+                                        [](auto a,int left){return a.via.cx<left;});
+            auto end=std::upper_bound(begin,by_x.end(),cx+pitch+color_reach,
+                                      [](int right,auto a){return right<a.via.cx;});
+            std::vector<ColorVertex> local(begin,end);
+            auto original=color_edges(local);
+            join(seam,std::move(local),{{{cx,outer,20,20},int(base.size())},
+                                       {{cx+pitch,outer,20,20},int(base.size())+1}},original,false);
+        }
+    }
+    return {{"sites",owners},{"edges",edges},{"seams",scenarios}};
+}
+
 Json request(const SatGrid& g) {
-    Json q={{"version",1},{"width",g.width},{"rows",g.rows},{"last",g.last_column},
+    Json q={{"version",2},{"width",g.width},{"rows",g.rows},{"last",g.last_column},
             {"planned",g.plan_contacts},{"cpo_pairs",g.cpo_pairs},{"edges",g.edges},{"conflicts",g.conflicts}};
+    std::vector<std::vector<std::pair<int,GateVia>>> contacts(g.rows);
     for (auto& [i,s]:g.sites) {
         auto b=s.box;auto p=s.point;
+        if (p.z==0) contacts.at(p.y/18/12).push_back({i,{x(p.col),y(local_track(p.y/18)),16,16}});
         q["sites"].push_back({i,p.col,p.y/18,p.z,b.layer,b.mask,b.left,b.bottom,b.right,b.top});
     }
+    for (int r=0;r<g.rows;++r) q["contact_rows"].push_back(color_graph(g.contact_rows.at(r),contacts[r]));
     for (auto& n:g.nets) q["nets"].push_back({n.name,n.port,n.groups});
     if (g.window) {
         const auto& w=*g.window;
@@ -47,7 +132,7 @@ Json request(const SatGrid& g) {
 // equipotential hubs of the fixed devices when testing actual rooted reach.
 SatRoute decode(const SatGrid& g,const Json& response) {
     SatRoute out;
-    check(response.at("version")==1,"SAT protocol version");
+    check(response.at("version")==2,"SAT protocol version");
     auto status=response.at("status").get<std::string>();
     out.detail=response.value("detail",status);
     if (status!="sat") {

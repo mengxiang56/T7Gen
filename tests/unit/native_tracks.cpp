@@ -53,6 +53,105 @@ void check_population_contact_coloring() {
     std::cout<<"Population contact coloring passed (four holes legal, five rejected)\n";
 }
 
+// Keep each net on its own M0 track. Both alternatives are reachable, and
+// no VIA0, pin-window, or CM0 separation can rule out the nearer landing.
+void check_contact_reselection() {
+    Placement p{{},{},16};
+    p.plan_contacts=true;
+    Tracks grid(last_column(p),2,2);
+    grid.devices_layout=&p;
+    for (int t=0;t<=grid.top;++t) for (int c=0;c<=grid.last;++c)
+        Tracks::mark(grid.blocked,grid.index({c,t,2}));
+    auto used=[](const NetRoute& net,Node n) {
+        return std::any_of(net.terminals.begin(),net.terminals.end(),[&](auto pt){
+            return pt.col==n.col && pt.y==18*n.track;
+        });
+    };
+    auto connected=[](const auto& routes){
+        return std::all_of(routes.begin(),routes.end(),[](const auto& n){return n.connected;});
+    };
+    // On the mirrored row, lower and upper MD extensions in consecutive
+    // columns cannot coexist. Two empty columns permit the contour to turn.
+    const int low=global_track(1,4),high=global_track(1,6);
+    std::vector<Job> md={{"lower",{{{0,low,0}},{{2,low,0}}},false,{}},
+                         {"upper",{{{4,high,0},{16,high,0}},{{8,high,0}}},false,{}}};
+    for (auto& j:md) make_spanning_tree(j);
+    auto routed=run_population(grid,md,1,true);
+    require(connected(routed) && used(routed.back(),{16,high,0}) && !used(routed.back(),{4,high,0}),
+            "population must reselect the mirrored inner MD landing");
+    auto local=device_access(routed,1);
+    require(!contact_window({&local[0],&local[1]},grid.last,-1).conflicts,"routed MD contour");
+    local[1].terminals.push_back({0,18*6,0,4});
+    require(contact_window({&local[0],&local[1]},grid.last,-1).conflicts,"forbidden MD contour");
+
+    md.back().contacts[0].pop_back();
+    require(!connected(run_population(grid,md,1,true)),"population must reject the forced MD contour");
+
+    std::vector<Job> clique={{"bottom",{{{0,2,0}},{{2,2,0}}},false,{}},
+                             {"top",{{{0,6,0}},{{2,6,0}}},false,{}},
+                             {"gate",{{{1,4,0},{13,4,0}},{{5,4,0}}},false,{}}};
+    for (auto& j:clique) make_spanning_tree(j);
+    auto writer_colors=[&](const std::vector<NetRoute>& routes){
+        auto row=row_view(p,0);
+        GateSites sites;
+        for (const auto& net:device_access(routes,0)) for (auto pt:net.terminals)
+            sites.emplace_back(pt.col,pt.y/18);
+        return color_signal_contacts(GateContext(row),sites,row,false);
+    };
+    auto alternative=[&](const auto& routes){
+        return connected(routes) && used(routes.back(),{13,4,0}) && !used(routes.back(),{1,4,0}) && writer_colors(routes);
+    };
+    require(alternative(run_population(grid,clique,1,true)),"population must avoid the fifth clique contact");
+    auto solve=[&](const std::vector<Job>& jobs){
+        auto resources=grid;
+        return solve_sat(sat_grid(resources,jobs,p),std::chrono::steady_clock::now()+std::chrono::seconds(15));
+    };
+    auto sat=solve(clique);
+    require(sat.status==SatStatus::Sat && alternative(sat.tracks),"SAT must select the four-colorable alternative");
+    clique.back().contacts[0].pop_back();
+    require(solve(clique).status==SatStatus::Unsat,"SAT must reject five mutually conflicting mandatory contacts");
+    auto physical=grid;
+    physical.devices_layout=nullptr;
+    auto forced=run_population(physical,clique,1,true);
+    require(connected(forced),"five-clique control must route without coloring");
+    auto nets=device_access(forced,0);
+    require(contacts_clear(p,nets) && !contact_window({&nets[0],&nets[1],&nets[2]},grid.last,-1).conflicts,
+            "five-clique control must pass contact spacing and MD contour");
+    require(!connected(run_population(grid,clique,1,true)),"population must reject the forced fifth contact");
+    // Two adjacent VSS contacts merge with the facing rail at a vertical
+    // seam. These three signals need a VG between them even though no VG
+    // choice survives all of the writer's neighboring rail scenarios.
+    p.n.push_back({{"n","VSS","g","VSS","VSS",false,2},0,false,0});
+    const GateContext context(row_view(p,0));
+    const GateSites triangle={{0,4},{0,8},{2,4}};
+    bool isolated=false;
+    for (int mask=0;mask<8;++mask) {
+        GateSites vg;
+        std::vector<GateVia> vd;
+        for (int i=0;i<3;++i) {
+            auto [c,t]=triangle[i];
+            if (mask&(1<<i)) vg.emplace_back(c,t);
+            else vd.push_back({x(c),y(t),16,16});
+        }
+        if (!vg_bipartite(vd)) continue;
+        isolated|=context.valid(vg,false);
+        require(!context.valid(vg),"no seam-safe VG family for the forced triangle");
+    }
+    require(isolated,"triangle admits four colors in the isolated row");
+    std::vector<Job> seam={{"inner",{{{0,4,0}},{{2,4,0}}},false,{}},
+                           {"outer",{{{0,8,0}},{{8,8,0}}},false,{}}};
+    for (auto& j:seam) make_spanning_tree(j);
+    require(solve(seam).status==SatStatus::Unsat,"SAT must enforce vertical VG seam interactions");
+    require(!connected(run_population(grid,seam,1,true)),"population must enforce VG seams");
+    seam.back().contacts[0].push_back({14,8,0});
+    auto seam_sat=solve(seam);
+    require(seam_sat.status==SatStatus::Sat && used(seam_sat.tracks.back(),{14,8,0}) && writer_colors(seam_sat.tracks),
+            "SAT must admit the seam-safe landing");
+    auto seam_pop=run_population(grid,seam,1,true);
+    require(connected(seam_pop) && used(seam_pop.back(),{14,8,0}) && writer_colors(seam_pop),"population must admit the seam-safe landing");
+    std::cout<<"Mirrored MD, five-contact clique and vertical rail seam landing tests passed\n";
+}
+
 void check_window_port_access() {
     Placement p{{},{},2};
     p.n.push_back({{"n0","VSS","g0","active","VSS",false,2},0,false,0});
@@ -812,4 +911,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_population_contact_coloring();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

@@ -12,8 +12,97 @@ import z3
 from parity import encode
 
 
+def odd_cycle(edges):
+    """Return vertices witnessing an odd cycle in the active VG graph."""
+    adj = defaultdict(list)
+    for a, b in edges:
+        adj[a].append(b)
+        adj[b].append(a)
+    mask, parent = {}, {}
+    for start in adj:
+        if start in mask:
+            continue
+        mask[start] = False
+        parent[start] = None
+        todo = [start]
+        while todo:
+            a = todo.pop()
+            for b in adj[a]:
+                if b not in mask:
+                    mask[b] = not mask[a]
+                    parent[b] = a
+                    todo.append(b)
+                elif mask[a] == mask[b]:
+                    ancestors = set()
+                    v = a
+                    while v is not None:
+                        ancestors.add(v)
+                        v = parent[v]
+                    cycle = set()
+                    while b not in ancestors:
+                        cycle.add(b)
+                        b = parent[b]
+                    while a != b:
+                        cycle.add(a)
+                        a = parent[a]
+                    return cycle | {b}
+    return set()
+
+
+class ContactColoring:
+    def __init__(self, solver, owner, row):
+        self.sites = row['sites']
+        self.base = {tuple(edge) for edge in row['edges']}
+        self.seams = [(mirror, added, set(map(tuple, removed)))
+                      for mirror, added, removed in row['seams']]
+        self.vg = {}
+        self.verified = set()
+        colors = {}
+        for a, b in self.base:
+            active = []
+            for i in (a, b):
+                site = self.sites[i]
+                if i not in colors:
+                    color = z3.FreshConst(z3.BitVecSort(2), 'contact')
+                    colors[i] = color
+                    family_vg = z3.Extract(1, 1, color) == 0
+                    if site < 0:
+                        solver.add(family_vg)
+                    else:
+                        self.vg[i] = z3.And(owner[site] != 0, family_vg)
+                if site >= 0:
+                    active.append(owner[site] != 0)
+            solver.add(z3.Implies(z3.And(active), colors[a] != colors[b]))
+
+    def seam_conflict(self, true):
+        # A signal isolated in the base graph can always use VD. Only a
+        # family's membership carries across scenarios, never its mask bits.
+        signals = frozenset(i for i, expr in self.vg.items() if true(expr))
+        if signals in self.verified:
+            return None
+        count = len(self.sites)
+        vg = signals.union(i for i, site in enumerate(self.sites) if site < 0)
+        base = {(a, b) for a, b in self.base if a in vg and b in vg}
+        mirror_vg = vg.union(i + count for i in vg)
+        taps_vg = vg.union((count, count + 1))
+        mirror_base = base.union((a + count, b + count) for a, b in base)
+        for mirror, added, removed in self.seams:
+            active = mirror_vg if mirror else taps_vg
+            extra = {(a, b) for a, b in added if a in active and b in active}
+            if not extra:
+                continue
+            edges = mirror_base if mirror else base
+            cycle = odd_cycle((edges - removed) | extra)
+            if cycle:
+                if mirror:
+                    cycle = {i % count for i in cycle}
+                return z3.Or([z3.Not(self.vg[i]) for i in cycle if i in signals])
+        self.verified.add(signals)
+        return None
+
+
 def solve(q):
-    assert q['version']==1
+    assert q['version']==2
     width,rows,last=q['width'],q['rows'],q['last']
     h=480*rows
     def local(t):
@@ -51,6 +140,7 @@ def solve(q):
     def gap(a,b):
         return max(a[0]-b[2],b[0]-a[2]),max(a[1]-b[3],b[1]-a[3])
     selected=lambda v:owner[v]!=0
+    coloring = [ContactColoring(s, owner, row) for row in q['contact_rows']]
     # Real perforation geometry, not nominal column preferences.
     choices={v:z3.BitVec('offset'+str(v),2) for v in levels[2]}
     shift=[0,-5,5]
@@ -176,6 +266,11 @@ def solve(q):
             return dict(status=str(result),detail=f'{result}, refinements={iteration}'+detail)
         m=s.model()
         def true(e):return z3.is_true(m.eval(e,model_completion=True))
+        conflicts = [clause for row in coloring if (clause := row.seam_conflict(true)) is not None]
+        if conflicts:
+            s.add(*conflicts)
+            iteration += 1
+            continue
         assignment={v:m.eval(o,model_completion=True).as_long() for v,o in owner.items() if v>=0}
         nets=[];refine=[]
         for i,(name,groups) in enumerate(graph.groups.items(),1):
@@ -215,4 +310,4 @@ def solve(q):
 
 if __name__=='__main__':
     answer=solve(json.loads(Path(sys.argv[1]).read_text()))
-    Path(sys.argv[2]).write_text(json.dumps(dict(version=1,**answer)))
+    Path(sys.argv[2]).write_text(json.dumps(dict(version=2,**answer)))

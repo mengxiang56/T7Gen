@@ -1,5 +1,6 @@
 #pragma once
 #include "tech/tsmc7/cuts.hpp"
+#include "tech/tsmc7/gate_coloring.hpp"
 #include <array>
 
 namespace stdgen::n7 {
@@ -18,6 +19,7 @@ struct SatGrid {
     std::optional<Window> window;
     std::map<int,Site> sites;
     std::vector<Net> nets;
+    std::vector<GateContext> contact_rows;
     std::vector<std::pair<int,int>> edges;
     std::vector<std::pair<int,int>> cpo_pairs;
     // [site, site, different-owner conflict, same-owner conflict]

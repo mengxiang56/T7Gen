@@ -1,4 +1,6 @@
 #include "routing/detail.hpp"
+#include "tech/tsmc7/access.hpp"
+#include "tech/tsmc7/gate_coloring.hpp"
 #include <algorithm>
 #include <limits>
 #include <numeric>
@@ -38,7 +40,10 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
         auto [a,rank,cost]=queue.top(); queue.pop();
         if (!best_cost.empty() && cost!=best_cost[tracks.index(a)]) continue;
         if (Tracks::has(tracks.blocked,tracks.index(a))) continue;
-        if (goal(a)) {
+        const bool reached=goal(a);
+        // A z=0 leaf can only land at a source or a reached target.
+        if (a.z==0 && (reached || parent[tracks.index(a)]==a) && !tracks.contacts.allows(a)) continue;
+        if (reached) {
             std::vector<Node> path{a};
             for (;;) {
                 Node prev=parent[tracks.index(a)];
@@ -98,6 +103,128 @@ bool required_m0(const Job& job,Node n) {
     });
 }
 } // namespace
+
+struct ContactRows::Rules {
+    struct Row {
+        n7::GateContext gates;
+        int last,bridge;
+        bool planned;
+        std::map<n7::GateSites,bool> colors;
+        n7::GateSites preferred_vg;
+    };
+    std::vector<Row> rows;
+    std::chrono::steady_clock::time_point deadline;
+    bool rails_valid=true;
+};
+
+void ContactRows::initialize(const Placement& placement,int rows,std::chrono::steady_clock::time_point deadline) {
+    rules=std::make_shared<Rules>();
+    rules->deadline=deadline;
+    sites.assign(rows,std::make_shared<Sites>(n7::last_column(placement)+1));
+    for (int r=0;r<rows;++r) {
+        auto row=n7::row_view(placement,r);
+        rules->rows.push_back({n7::GateContext(row),n7::last_column(row),row.md_bridge,row.plan_contacts,{},{}});
+        rules->rails_valid &= rules->rows.back().gates.valid({});
+    }
+}
+
+namespace {
+n7::GateVia signal_via(std::pair<int,int> p) {
+    return {n7::x(p.first),n7::y(p.second),16,16};
+}
+
+// Pick the family once. VD needs two masks in the cell, while VG needs
+// two masks independently in every GateContext abutment scenario.
+bool contact_families(const n7::GateContext& ctx,n7::GateSites sites,std::pair<int,int> added,
+                      n7::GateSites& preferred_vg,std::chrono::steady_clock::time_point deadline) {
+    n7::GateSites vg;
+    std::vector<n7::GateVia> vd;
+    auto prefers_vg=[&](auto site){return std::binary_search(preferred_vg.begin(),preferred_vg.end(),site);};
+    // Any subset of the last successful VG assignment is still seam-safe.
+    for (auto site:sites) if (!prefers_vg(site)) vd.push_back(signal_via(site));
+    if (n7::vg_bipartite(vd)) return true;
+    vd.clear();
+    auto distance=[&](auto p){return std::abs(p.first-added.first)+std::abs(p.second-added.second);};
+    std::stable_sort(sites.begin(),sites.end(),[&](auto a,auto b){return distance(a)<distance(b);});
+    auto search=[&](auto&& self,size_t i)->bool {
+        if (i==sites.size()) return true;
+        if (std::chrono::steady_clock::now()>=deadline) return false;
+        const auto site=sites[i];
+        for (bool use_vg:{prefers_vg(site),!prefers_vg(site)}) {
+            if (use_vg) {
+                vg.push_back(site);
+                if (ctx.valid(vg) && self(self,i+1)) return true;
+                vg.pop_back();
+            } else {
+                vd.push_back(signal_via(site));
+                if (n7::vg_bipartite(vd) && self(self,i+1)) return true;
+                vd.pop_back();
+            }
+        }
+        return false;
+    };
+    if (!search(search,0)) return false;
+    std::sort(vg.begin(),vg.end());
+    preferred_vg=std::move(vg);
+    return true;
+}
+}
+
+bool ContactRows::allows(Node n) const {
+    if (!rules) return true;
+    if (!rules->rails_valid) return false;
+    const int r=n.track/12,t=n7::local_track(n.track);
+    auto& row=rules->rows[r];
+    const auto& selected=*sites[r];
+    const auto site=std::make_pair(n.col,t);
+    if (n.col<0 || n.col>=int(selected.size())) return false;
+    const auto& column=selected[n.col];
+    if (std::binary_search(column.begin(),column.end(),t)) return true;
+    if (row.planned && (t==4 || t==6)) {
+        if (n.col>row.last) return false;
+        NetRoute local{};
+        for (int c=0;c<=row.last;++c) for (int track:selected[c])
+            if (track==4 || track==6) local.terminals.push_back({0,18*track,0,c});
+        local.terminals.push_back({0,18*t,0,n.col});
+        if (n7::contact_window({&local},row.last,row.bridge).conflicts) return false;
+    }
+    // With at most one signal neighbor, one VD mask is always available.
+    // No rail or seam can constrain that family. Four column steps already
+    // put two signal squares beyond the largest signal-signal edge.
+    int neighbors=0;
+    for (int c=std::max(0,n.col-3);c<=std::min(int(selected.size())-1,n.col+3) && neighbors<2;++c)
+        for (int track:selected[c]) neighbors+=n7::vg_edge(signal_via({c,track}),signal_via(site));
+    if (neighbors>=2) {
+        n7::GateSites key;
+        for (int c=0;c<int(selected.size());++c) for (int track:selected[c]) key.emplace_back(c,track);
+        key.insert(std::lower_bound(key.begin(),key.end(),site),site);
+        if (row.colors.size()>=16384) row.colors.clear();
+        auto [it,fresh]=row.colors.try_emplace(key,false);
+        if (fresh) it->second=contact_families(row.gates,key,site,row.preferred_vg,rules->deadline);
+        if (!it->second) return false;
+    }
+    return true;
+}
+
+void ContactRows::record(Node n) {
+    if (!rules) return;
+    auto& row=sites[n.track/12];
+    const int t=n7::local_track(n.track);
+    if (!row.unique()) row=std::make_shared<Sites>(*row);
+    auto& column=row->at(n.col);
+    auto pos=std::lower_bound(column.begin(),column.end(),t);
+    if (pos==column.end() || *pos!=t) column.insert(pos,t);
+}
+
+bool ContactRows::add(Node n) {
+    if (!allows(n)) return false;
+    record(n);
+    return true;
+}
+
+void ContactRows::record(const NetRoute& net) {
+    if (rules) for (auto pt:net.terminals) record(Node{pt.col,pt.y/18,0});
+}
 
 const std::vector<int>* CutHistory::for_owner(size_t net) const {
     auto it=owner_cost.find(net);
@@ -239,6 +366,18 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
                     candidate_contacts.push_back(n);
                 }
                 if (!path) continue;
+                auto contacts=own_cuts->contacts;
+                for (Node n:candidate_contacts) if (!contacts.add(n)) {
+                    // The two endpoints can be legal separately. Explore
+                    // replacing either new endpoint, keeping the tree prefix.
+                    for (Node endpoint:candidate_contacts) {
+                        auto next=exclusions[i];next.insert(endpoint);
+                        if (visited.insert(next).second) exclusions.push_back(std::move(next));
+                        if (endpoint==n) break;
+                    }
+                    path.reset();break;
+                }
+                if (!path) continue;
                 std::vector<Node> new_cuts;
                 for (size_t k=1;k<path->size();++k) {
                     auto a=(*path)[k-1],b=(*path)[k];
@@ -288,7 +427,7 @@ std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
                     }
                     if (path) prefix=std::move(proposed);
                 }
-                if (path) break;
+                if (path) {own_cuts->contacts=std::move(contacts);break;}
             }
         }
         if (!path) {
@@ -430,6 +569,7 @@ std::optional<PairSolution> joint_cut_routes(const Tracks& background,const CutR
                     result[side]=std::move(*route);
                     if (side!=first) return result;
                     record_cut_route(rows,result[side],ids[side]);
+                    shared.contacts.record(result[side]);
                     for (const auto& edge:result[side].edges) for (Point p:{edge.first,edge.second}) {
                         Node v{p.col,p.y/18,p.z};
                         Tracks::mark(shared.occupied,shared.index(v));shared.mark_keepout(shared.blocked,v);

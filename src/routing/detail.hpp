@@ -79,6 +79,20 @@ struct NegotiationCosts {
         return std::int64_t(base)*history[i]*(1+std::int64_t(present)*demand[i]);
     }
 };
+// Row-local committed z=0 landings. Copies share the placement geometry and
+// memoized colorability decisions, but have independent sets of selected sites.
+class ContactRows {
+    struct Rules;
+    std::shared_ptr<Rules> rules;
+    using Sites=std::vector<std::vector<int>>; // column -> sorted local tracks
+    std::vector<std::shared_ptr<Sites>> sites;
+    void record(Node);
+public:
+    void initialize(const Placement&,int rows,std::chrono::steady_clock::time_point deadline);
+    bool allows(Node landing) const;
+    bool add(Node landing);  // leave the row unchanged on failure
+    void record(const NetRoute&); // replay an already checked tree
+};
 class Tracks {
 public:
     using Bits=std::vector<std::uint64_t>;
@@ -103,6 +117,7 @@ public:
     bool stagger = false;
     bool plan_contacts=false;
     const Placement* devices_layout=nullptr;
+    ContactRows contacts;
     std::shared_ptr<const std::set<std::pair<int,int>>> cpo_pairs;
     int bridge=-1;
     Bits occupied,blocked,devices;
