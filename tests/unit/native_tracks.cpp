@@ -187,6 +187,59 @@ std::string route_bytes(const std::vector<NetRoute>& routes) {
     return out.str();
 }
 
+void check_order_recovery() {
+    // Only the lower track spans the entire cell. The inner net can use
+    // either track, but has fewer contact choices and a shorter lower tree.
+    Tracks grid(30,2,2);
+    for (int t=0;t<=grid.top;++t) for (int c=0;c<=grid.last;++c)
+        Tracks::mark(grid.blocked,grid.index({c,t,2}));
+    std::vector<Job> jobs{
+        {"inner",{{{8,4,0},{6,8,0}},{{20,4,0},{22,8,0}}},false,{}},
+        {"span",{{{0,4,0},{1,4,0},{2,4,0}},{{28,4,0},{29,4,0},{30,4,0}}},false,{}}
+    };
+    for (auto& job:jobs) {
+        make_spanning_tree(job);
+        for (const auto& group:job.contacts) for (Node n:group) Tracks::mark(grid.devices,grid.index(n));
+    }
+    auto construct=[&](NetOrder policy) {
+        auto tracks=grid;
+        std::vector<size_t> order{1,0};
+        policy.apply(order,tracks,jobs,{0,0});
+        std::vector<size_t> missing;
+        for (auto i:order) {
+            std::vector<int> costs(tracks.node_count());
+            if (i==order.front()) for (const auto& group:jobs[order.back()].contacts)
+                price_access_group(tracks,group,costs);
+            tracks.landing_cost=&costs;
+            auto path=route_job(tracks,jobs[i],{0});
+            if (!path) {missing.push_back(i);continue;}
+            NegotiatedRoute tree(*path,tracks);
+            Tracks::Bits occupied(tracks.occupied.size()),blocked(occupied.size());
+            for (auto n:tree.used) Tracks::mark(occupied,tracks.index(n));
+            for (auto k:tree.keepout) Tracks::mark(blocked,k);
+            tracks.reserve(occupied,blocked);
+        }
+        return missing;
+    };
+    const auto missing=construct({});
+    require(missing==std::vector<size_t>{1},"global scarcity consumes the only spanning corridor");
+    for (unsigned slot:{0,1,2,3})
+        require(construct(recovery_order(slot,0,missing)).empty(),"fresh or promoted order escapes greedy deadlock");
+    const char* previous=std::getenv("STDGEN_ROUTE_THREADS");
+    const std::optional<std::string> saved=previous ? std::optional<std::string>(previous) : std::nullopt;
+    auto run=[&](const char* threads) {
+        setenv("STDGEN_ROUTE_THREADS",threads,1);
+        auto routes=run_population(grid,jobs,1,true,nullptr,RouteEffort::Explore);
+        require(routes.size()==2 && routes[0].connected && routes[1].connected,"GA completes both corridors");
+        verify_negotiated_routes(grid,routes);
+        return route_bytes(routes);
+    };
+    auto serial=run("1");
+    require(serial==run("4"),"corridor recovery must replay byte for byte");
+    if (saved) setenv("STDGEN_ROUTE_THREADS",saved->c_str(),1);
+    else unsetenv("STDGEN_ROUTE_THREADS");
+}
+
 void check_screen_effort() {
     Config cfg{};
     Placement p{{},{},8};
@@ -285,6 +338,17 @@ void check_parallel_tiers() {
     budget.charge(seconds(1));
     p.width+=2;
     require(!budget.begin(p,1,false,now,now+seconds(60)),"exhausted deep budget");
+    if (std::thread::hardware_concurrency()>=3) {
+        DeepRouteBudget parallel(180,3);
+        for (int shift:{0,2,4}) {
+            auto layout=p;
+            for (auto* band:{&layout.n,&layout.p})
+                for (auto& device:*band) if (device.row==1) device.x+=shift;
+            require(parallel.begin(layout,1,false,now,now+seconds(180))==now+seconds(6),
+                    "same-width workers can reserve independent deep slices");
+            parallel.charge(seconds(6));
+        }
+    }
     DeepRouteBudget unlimited(0);
     for (int i=0;i<12;++i) {
         ++p.width;
@@ -1313,4 +1377,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_order_recovery();check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

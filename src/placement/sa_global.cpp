@@ -180,6 +180,20 @@ struct Score {
     }
 };
 
+int boundary_violations(const PackedRow& row,int width) {
+    int violations=0;
+    for (int side:{0,1}) {
+        const auto& band=row.extents[side];
+        if (!n7::right_fill_reachable(band.last,row.extents[1-side].last,width)) ++violations;
+    }
+    const auto& a=row.extents[0]; const auto& b=row.extents[1];
+    // At a boundary the two bands either close directly or leave space
+    // for an uncontacted FILL3. Check the actual filler chain on finalists.
+    if ((a.first!=0 || b.first!=0) && std::min(a.first,b.first)<6) ++violations;
+    if ((a.last!=width || b.last!=width) && std::max(a.last,b.last)>width-6) ++violations;
+    return violations;
+}
+
 Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fixed_width) {
     Score s;
     for (const auto& r:rows) s.width=std::max(s.width,r.end);
@@ -195,15 +209,7 @@ Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fix
         s.splits+=row.splits;
         s.peak=std::max(s.peak,row.peak);
         s.run=std::max(s.run,row.run);
-        for (int side:{0,1}) {
-            const auto& band=row.extents[side];
-            if (!n7::right_fill_reachable(band.last,row.extents[1-side].last,s.width)) ++s.violations;
-        }
-        const auto& a=row.extents[0]; const auto& b=row.extents[1];
-        // At a boundary the two bands either close directly or leave space
-        // for an uncontacted FILL3. Check the actual filler chain on finalists.
-        if ((a.first!=0 || b.first!=0) && std::min(a.first,b.first)<6) ++s.violations;
-        if ((a.last!=s.width || b.last!=s.width) && std::max(a.last,b.last)>s.width-6) ++s.violations;
+        s.violations+=boundary_violations(row,s.width);
         if (!r) continue;
         const auto& below=rows[r-1];
         const int near=r%2; // same facing polarity on both sides of this seam
@@ -297,6 +303,52 @@ int printed_islands(const Placement& p,int rows) {
     return count;
 }
 
+// A one-site SA move cannot cross an edge that needs a whole FILL3.
+// At a common trial width, row translations are independent until routing.
+// Seed a restart with a printed witness for each row, without a Cartesian search.
+std::optional<int> align_row_edges(const Circuit& circuit,std::vector<Row>& state,
+        std::vector<PackedRow>& packed,int fixed,std::mt19937& rng,const PlacementFeedback& feedback) {
+    int minimum=0;
+    for (const auto& row:packed) minimum=std::max(minimum,row.end);
+    const int limit=fixed>=0 ? fixed : minimum+12; // one FILL3 on each side
+    for (int width=fixed>=0 ? fixed : minimum;width<=limit;width+=2) {
+        auto aligned=state;
+        size_t r=0;
+        for (;r<state.size();++r) {
+            auto trial=state[r];
+            bool found=false;
+            for (int orientation=0;orientation<2 && !found;++orientation) {
+                if (orientation) {
+                    std::reverse(trial.order.begin(),trial.order.end());
+                    for (auto& block:trial.order) block.flipped=!block.flipped;
+                }
+                trial.shift=0;
+                const int slack=width-pack(circuit,trial).end;
+                std::vector<int> shifts;
+                for (int shift=0;shift<=slack;shift+=2) shifts.push_back(shift);
+                std::shuffle(shifts.begin(),shifts.end(),rng);
+                for (int shift:shifts) {
+                    if (Clock::now()>=feedback.deadline || (feedback.cancelled && feedback.cancelled())) return {};
+                    trial.shift=shift;
+                    auto row=pack(circuit,trial);
+                    if (boundary_violations(row,width)) continue;
+                    if (printed_islands(materialize(circuit,{trial},{row},width),1)<0) continue;
+                    aligned[r]=trial;
+                    found=true;
+                    break;
+                }
+            }
+            if (!found) break;
+        }
+        if (r==state.size()) {
+            state=std::move(aligned);
+            for (size_t i=0;i<state.size();++i) packed[i]=pack(circuit,state[i]);
+            return width;
+        }
+    }
+    return {};
+}
+
 bool move(Row& row,const Circuit& circuit,std::mt19937& rng,int max_shift,unsigned kind) {
     auto& order=row.order;
     if (order.empty()) return false;
@@ -377,6 +429,10 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
             if (restart) std::shuffle(r.order.begin(),r.order.end(),rng);
             packed.push_back(pack(circuit,r));
         }
+        if (restart && pool.empty()) {
+            if (auto width=align_row_edges(circuit,state,packed,fixed,rng,feedback))
+                collect(state,packed,evaluate(circuit,packed,*width));
+        }
         auto current=evaluate(circuit,packed,fixed);
         collect(state,packed,current);
         for (int i=0;i<steps;++i) {
@@ -417,15 +473,26 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
     }
     // Within the feasible group, preserve the archive's routing-demand order.
     std::vector<PackedCandidate> result;
+    // A single automatic-width fanout representative may trade area for
+    // easier contacts. Rank that trade using the actual merged jobs. At a
+    // fixed footprint the annealer already ranks by branch span and crossings.
+    const bool rank_contacts=fanout && quota==1 && !cfg.fixed_width_nm;
     for (auto& entry:pool) {
         if (expired()) return {};
         auto& c=entry.second;
-        c.route_inputs=bool(n7::prepare_row_route(cell,c.layout,cfg,c.double_mp));
+        auto contour=c.layout;
+        if (rank_contacts) {
+            contour.plan_contacts=true;
+            contour.extend_pode=!cfg.sat_fallback;
+        }
+        auto inputs=n7::prepare_row_route(cell,contour,cfg,c.double_mp);
+        c.route_inputs=bool(inputs);
+        if (inputs && rank_contacts) c.contact_demand=n7::contact_demand(*inputs);
         result.push_back(std::move(c));
     }
     std::stable_sort(result.begin(),result.end(),[](const auto& a,const auto& b) {
         auto rank=[](const auto& c) {
-            return std::make_pair(!c.route_inputs,c.double_mp);
+            return std::make_tuple(!c.route_inputs,c.double_mp,c.contact_demand);
         };
         return rank(a)<rank(b);
     });
@@ -490,15 +557,15 @@ std::vector<Placement> diffusion_phases(const Placement& p,unsigned seed,unsigne
     return result;
 }
 
-std::optional<Placement> route_sa(const Cell& cell,const BlockAlternatives& alternatives,
+std::vector<Placement> sa_layouts(const Cell& cell,const BlockAlternatives& alternatives,
         const std::vector<int>& rows,const Config& cfg,const PlacementFeedback& feedback,
-        unsigned order_limit,std::set<PackingKey>& submitted) {
+        unsigned order_limit,std::set<PackingKey>& submitted,bool fanout_first) {
     unsigned seed=1;
     if (auto env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
-    if (submitted.size()>=order_limit) return std::nullopt;
+    if (submitted.size()>=order_limit) return {};
     const unsigned quota=order_limit-submitted.size();
     const unsigned search_seed=seed+submitted.size();
-    auto pool=sa_candidates(cell,alternatives,rows,cfg,feedback,search_seed,quota,submitted);
+    auto pool=sa_candidates(cell,alternatives,rows,cfg,feedback,search_seed,quota,submitted,fanout_first);
     const bool multirow_population=cfg.rows>=2 && !cfg.negotiated_routing;
     // Reserve room for both objectives, even when both archives found
     // the same minimum. Each packing key consumes the order quota once.
@@ -525,7 +592,7 @@ std::optional<Placement> route_sa(const Cell& cell,const BlockAlternatives& alte
             for (auto& p:phases) layouts.push_back(std::move(p));
         }
     }
-    auto submit=[&](size_t i) {
+    for (size_t i=0;i<pool.size();++i) {
         const auto& c=pool[i];
         submitted.insert(c.key);
         search_log("sa-placement width_cpp=",n7::width(layouts[i])/n7::pitch," od_breaks=",c.breaks,
@@ -533,17 +600,33 @@ std::optional<Placement> route_sa(const Cell& cell,const BlockAlternatives& alte
                    " signal_branches=",c.branches," fanout_cost=",c.fanout_cost,
                    " crossing_terminals=",c.crossing," cut_peak=",c.cut_peak," high_run=",c.high_run,
                    " route_inputs=",c.route_inputs," mandatory_double_mp=",c.double_mp);
-    };
-    if (feedback.try_route_batch && pool.size()>1) {
-        for (size_t i=0;i<pool.size();++i) submit(i);
-        return feedback.try_route_batch(layouts);
     }
-    for (size_t i=0;i<layouts.size();++i) {
+    return layouts;
+}
+
+std::optional<Placement> route_width_cohort(std::vector<std::vector<Placement>>& assignments,
+                                            const PlacementFeedback& feedback) {
+    std::map<int,std::vector<Placement>> widths;
+    size_t ranks=0;
+    for (const auto& layouts:assignments) ranks=std::max(ranks,layouts.size());
+    // Interleave equal-width candidates by within-assignment rank so a long
+    // list of electrical phases cannot monopolize the first wave of workers.
+    for (size_t i=0;i<ranks;++i) for (auto& layouts:assignments) if (i<layouts.size()) {
+        auto& p=layouts[i];
+        widths[n7::width(p)].push_back(std::move(p));
+    }
+    assignments.clear();
+    for (auto& [width,batch]:widths) {
         if ((feedback.cancelled && feedback.cancelled()) || Clock::now()>=feedback.deadline) break;
-        if (i<pool.size()) submit(i);
-        if (feedback.try_route(layouts[i])) return std::move(layouts[i]);
+        search_log("route-width width_cpp=",width/n7::pitch," placements=",batch.size());
+        if (feedback.try_route_batch) {
+            if (auto accepted=feedback.try_route_batch(batch)) return accepted;
+        } else for (auto& p:batch) {
+            if ((feedback.cancelled && feedback.cancelled()) || Clock::now()>=feedback.deadline) break;
+            if (feedback.try_route(p)) return std::move(p);
+        }
     }
-    return std::nullopt;
+    return {};
 }
 
 }

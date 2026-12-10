@@ -323,16 +323,10 @@ void sa_packing() {
     const auto alternative=placement::sa_candidates(cell,blocks,{0,0,0,1},cfg,feedback,seed,1,
                                                      {base.at(0).key},true);
     require(!alternative.empty(),"distinct high-fanout packing available");
-    bool batched=false;
-    feedback.try_route_batch=[&](const std::vector<Placement>& batch)->std::optional<Placement> {
-        require(batch.size()>=2 && devices(batch[0])==devices(base.front().layout) &&
-                devices(batch[1])==devices(alternative.front().layout),"both annealing objectives reach routing");
-        batched=true;
-        return std::nullopt;
-    };
     std::set<placement::PackingKey> submitted;
-    placement::route_sa(cell,blocks,{0,0,0,1},cfg,feedback,2,submitted);
-    require(batched && submitted.size()==2,"physical variants preserve the packing quota");
+    auto layouts=placement::sa_layouts(cell,blocks,{0,0,0,1},cfg,feedback,2,submitted);
+    require(submitted.size()==2 && layouts.size()>=2 && devices(layouts[0])==devices(base.front().layout) &&
+            devices(layouts[1])==devices(alternative.front().layout),"both annealing objectives reach routing");
     cfg.fixed_width_nm-=57;
     require(run({}).empty(),"overflowed fixed width");
 }
@@ -368,56 +362,92 @@ void multirow_sa_dispatch() {
         cfg.sat_fallback=sat;
         PlacementFeedback feedback{deadline,{}};
         std::set<placement::PackingKey> submitted;
-        std::vector<Placement> batch;
-        feedback.try_route_batch=[&](const auto& layouts)->std::optional<Placement> {
-            batch=layouts;
-            return std::nullopt;
-        };
-        placement::route_sa(cell,blocks,rows,cfg,feedback,2,submitted);
+        auto batch=placement::sa_layouts(cell,blocks,rows,cfg,feedback,2,submitted);
         require(submitted==std::set<placement::PackingKey>{base[0].key,fanout[0].key} &&
                 batch.size()>2 && devices(batch[0])==devices(base[0].layout) &&
-                devices(batch[1])==devices(fanout[0].layout),"route both objectives before diffusion phases");
+                devices(batch[1])==devices(fanout[0].layout),"both objectives before electrical phases");
         for (const auto& p:batch)
             require(p.packed_rows && n7::width(p)==2*cfg.fixed_width_nm,"fixed width on every routing attempt");
 
-        submitted.clear();
-        feedback.try_route_batch={};
         size_t attempts=0;
         feedback.try_route=[&](const Placement& p) {
-            require(attempts<batch.size() && devices(p)==devices(batch[attempts]),"serial and batch candidate order");
-            require(submitted.size()==std::min(attempts+1,size_t(2)),"charge only attempted packing keys");
+            require(devices(p)==devices(batch.at(attempts)),"serial routing order within a width");
             return ++attempts==batch.size();
         };
-        auto result=placement::route_sa(cell,blocks,rows,cfg,feedback,2,submitted);
+        std::vector<std::vector<Placement>> cohort{batch};
+        auto result=placement::route_width_cohort(cohort,feedback);
         require(result && devices(*result)==devices(batch.back()),"serial routing can accept a diffusion phase");
-
-        // With one remaining order even a batch-capable caller takes the serial path.
         submitted={base[0].key};
-        feedback.try_route_batch=[](const auto&)->std::optional<Placement> {
-            throw std::logic_error("singleton packing sent to batch callback");
-        };
-        attempts=0;
-        feedback.try_route=[&](const Placement& p) {
-            require(n7::width(p)==2*cfg.fixed_width_nm && submitted.size()==2,"singleton phase width and quota");
-            return ++attempts==2;
-        };
-        require(placement::route_sa(cell,blocks,rows,cfg,feedback,2,submitted).has_value() && attempts==2,
-                "one remaining packing can route its phase");
-        require(!placement::route_sa(cell,blocks,rows,cfg,feedback,2,submitted) && attempts==2,
-                "exhausted order quota skips routing");
+        auto remaining=placement::sa_layouts(cell,blocks,rows,cfg,feedback,2,submitted);
+        require(remaining.size()>1 && submitted.size()==2,"singleton packing retains its phases");
+        require(placement::sa_layouts(cell,blocks,rows,cfg,feedback,2,submitted).empty(),"order quota exhausted");
     }
     cfg.sat_fallback=false;
     cfg.negotiated_routing=true;
     std::set<placement::PackingKey> submitted;
-    size_t attempts=0;
-    PlacementFeedback negotiated{deadline,[&](const Placement& p) {
-        require(attempts<base.size() && devices(p)==devices(base[attempts].layout),
-                "negotiated routing receives only baseline packings");
-        ++attempts;
-        return false;
-    }};
-    placement::route_sa(cell,blocks,rows,cfg,negotiated,2,submitted);
-    require(attempts==base.size(),"negotiated routing observes the order quota");
+    auto layouts=placement::sa_layouts(cell,blocks,rows,cfg,budget,2,submitted);
+    require(layouts.size()==base.size(),"negotiated routing observes the order quota");
+    for (size_t i=0;i<layouts.size();++i)
+        require(devices(layouts[i])==devices(base[i].layout),"negotiated routing uses the baseline objective");
+}
+
+void width_cohorts() {
+    auto layout=[](int cpp,int id) {
+        Placement p{{},{},2*(cpp-2)};
+        p.n.push_back({fet(id,"D","G","S"),0,false});
+        return p;
+    };
+    const std::vector<std::vector<Placement>> input{
+        {layout(17,0),layout(22,1),layout(17,2)},
+        {layout(16,3),layout(18,4),layout(17,5)}};
+    for (int success:{16,17,18,22}) {
+        auto assignments=input;
+        std::vector<int> visited;
+        PlacementFeedback feedback{std::chrono::steady_clock::time_point::max(),{}};
+        feedback.try_route_batch=[&](const auto& batch)->std::optional<Placement> {
+            const int cpp=n7::width(batch.front())/n7::pitch;
+            for (const auto& p:batch) require(n7::width(p)==cpp*n7::pitch,"mixed widths racing in worker pool");
+            visited.push_back(cpp);
+            if (cpp==success) return batch.front();
+            return {};
+        };
+        auto winner=placement::route_width_cohort(assignments,feedback);
+        std::vector<int> expected;
+        for (int width:{16,17,18,22}) if (width<=success) expected.push_back(width);
+        require(winner && visited==expected && assignments.empty(),"area priority and wider fallback across assignments");
+    }
+}
+
+void asymmetric_row_edges() {
+    Placement long_row{{},{},20},short_row{{},{},4};
+    int id=0;
+    for (bool high:{false,true}) {
+        auto& band=high ? long_row.p : long_row.n;
+        for (int x:high ? std::vector<int>{0,2,4,6,8,10,12,14} : std::vector<int>{0,2,4,6,8,10,16,18})
+            band.push_back({fet(id++,"X","G","X",high),x,false});
+        for (int x:{0,2})
+            (high ? short_row.p : short_row.n).push_back({fet(id++,"Y","G","Y",high),x,false});
+    }
+    auto cfg=h240();
+    placement::BlockAlternatives blocks{{long_row},{short_row}};
+    auto cell=test_cell(blocks);
+    PlacementFeedback budget{std::chrono::steady_clock::time_point::max(),{}};
+    for (int width:{0,26,24}) {
+        cfg.fixed_width_nm=width ? (width/2+2)*57 : 0;
+        auto pool=placement::sa_candidates(cell,blocks,{0,1},cfg,budget,1,2,{});
+        if (width==24) {require(pool.empty(),"insufficient FILL3 boundary space");continue;}
+        require(!pool.empty(),"asymmetric rows require simultaneous edge translations");
+        for (const auto& c:pool) {
+            require(c.layout.width>=26 && (!width || c.layout.width==width),"actual padded width");
+            for (int r:{0,1}) {
+                auto row=n7::row_view(c.layout,r);
+                n7::RowGeometry g;
+                n7::draw(g,row,{});
+                std::string reason;
+                require(n7::budget_od(g,row,reason),"printed asymmetric OD witness");
+            }
+        }
+    }
 }
 
 void sa_band_packing() {
@@ -719,6 +749,8 @@ int main() {
     diffusion_phase_search();
     sa_packing();
     multirow_sa_dispatch();
+    width_cohorts();
+    asymmetric_row_edges();
     sa_band_packing();
     sa_row_migration();
     sa_seams();

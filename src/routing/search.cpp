@@ -162,6 +162,33 @@ std::vector<NetRoute> pathfinder(Tracks grid,const std::vector<Job>& jobs,unsign
     return best;
 }
 
+void NetOrder::apply(std::vector<size_t>& order,const Tracks& tracks,const std::vector<Job>& jobs,
+                     const std::vector<size_t>& genes) const {
+    if (tracks.physical_rows && tracks.static_m0_protection && scarcity) {
+        std::vector<int> priority(jobs.size());
+        for (auto net:order) if (!genes[net]) {
+            for (const auto& group:jobs[net].contacts) {
+                int free=0;
+                for (Node a:group) free+=!Tracks::has(tracks.blocked,tracks.index({a.col,a.track,1}));
+                priority[net]+=12/std::max(1,free);
+            }
+        }
+        std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return priority[a]>priority[b];});
+    }
+    // A targeted repair gets first access to its former bottleneck.
+    if (first) {
+        auto target=std::find(order.begin(),order.end(),*first);
+        if (target!=order.end()) std::rotate(order.begin(),target,std::next(target));
+    }
+}
+
+NetOrder recovery_order(size_t slot,unsigned wave,const std::vector<size_t>& missing) {
+    NetOrder order;
+    order.scarcity=slot%4==0;
+    if (slot%2==0 && !missing.empty()) order.first=missing[(slot/2+wave)%missing.size()];
+    return order;
+}
+
 namespace {
 // Spatial chromosomes keep one complete route per connected net. A zero gene
 // denotes a failed or ripped-up route. The pool shares identical geometries.
@@ -314,27 +341,12 @@ class Population : private SlotStats {
         }
         return costs;
     }
-    void reroute(Candidate& member,std::optional<size_t> first=std::nullopt) {
+    void reroute(Candidate& member,NetOrder policy={}) {
         auto order=net_ids;
         shuffle_job(order);
         Tracks tracks=grid;
         for (auto id:member.genes) if (id) occupy(tracks,id);
-        if (grid.physical_rows && grid.static_m0_protection) {
-            std::vector<int> priority(jobs.size());
-            for (auto net:order) if (!member.genes[net]) {
-                for (const auto& group:jobs[net].contacts) {
-                    int free=0;
-                    for (Node a:group) free+=!Tracks::has(tracks.blocked,landing(a));
-                    priority[net]+=12/std::max(1,free);
-                }
-            }
-            std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){return priority[a]>priority[b];});
-        }
-        // Retry the newly unblocked net first in either ordering mode.
-        if (first) {
-            auto target=std::find(order.begin(),order.end(),*first);
-            std::rotate(order.begin(),target,std::next(target));
-        }
+        policy.apply(order,tracks,jobs,member.genes);
         CutRows rows=compulsory;
         auto restore=[&] {
             tracks=grid;
@@ -583,6 +595,57 @@ class Population : private SlotStats {
         return true;
     }
 
+    // Recombine archived whole-net trees. A geometric overlap is a cheap
+    // necessary rejection; replay every selected donor with the ordinary pin,
+    // cut and contact checks. Bound the search even if no combination exists.
+    void combine_trees(Candidate& elite,size_t budget) {
+        std::vector<std::vector<size_t>> donors(jobs.size());
+        for (size_t id=1;id<=pool.size();++id) donors[entry(id).net].push_back(id);
+        for (size_t i:net_ids) {
+            auto& choices=donors[i];
+            if (choices.empty()) return;
+            shuffle_job(choices);
+            if (choices.size()>32) choices.resize(32);
+            if (auto id=elite.genes[i]) {
+                choices.erase(std::remove(choices.begin(),choices.end(),id),choices.end());
+                choices.insert(choices.begin(),id);
+            }
+        }
+        Candidate child{std::vector<size_t>(jobs.size())};
+        auto search=[&](auto&& self,const Tracks& tracks,const CutRows& rows,size_t left)->bool {
+            if (!left) {
+                score(child);
+                return child.fitness>=2;
+            }
+            size_t target=0;
+            std::vector<size_t> best;
+            for (size_t i:net_ids) if (!child.genes[i]) {
+                std::vector<size_t> possible;
+                for (auto id:donors[i]) {
+                    const auto& bits=entry(id).occupied;
+                    size_t k=0;
+                    while (k<bits.size() && !(bits[k]&tracks.blocked[k])) ++k;
+                    if (k==bits.size()) possible.push_back(id);
+                    if (!best.empty() && possible.size()>=best.size()) break;
+                }
+                if (possible.empty()) return false;
+                if (best.empty() || possible.size()<best.size()) {target=i;best=std::move(possible);}
+            }
+            for (auto id:best) {
+                if (!budget || tracks.expired()) break;
+                --budget;
+                auto next=tracks;
+                auto cuts=rows;
+                if (!inherit(next,cuts,entry(id),target)) continue;
+                child.genes[target]=id;
+                if (self(self,next,cuts,left-1)) return true;
+                child.genes[target]=0;
+            }
+            return false;
+        };
+        if (search(search,grid,compulsory,jobs.size())) elite=std::move(child);
+    }
+
     // Find a legal tree for an absent net on the fixed placement. A foreign
     // tree is a price during this probe and a hard obstacle during replay.
     // This can reopen an interior corridor even if every landing is free.
@@ -660,7 +723,7 @@ class Population : private SlotStats {
             if (first) {
                 for (auto owner:victims) member.genes[owner]=0;
                 targeted_rips+=victims.size();
-                reroute(member,first);
+                reroute(member,{true,first});
                 return;
             }
         }
@@ -718,7 +781,7 @@ class Population : private SlotStats {
                 if (k>=size || grid.expired()) return;
                 auto& out=slots[k];
                 Population worker(*this,out,generation,k);
-                out.member=build(worker);
+                out.member=build(worker,k);
                 out.complete=!grid.expired();
                 out.additions=std::move(worker.pool);
                 out.stats=std::move(static_cast<SlotStats&>(worker));
@@ -783,19 +846,28 @@ public:
         const size_t population_size=grid.physical_rows ? budget.population : probe ? 48:1000;
         const int max_generations=grid.physical_rows ? budget.generations : probe ? 1:5000;
         unsigned threads=route_threads(population_size);
-        auto population=evaluate(0,population_size,threads,[&](Population& worker) {
+        auto population=evaluate(0,population_size,threads,[&](Population& worker,size_t) {
             Candidate member{std::vector<size_t>(jobs.size())};
             worker.reroute(member);
             return member;
         });
         if (population.empty()) population.push_back({std::vector<size_t>(jobs.size())});
+        // An exploration probe with over a third of its nets still open in
+        // *every* seed gets an order restart before spending effort on children.
+        // The full screen and exhausted-budget contracts retain their budgets.
+        const bool poor_probe=grid.physical_rows && !exhausted && effort==n7::RouteEffort::Explore &&
+            std::all_of(population.begin(),population.end(),[](const Candidate& c){
+                return 3*size_t(std::count(c.genes.begin(),c.genes.end(),0))>c.genes.size();
+            });
         double mutation_probability=0.1;
-        for (int generation=1;generation<=max_generations && !grid.expired();++generation) {
+        int plateau=0;
+        double previous_best=0;
+        for (int generation=1;generation<=max_generations && !poor_probe && !grid.expired();++generation) {
             if (!probe) search_log("Generation ",generation);
             std::vector<double> cumulative;
             double sum=0;
             for (const auto& member:population) cumulative.push_back(sum+=member.fitness);
-            auto offspring=evaluate(generation,population_size,threads,[&](Population& worker) {
+            auto offspring=evaluate(generation,population_size,threads,[&](Population& worker,size_t) {
                 auto select=[&]() -> const Candidate& {
                     auto it=std::lower_bound(cumulative.begin(),cumulative.end(),worker.uniform()*sum);
                     return population[static_cast<size_t>(it-cumulative.begin())];
@@ -822,6 +894,9 @@ public:
             average/=population_size;
             const double best=population.front().fitness;
             if (!probe) search_log("Best fitness: ",best,", Average fitness: ",average);
+            plateau=best>previous_best ? 0 : plateau+1;
+            previous_best=best;
+            if (deep && !exhausted && plateau>=8) break;
             if (exhausted && generation==max_generations) *exhausted=true;
             if (((!exhausted && !deep) || std::all_of(population.front().genes.begin(),population.front().genes.end(),
                                           [](auto id){return id!=0;})) &&
@@ -829,6 +904,33 @@ public:
             mutation_probability=std::pow(10.0,2*(average/best-1));
         }
         if (grid.physical_rows) std::stable_sort(population.begin(),population.end(),[](const Candidate& a,const Candidate& b) {return a.fitness>b.fitness;});
+        if (grid.physical_rows && population.front().fitness<2 && !grid.expired()) {
+            // Preserve the greedy lineage (including its learned cut prices).
+            // Rebuild from fresh orders only after it leaves an open/illegal tree.
+            // Half the scouts give an unresolved net first access, the rest
+            // shuffle without precedence. Feed the best witness into the next wave.
+            const size_t scouts=std::max<size_t>(4,population_size/2);
+            const int waves=deep ? 8 : effort==n7::RouteEffort::Screen ? 4 : 1;
+            for (int wave=0;wave<waves && population.front().fitness<2 && !grid.expired();++wave) {
+                const auto& best=population.front();
+                std::vector<size_t> missing;
+                for (size_t i:net_ids) if (!best.genes[i]) missing.push_back(i);
+                auto fresh=evaluate(max_generations+1+wave,scouts,threads,[&](Population& worker,size_t slot) {
+                    Candidate member{std::vector<size_t>(jobs.size())};
+                    const auto policy=recovery_order(slot,wave,missing);
+                    worker.reroute(member,policy);
+                    return member;
+                });
+                if (fresh.empty()) break;
+                population.insert(population.end(),std::make_move_iterator(fresh.begin()),std::make_move_iterator(fresh.end()));
+                std::stable_sort(population.begin(),population.end(),[](const Candidate& a,const Candidate& b){return a.fitness>b.fitness;});
+                population.resize(std::min(population_size,population.size()));
+                if (population.front().fitness<2)
+                    combine_trees(population.front(),jobs.size()*(deep ? 32 : 8));
+                if (population.front().fitness>=2)
+                    search_log("net-order recovery closed jobs=",jobs.size()," wave=",wave+1);
+            }
+        }
         if (grid.physical_rows && population.front().fitness<2) finish_pairs(population);
         if (grid.physical_rows)
             search_log("incremental-cuts intercepts=",cut_intercepts," directed_rips=",cut_rips,

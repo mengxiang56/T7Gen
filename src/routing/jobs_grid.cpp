@@ -214,6 +214,8 @@ std::vector<Job> build_jobs(const Cell& cell, const Placement& p, bool build_tre
 
 Tracks::Tracks(int columns,int rows,int cap) : last(columns),top(rows>1 ? 12*rows-2 : 8),
     physical_rows(rows>1 ? rows:0),levels(physical_rows ? 2*cap+2 : 6),
+    halos(std::make_shared<HaloCache>(node_count())),same_net_halos(std::make_shared<HaloCache>(node_count())),
+    window_halos(std::make_shared<HaloCache>((last+1)*size_t(top+1))),
     occupied((node_count()+63)/64),blocked(occupied.size()),devices(occupied.size()) {}
 
 std::size_t Tracks::node_count() const {return (static_cast<std::size_t>(last)+1)*(top+1)*levels;}
@@ -251,27 +253,27 @@ bool Tracks::geometry_conflict(Node a,Node b,n7::NetRelation relation) const {
 }
 
 const std::vector<size_t>& Tracks::halo(Node n,n7::NetRelation relation) const {
-    // Published vectors are immutable and map insertion preserves their addresses.
     auto& cache=relation==n7::NetRelation::Same ? *same_net_halos : *halos;
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    auto [it,inserted]=cache.sites.try_emplace(n);
-    if (inserted) {
+    auto& slot=cache.at(index(n));
+    std::call_once(slot.ready,[&] {
+        std::vector<size_t> sites;
         // M0 pads only cover the adjacent half-CPP columns on this track.
         const int dc=n.z==1 ? 1:20, dt=n.z==1 ? 0:36;
         for (int c=std::max(0,n.col-dc);c<=std::min(last,n.col+dc);++c)
             for (int t=std::max(0,n.track-dt);t<=std::min(top,n.track+dt);++t)
-                if (geometry_conflict(n,{c,t,n.z},relation)) it->second.push_back(index({c,t,n.z}));
+                if (geometry_conflict(n,{c,t,n.z},relation)) sites.push_back(index({c,t,n.z}));
         if (n.z==0 && cpo_pairs) {
             // A PO domain can extend beyond the local spacing halo.
             int id=index(n);
             for (auto [a,b]:*cpo_pairs) {
                 int other=a==id ? b : b==id ? a : -1;
                 if (other>=0 && std::abs(other/levels/(last+1)-n.track)>dt)
-                    it->second.push_back(other);
+                    sites.push_back(other);
             }
         }
-    }
-    return it->second;
+        slot.sites=std::move(sites);
+    });
+    return slot.sites;
 }
 
 void Tracks::mark_keepout(Bits& bits,Node n,n7::NetRelation relation) const {

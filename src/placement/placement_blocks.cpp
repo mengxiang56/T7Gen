@@ -69,10 +69,21 @@ std::vector<Placement> partial_placement(const Cell& cell, const std::vector<siz
 }
 
 using BlockOrder=std::vector<std::vector<size_t>>;
+struct LayoutCohort {
+    std::vector<std::vector<Placement>> assignments;
+    std::optional<Placement> accepted;
+
+    bool flush(const PlacementFeedback& feedback) {
+        accepted=placement::route_width_cohort(assignments,feedback);
+        return accepted.has_value();
+    }
+};
+
 struct OrderSearch {
     // Patterns stored in the canonical horizontal orientation for this row assignment.
     std::map<BlockOrder,std::vector<std::vector<bool>>> flips;
     std::set<placement::PackingKey> submitted;
+    std::set<placement::PackingKey> compact_submitted;
     bool exhausted=false;
 };
 
@@ -80,11 +91,11 @@ struct OrderSearch {
 // its order quota and retry state, and returns true when a placement is accepted.
 void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& groups,
                  const std::vector<Placement>& blocks, int nrows, int fixed_width_nm,
-                 const PlacementFeedback* feedback,
-                 const std::function<bool(const std::vector<int>&,unsigned,OrderSearch&)>& visit) {
+                 const PlacementFeedback* feedback,LayoutCohort& cohort,
+                 const std::function<bool(const std::vector<int>&,unsigned,OrderSearch&,bool)>& visit) {
     if (cancelled(feedback)) return;
     OrderSearch single_pass;
-    if (nrows==1) { visit(std::vector<int>(groups.size()),10,single_pass); return; }
+    if (nrows==1) { visit(std::vector<int>(groups.size()),10,single_pass,true); return; }
     const bool enumerate=feedback!=nullptr;
     z3::context c;
     z3::optimize opt(c);
@@ -363,11 +374,11 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
                         const auto& v=batch[i];
                         std::ostringstream line;
                         line<<"row-search assignment="<<visited+i+1<<" round="<<(quota==2 ? 1:2)
-                            <<" quota="<<quota<<" previous_orders="<<(search.flips.size()+search.submitted.size())
+                            <<" quota="<<quota<<" previous_orders="<<(search.flips.size()+search.submitted.size()+search.compact_submitted.size())
                             <<" crossing_terminals="<<v.score[7]<<" rows=";
                         for (size_t j=0;j<v.rows.size();++j) line<<(j?",":"")<<v.rows[j];
                         search_log(line.str());
-                        if (visit(v.rows,quota,search)) return;
+                        if (visit(v.rows,quota,search,i+1==end)) return;
                     }
                 }
             }
@@ -380,7 +391,28 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
     for (;;) {
         if (cancelled(feedback)) return;
         placement::remaining(opt,feedback);
-        auto status=opt.check();
+        // For three or more rows, proving even the next assignment's rank can
+        // be expensive. Give lookahead a short slice while routable work waits.
+        const bool pending=!cohort.assignments.empty();
+        if (pending) {
+            auto until=std::min(feedback->deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(250));
+            PlacementFeedback lookahead{until,{}};
+            placement::remaining(opt,&lookahead);
+        }
+        const auto status=opt.check();
+        if (pending) {
+            const bool proven=status==z3::sat &&
+                z3::eq(opt.lower(*cost_handle).simplify(),opt.get_model().eval(terminal_cost).simplify());
+            if (feedback->deadline==std::chrono::steady_clock::time_point::max()) {
+                z3::params defaults(c);
+                defaults.set("timeout",0u);
+                opt.set(defaults);
+            }
+            if (!proven) {
+                if (cohort.flush(*feedback) || status==z3::unsat) return;
+                continue; // Retry with the remaining cell budget.
+            }
+        }
         if (status==z3::unsat && number) return;
         if (status!=z3::sat) throw std::runtime_error(status==z3::unsat
             ? "row-assignment constraints are infeasible" : "row-assignment solver unknown/timeout");
@@ -402,7 +434,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
             search_log(line.str());
         }
         OrderSearch search;
-        if (visit(result,10,search) || !enumerate) return;
+        if (visit(result,10,search,false) || !enumerate) return;
         opt.add(z3::mk_or(different));
     }
 }
@@ -525,12 +557,10 @@ void constrain_h240_od_edges(z3::optimize& opt,const std::vector<Placement>& blo
 // Combine local block layouts for this row assignment. Return the accepted cell
 // placement, or an empty result so the row solver can continue enumeration.
 std::optional<Placement> global_placement(const Cell& cell, const std::vector<Placement>& blocks,
-                           const placement::BlockAlternatives& alternatives, const std::vector<int>& rows,
+                           const std::vector<int>& rows,
                            int nrows,const PlacementFeedback* feedback,const Config& config,
                            unsigned order_limit,OrderSearch& search) {
     if (cancelled(feedback)) return std::nullopt;
-    if (feedback && nrows>1 && config.global_placer=="sa")
-        return placement::route_sa(cell,alternatives,rows,config,*feedback,order_limit,search.submitted);
     if (config.complex_channel && config.rows==1 &&
         cell.devices.size()>24 && blocks.size()>=5 && blocks.size()<=14) {
         auto result=n7::order_blocks(blocks);
@@ -737,8 +767,32 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
         if (multi_h240) search_log("local result block=",candidates.size()-1," candidates=",candidates.back().size(),
                                    " width_columns=",candidates.back().front().width);
     }
+    // A shorter split-gate block can require two contacts at a gate site.
+    // Compare the shared-gate optimum with shorter Euler paths only when
+    // there is a real width tradeoff. Rank both archives at the routed width.
+    const bool use_portfolio=feedback && multi_h240 && config.global_placer=="sa" && !config.negotiated_routing;
+    std::vector<std::vector<Placement>> compact;
+    if (use_portfolio && std::any_of(candidates.begin(),candidates.end(),[](const auto& choices) {
+        return std::any_of(choices.begin()+1,choices.end(),[&](const auto& p){return p.width<choices.front().width;});
+    })) {
+        compact=candidates;
+        for (size_t i=0;i<candidates.size();++i) {
+            auto& choices=candidates[i];
+            const int width=choices.front().width;
+            choices.erase(std::remove_if(choices.begin(),choices.end(),[&](const auto& p){return p.width<width;}),choices.end());
+            auto& shapes=compact[i];
+            std::stable_sort(shapes.begin(),shapes.end(),[](const auto& a,const auto& b){return a.width<b.width;});
+        }
+    }
+    // If most blocks have several internal geometries, sample both compact
+    // objectives on the first pass. Otherwise spend that effort on the next
+    // row assignment, where the many fixed-shape blocks can move independently.
+    const auto flexible=std::count_if(compact.begin(),compact.end(),[](const auto& shapes){return shapes.size()>1;});
+    const bool shape_rich=size_t(flexible)*2>=compact.size();
+    const bool distinct=!compact.empty();
     std::vector<Placement> blocks;
-    for (const auto& local:candidates) blocks.push_back(local.front());
+    for (const auto& shapes:config.fixed_width_nm && distinct ? compact : candidates)
+        blocks.push_back(shapes.front());
     const int usable = std::min(static_cast<int>(blocks.size()), config.rows);
     std::optional<Placement> result;
     if (feedback && config.sat_fallback && config.rows==2 && usable==2 && config.fixed_width_nm) {
@@ -751,13 +805,25 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
         if (!cancelled(feedback) && !seeds.empty() && feedback->finish_seed_batch)
             if (auto accepted=feedback->finish_seed_batch()) return *accepted;
     }
-    assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search) {
+    LayoutCohort cohort;
+    assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,cohort,[&](const auto& rows,unsigned quota,OrderSearch& search,bool end_of_round) {
         if (cancelled(feedback)) return true;
         search_log("RowAssignmentCluster : ",cell.name," : ",usable);
         for (size_t i=0;i<rows.size();++i) search_log("cluster_",i," : ",rows[i]);
-        result=global_placement(cell,blocks,candidates,rows,usable,feedback,config,quota,search);
+        if (feedback && usable>1 && config.global_placer=="sa") {
+            const unsigned orders=distinct ? quota/2 : quota;
+            cohort.assignments.push_back(placement::sa_layouts(cell,candidates,rows,config,*feedback,orders,search.submitted,distinct && orders==1));
+            if (distinct)
+                cohort.assignments.push_back(placement::sa_layouts(cell,compact,rows,config,*feedback,shape_rich ? std::max(2u,orders) : orders,search.compact_submitted));
+            // Bound placement lookahead and the amount of narrow work ahead of
+            // a wider routable candidate. Fixed-width assignments need no lookahead.
+            if (cohort.assignments.size()>=4 || end_of_round || config.fixed_width_nm)
+                return cohort.flush(*feedback);
+        } else result=global_placement(cell,blocks,rows,usable,feedback,config,quota,search);
         return result.has_value();
     });
+    if (!cohort.accepted && !cohort.assignments.empty()) cohort.flush(*feedback);
+    if (cohort.accepted) return std::move(*cohort.accepted);
     if (!result) throw std::runtime_error("all eligible row assignments and bounded block orders exhausted");
     return std::move(*result);
 }

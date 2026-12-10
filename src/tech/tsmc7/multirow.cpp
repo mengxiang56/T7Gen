@@ -31,13 +31,19 @@ RouteEffort screen_effort(const Placement& p,const Config& cfg) {
 
 // Charge only Deep routing time to the placement search's escalation budget.
 class DeepRouteBudget {
-    static constexpr unsigned max_trials=12;
+    const unsigned workers;
+    const size_t max_trials;
     using Device=std::tuple<int,int,bool,std::string,std::string,std::string>;
     std::set<std::pair<int,std::vector<Device>>> placements;
     Clock::duration remaining;
 public:
-    explicit DeepRouteBudget(int seconds)
-        :remaining(seconds ? std::chrono::milliseconds(400LL*seconds):max_trials*route_budget(RouteEffort::Deep).wall) {}
+    explicit DeepRouteBudget(int seconds,unsigned layout_workers=1)
+        :workers(std::clamp(layout_workers,1u,std::max(1u,std::thread::hardware_concurrency()))),
+         max_trials(size_t(12)*workers) {
+        const auto all_trials=std::chrono::duration_cast<std::chrono::milliseconds>(12*route_budget(RouteEffort::Deep).wall);
+        const auto per_worker=seconds ? std::min(all_trials,std::chrono::milliseconds(400LL*seconds)) : all_trials;
+        remaining=per_worker*workers;
+    }
     std::optional<Clock::time_point> begin(const Placement& p,int missing,bool access_failed,
                                           Clock::time_point now,Clock::time_point deadline) {
         if (placements.size()>=max_trials || remaining<=Clock::duration::zero() || now>=deadline ||
@@ -49,7 +55,12 @@ public:
         }
         std::sort(devices.begin(),devices.end());
         if (!placements.emplace(p.width,std::move(devices)).second) return {};
-        return std::min({deadline,now+remaining,now+route_budget(RouteEffort::Deep).wall});
+        // The ledger is charged in worker time. Give parallel near misses
+        // independent slices; a single reservation used to hide the remaining
+        // allowance from the other workers in the same width batch.
+        auto slice=remaining;
+        if (workers>1) slice/=max_trials+1-placements.size();
+        return std::min({deadline,now+slice,now+route_budget(RouteEffort::Deep).wall});
     }
     void charge(Clock::duration elapsed) {remaining-=elapsed;}
 };
@@ -435,11 +446,12 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                " router=",cfg.negotiated_routing ? "pathfinder" : "population",
                " layout_workers=",layout_workers," async_sat_workers=",async_sat_workers);
     const std::string prefix=cfg.output.string()+cell.name;
-    std::set<std::vector<std::tuple<int,int,bool,std::string,std::string,std::string>>> seen;
+    using DeviceKey=std::vector<std::tuple<int,int,bool,std::string,std::string,std::string>>;
+    std::set<std::pair<int,DeviceKey>> seen;
     unsigned seed=1;
     if (auto env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
     unsigned trials=0;
-    DeepRouteBudget deep_budget(cfg.seconds);
+    DeepRouteBudget deep_budget(cfg.seconds,cfg.sat_fallback ? 1 : layout_workers);
     const auto* layout_cancel=cfg.emit_route_alternatives ? &abort_sat : &cancel_flag;
     auto accept=[&](const Placement& p,const std::vector<NetRoute>& routes,const std::vector<CutPlan>* whole_cell_cuts,
                     const std::vector<CutPlan>* local_window_cuts,const std::string& id,unsigned route_seed,int cross,const std::set<int>& occupied,bool wrote,bool* access_failed=nullptr) {
@@ -598,7 +610,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     auto evaluate_layout=[&](const Placement& model) {
         if (stop_search()) return false;
         Timer evaluate{evaluation_time,state_mu};
-        decltype(seen)::key_type key;
+        DeviceKey key;
         std::map<std::string,std::set<int>> spans;
         std::set<int> occupied;
         for (auto band:{&model.n,&model.p}) for (auto& d:*band) {
@@ -612,7 +624,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         std::sort(key.begin(),key.end());
         {
             std::lock_guard lock(state_mu);
-            if (!seen.insert(std::move(key)).second) return false;
+            if (!seen.emplace(model.width,std::move(key)).second) return false;
         }
         int cross=0;
         for (auto& entry:spans) cross+=entry.second.size()>1;
@@ -649,7 +661,8 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         // The SA pool has already explored row translations. Try each distinct
         // contact/PO mode once before moving to the next ranked packing.
         const unsigned variants=p.packed_rows ? (cfg.sat_fallback ? 2u:4u):16u;
-        for (unsigned variant=0;variant<variants && Clock::now()<deadline;++variant) {
+        for (unsigned attempt=0;attempt<variants && Clock::now()<deadline;++attempt) {
+            const unsigned variant=p.packed_rows && !cfg.sat_fallback ? (attempt+variants-1)%variants : attempt;
             if (stop_search()) break;
             p=base;
             std::vector<int> shifts;

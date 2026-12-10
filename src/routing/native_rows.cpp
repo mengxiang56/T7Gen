@@ -120,6 +120,17 @@ struct n7::RowRouteInputs {
     std::vector<CpoEndpoint> endpoints;
 };
 
+// Count remaining branches after FEOL sharing, with a scarcity surcharge
+// for each required group. Twelve gives exact weights for 1-4 access sites.
+int n7::contact_demand(const RowRouteInputs& prepared) {
+    int demand=0;
+    for (const auto& job:prepared.jobs) {
+        demand+=12*(int(job.contacts.size())-1+job.external);
+        for (const auto& group:job.contacts) demand+=12/std::max(1,int(group.size()));
+    }
+    return demand;
+}
+
 const std::vector<Job>& routing_detail::row_jobs(const n7::RowRouteInputs& prepared) {
     return prepared.jobs;
 }

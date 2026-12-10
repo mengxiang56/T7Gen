@@ -108,15 +108,14 @@ public:
         return (cancel && cancel->load(std::memory_order_relaxed)) ||
                (physical_rows && std::chrono::steady_clock::now() >= deadline);
     }
-    struct HaloCache {
-        std::mutex mutex;
-        std::map<Node,std::vector<size_t>> sites;
+    // Grid geometry is immutable during a population search. Cache each
+    // node independently so workers reading unrelated halos never serialize.
+    struct Halo {
+        std::once_flag ready;
+        std::vector<size_t> sites;
     };
-    std::shared_ptr<HaloCache> halos=std::make_shared<HaloCache>();
-    std::shared_ptr<HaloCache> same_net_halos=std::make_shared<HaloCache>();
-    // Each window references its immutable list of VIA1/M2 blockers in the
-    // shared cache. Only the list of registered pins is private to a grid.
-    std::shared_ptr<HaloCache> window_halos=std::make_shared<HaloCache>();
+    using HaloCache=std::vector<Halo>;
+    std::shared_ptr<HaloCache> halos,same_net_halos,window_halos;
     using PinWindows=std::vector<const std::vector<size_t>*>;
     std::vector<PinWindows> pins;
     const std::vector<size_t>& window_blockers(int col,int track) const;
@@ -219,6 +218,13 @@ struct Congestion {
 Row row_columns(const std::vector<Placed>& devices);
 void make_spanning_tree(Job& job);
 std::vector<Job> build_jobs(const Cell& cell, const Placement& p, bool build_tree=true);
+struct NetOrder {
+    bool scarcity=true;
+    std::optional<size_t> first{};
+    void apply(std::vector<size_t>& shuffled,const Tracks&,const std::vector<Job>&,
+               const std::vector<size_t>& genes) const;
+};
+NetOrder recovery_order(size_t slot,unsigned wave,const std::vector<size_t>& missing);
 void price_access_group(const Tracks&,const Access&,std::vector<int>& costs);
 void add_corridor_prices(const Tracks::Bits& keepout,std::vector<int>& prices);
 int level(Node n);

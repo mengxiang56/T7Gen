@@ -1,3 +1,4 @@
+#include "tech/tsmc7/layout.hpp"
 #include "model_pool.hpp"
 #include "placement/single_block.hpp"
 #include "placement/placement_internal.hpp"
@@ -270,6 +271,18 @@ std::vector<Placement> local_candidates(const Cell& part,const Cell& whole,const
         if (!candidates.empty()) return candidates;
     }
     PlacementFeedback bounded{end,{}};
-    return {solve_single_block(part,&whole,&bounded,false,true,block_index)};
+    auto primary=solve_single_block(part,&whole,&bounded,false,true,block_index);
+    std::vector<Placement> choices{primary};
+    if (feedback && config.global_placer=="sa" && !config.negotiated_routing && part.devices.size()>2 && std::max(p,part.devices.size()-p)<=4) {
+        // SA can change an internal diffusion order only if the local archive
+        // exposes it. Keep the solver optimum along with distinct Euler faces.
+        auto paths=euler_candidates(part,whole,end);
+        const auto nf=n7::stripe(primary.n), pf=n7::stripe(primary.p);
+        for (auto& path:paths) {
+            if (n7::stripe(path.n)==nf && n7::stripe(path.p)==pf) continue;
+            choices.push_back(std::move(path));
+        }
+    }
+    return choices;
 }
 }

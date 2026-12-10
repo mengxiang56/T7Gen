@@ -17,27 +17,28 @@ bool window_open(const std::vector<size_t>& blockers,const Tracks::Bits& used) {
 } // namespace
 
 const std::vector<size_t>& Tracks::window_blockers(int col,int t) const {
-    std::lock_guard<std::mutex> lock(window_halos->mutex);
-    auto [it,fresh]=window_halos->sites.try_emplace(Node{col,t,3});
-    auto& hits=it->second;
-    if (!fresh) return hits;
-    const int w=n7::x(last)+n7::pitch,h=physical_rows*n7::height;
-    const int px=n7::x(col),k=n7::y(t);
-    const n7::Rectangle cut{51,n7::m1_mask(col),px-20,k-20,px+20,k+20};
-    const n7::Rectangle pad{32,(k/80)%2 ? 255:256,px-80,k-20,px+80,k+20};
-    // Bound the scan even for inward-slid M2: full bar + end gap + access
-    // pad radius in X, largest forbidden parallel gap plus pad width in Y.
-    constexpr int dc=(368+232+80)/(n7::pitch/2)+1, dt=(758+40)/40+1;
-    for (int row=std::max(0,t-dt);row<=std::min(top,t+dt);++row)
-        for (int c=std::max(0,col-dc);c<=std::min(last,col+dc);++c)
-            for (int z=4;z<=5 && z<levels;++z) {
-                auto other=n7::footprint(c,row,z,w,h);
-                // Each printed VIA1 has a colored cut and its coincident
-                // mask-250 copy. Coverage by that copy always conflicts
-                // with the colored cut at the same location.
-                if (n7::track_conflict(z==4 ? cut:pad,other)) hits.push_back(index({c,row,z}));
-            }
-    return hits;
+    auto& slot=window_halos->at(size_t(t)*(last+1)+col);
+    std::call_once(slot.ready,[&] {
+        std::vector<size_t> hits;
+        const int w=n7::x(last)+n7::pitch,h=physical_rows*n7::height;
+        const int px=n7::x(col),k=n7::y(t);
+        const n7::Rectangle cut{51,n7::m1_mask(col),px-20,k-20,px+20,k+20};
+        const n7::Rectangle pad{32,(k/80)%2 ? 255:256,px-80,k-20,px+80,k+20};
+        // Bound the scan even for inward-slid M2: full bar + end gap + access
+        // pad radius in X, largest forbidden parallel gap plus pad width in Y.
+        constexpr int dc=(368+232+80)/(n7::pitch/2)+1, dt=(758+40)/40+1;
+        for (int row=std::max(0,t-dt);row<=std::min(top,t+dt);++row)
+            for (int c=std::max(0,col-dc);c<=std::min(last,col+dc);++c)
+                for (int z=4;z<=5 && z<levels;++z) {
+                    auto other=n7::footprint(c,row,z,w,h);
+                    // Each printed VIA1 has a colored cut and its coincident
+                    // mask-250 copy. Coverage by that copy always conflicts
+                    // with the colored cut at the same location.
+                    if (n7::track_conflict(z==4 ? cut:pad,other)) hits.push_back(index({c,row,z}));
+                }
+        slot.sites=std::move(hits);
+    });
+    return slot.sites;
 }
 
 Tracks::PinWindows Tracks::pin_windows(int col,int bottom,int stem_top,const Bits& used) const {
