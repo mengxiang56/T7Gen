@@ -26,13 +26,14 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry&,int width,int 
 struct SatRoute;
 struct WindowBudget;
 struct RowRouteInputs;
-enum class RouteEffort { Screen, Deep };
+enum class RouteEffort { Explore, Screen, Deep };
 struct RouteBudget {
     size_t population;
     int generations;
     std::chrono::seconds wall;
 };
 constexpr RouteBudget route_budget(RouteEffort effort) {
+    if (effort==RouteEffort::Explore) return {8,3,std::chrono::seconds(3)};
     return effort==RouteEffort::Deep ? RouteBudget{48,64,std::chrono::seconds(45)}
                                     : RouteBudget{16,12,std::chrono::seconds(5)};
 }

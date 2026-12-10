@@ -341,6 +341,38 @@ Tracks::Neighbors Tracks::neighbors(Node a) const {
     return out;
 }
 
+// Price both the M0 landing and the first available even-column M1 exits.
+// Several equivalent landings can lead to the same vertical stripe.
+void price_access_group(const Tracks& grid,const Access& group,std::vector<int>& costs) {
+    auto open=[&](Node n){return !Tracks::has(grid.blocked,grid.index(n));};
+    const int free=std::count_if(group.begin(),group.end(),[&](Node n){return open({n.col,n.track,1});});
+    if (!free) return;
+    const int penalty=free==1 ? 4096:128/free+1;
+    std::set<Node> exits;
+    for (Node n:group) {
+        Node pad{n.col,n.track,1};
+        if (!open(pad)) continue;
+        for (auto k:grid.halo(pad,n7::NetRelation::Different))
+            costs[k]=std::min(16384,costs[k]+penalty);
+        for (int col=n.col-n.col%2;col<=n.col+n.col%2;col+=2) {
+            Node m1{col,n.track,3};
+            if (open({col,n.track,1}) && open({col,n.track,2}) && open(m1)) exits.insert(m1);
+        }
+    }
+    if (!exits.empty()) {
+        const int price=24/static_cast<int>(exits.size());
+        for (Node m1:exits)
+            for (auto k:grid.halo(m1,n7::NetRelation::Different)) costs[k]+=price;
+    }
+}
+
+void add_corridor_prices(const Tracks::Bits& keepout,std::vector<int>& prices) {
+    // Count each incumbent tree once at each site in its spacing halo.
+    for (size_t word=0;word<keepout.size();++word)
+        for (auto bits=keepout[word];bits;bits&=bits-1)
+            prices[64*word+__builtin_ctzll(bits)]+=24;
+}
+
 int level(Node n) {return (n.z+1)/2;}
 int distance(Node a,Node b) {
     return std::abs(a.col-b.col)+3*std::abs(a.track-b.track)+5*std::abs(level(a)-level(b));

@@ -143,7 +143,11 @@ PackedRow pack(const Circuit& circuit,const Row& row) {
                 out.gates[side][x/2]=d.pins[1];
                 for (int k:{0,1,2}) {
                     int net=d.pins[k];
-                    if (k!=1) out.diffusions[side][(x+k)/2]=net;
+                    if (k!=1) {
+                        auto& diffusion=out.diffusions[side][(x+k)/2];
+                        if (diffusion==net) continue; // one shared physical diffusion
+                        diffusion=net;
+                    }
                     // Either polarity can be the second half of a shared gate.
                     if (k==1 && other==net) continue;
                     if (circuit.signal[net]) out.nets[net].add(x+k);
@@ -168,10 +172,11 @@ PackedRow pack(const Circuit& circuit,const Row& row) {
 
 struct Score {
     int bridges=0, width=0, violations=0, breaks=0, splits=0, common=0, crossing=0, peak=0, run=0;
-    long long hpwl=0;
-    long long cost() const {
-        return 800LL*violations+24LL*width+20LL*breaks+4LL*splits-8LL*(common+bridges)+
-               6LL*crossing+12LL*std::max(0,peak-4)+4LL*run+hpwl;
+    int branches=0;
+    long long hpwl=0, fanout_cost=0;
+    long long cost(bool fanout) const {
+        return 800LL*violations+12LL*width+8LL*breaks+12LL*splits+36LL*branches+
+               16LL*crossing+24LL*std::max(0,peak-4)+8LL*run+3LL*(hpwl+(fanout ? fanout_cost:0));
     }
 };
 
@@ -214,7 +219,7 @@ Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fix
                 return n ? n:band.gates[1-near][site];
             };
             const int net=owner(row);
-            if (net && net==owner(below)) {++s.common; ++merged[net];}
+            if (circuit.signal[net] && net==owner(below)) {++s.common; ++merged[net];}
         }
     }
     for (size_t net=1;net<circuit.signal.size();++net) {
@@ -229,6 +234,9 @@ Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fix
             most=std::max(most,span.count);
         }
         if (!total) continue;
+        const int branches=std::max(0,total-merged[net]-1);
+        s.branches+=branches;
+        s.fanout_cost+=1LL*branches*(hi-lo)/3+1LL*branches*(branches-1);
         s.crossing+=std::max(0,total-most-merged[net]);
         // A row pitch is about eight horizontal half-CPP columns.
         s.hpwl+=hi-lo+8LL*(last_row-first_row);
@@ -333,7 +341,7 @@ bool move_between(Row& wider,Row& narrower,std::mt19937& rng) {
 
 std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternatives& alternatives,
         const std::vector<int>& rows,const Config& cfg,const PlacementFeedback& feedback,
-        unsigned seed,unsigned quota,const std::set<PackingKey>& submitted) {
+        unsigned seed,unsigned quota,const std::set<PackingKey>& submitted,bool fanout) {
     auto expired=[&]{return (feedback.cancelled && feedback.cancelled()) || Clock::now()>=feedback.deadline;};
     if (expired()) return {};
     const Circuit circuit(alternatives);
@@ -346,15 +354,15 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
     using Rank=std::pair<long long,PackingKey>;
     std::map<Rank,PackedCandidate> pool;
     auto collect=[&](const auto& state,const auto& packed,const Score& s) {
-        if (s.violations || (pool.size()==capacity && s.cost()>pool.rbegin()->first.first)) return;
+        if (s.violations || (pool.size()==capacity && s.cost(fanout)>pool.rbegin()->first.first)) return;
         auto key=signature(circuit,state,packed,s.width);
-        Rank rank{s.cost(),key};
+        Rank rank{s.cost(fanout),key};
         if (submitted.count(key) || pool.count(rank)) return;
         auto p=materialize(circuit,state,packed,s.width);
         int islands=printed_islands(p,cfg.rows);
         if (islands<0) return;
         pool.emplace(std::move(rank),PackedCandidate{std::move(p),std::move(key),s.breaks,islands,s.common,s.bridges,
-                     s.crossing,s.peak,s.run,false,false});
+                     s.crossing,s.peak,s.run,s.branches,s.fanout_cost,false,false});
         if (pool.size()>capacity) pool.erase(std::prev(pool.end()));
     };
     // Fixed work per restart makes the archive independent of machine speed.
@@ -396,7 +404,7 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
             auto score=evaluate(circuit,packed,fixed);
             collect(state,packed,score);
             const double t=std::exp(-5.0*i/steps)*500;
-            const auto delta=score.cost()-current.cost();
+            const auto delta=score.cost(fanout)-current.cost(fanout);
             if (delta<=0 || std::generate_canonical<double,32>(rng)<std::exp(-double(delta)/t))
                 current=score;
             else {
@@ -407,6 +415,7 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
             }
         }
     }
+    // Within the feasible group, preserve the archive's routing-demand order.
     std::vector<PackedCandidate> result;
     for (auto& entry:pool) {
         if (expired()) return {};
@@ -416,44 +425,123 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
     }
     std::stable_sort(result.begin(),result.end(),[](const auto& a,const auto& b) {
         auto rank=[](const auto& c) {
-            return std::make_tuple(!c.route_inputs,c.double_mp,c.layout.width,c.od_islands,
-                                   -(c.common_gates+c.md_bridges),c.cut_peak,c.high_run);
+            return std::make_pair(!c.route_inputs,c.double_mp);
         };
         return rank(a)<rank(b);
     });
     if (result.size()>quota) result.resize(quota);
     return result;
 }
+
+namespace {
+// Each maximal diffusion-sharing run can be mirrored as a unit. Retain
+// its gate sequence so all poly components and device sites stay put.
+struct Island {
+    bool high;
+    size_t first,end;
+};
+
+std::vector<Island> reversible_islands(const Placement& p) {
+    std::vector<Island> out;
+    for (bool high:{false,true}) {
+        const auto& band=high ? p.p:p.n;
+        for (size_t first=0;first<band.size();) {
+            size_t end=first+1;
+            while (end<band.size() && band[end].row==band[first].row &&
+                   band[end].x==band[end-1].x+2) ++end;
+            bool same=true,changed=false;
+            for (size_t i=first;i<end;++i) {
+                const auto& a=band[i];
+                const auto& b=band[first+(end-1-i)];
+                same &= a.fet.gate==b.fet.gate;
+                changed |= (a.flipped ? a.fet.source:a.fet.drain)!=(b.flipped ? b.fet.drain:b.fet.source);
+            }
+            if (same && changed) out.push_back({high,first,end});
+            first=end;
+        }
+    }
+    return out;
+}
+}
+
+std::vector<Placement> diffusion_phases(const Placement& p,unsigned seed,unsigned count) {
+    const auto islands=reversible_islands(p);
+    std::vector<Placement> result;
+    if (islands.empty()) return result;
+    std::mt19937 rng(seed);
+    for (unsigned i=0;i<count;++i) {
+        Placement changed=p;
+        auto order=islands;
+        std::shuffle(order.begin(),order.end(),rng);
+        size_t flips=1+rng()%std::max<size_t>(1,order.size()/2);
+        for (size_t j=0;j<flips;++j) {
+            const auto& run=order[j];
+            auto& band=run.high ? changed.p:changed.n;
+            const int axis=band[run.first].x+band[run.end-1].x;
+            for (size_t id=run.first;id<run.end;++id) {
+                band[id].x=axis-band[id].x;
+                band[id].flipped=!band[id].flipped;
+            }
+            std::reverse(band.begin()+run.first,band.begin()+run.end);
+        }
+        result.push_back(std::move(changed));
+        if (islands.size()==1) break;
+    }
+    return result;
+}
+
 std::optional<Placement> route_sa(const Cell& cell,const BlockAlternatives& alternatives,
         const std::vector<int>& rows,const Config& cfg,const PlacementFeedback& feedback,
         unsigned order_limit,std::set<PackingKey>& submitted) {
     unsigned seed=1;
     if (auto env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
     if (submitted.size()>=order_limit) return std::nullopt;
-    unsigned quota=order_limit-submitted.size();
-    auto pool=sa_candidates(cell,alternatives,rows,cfg,feedback,seed+submitted.size(),quota,submitted);
+    const unsigned quota=order_limit-submitted.size();
+    const unsigned search_seed=seed+submitted.size();
+    auto pool=sa_candidates(cell,alternatives,rows,cfg,feedback,search_seed,quota,submitted);
+    const bool multirow_population=cfg.rows>=2 && !cfg.negotiated_routing;
+    // Reserve room for both objectives, even when both archives found
+    // the same minimum. Each packing key consumes the order quota once.
+    if (!pool.empty() && multirow_population && quota>1) {
+        auto excluded=submitted;
+        excluded.insert(pool.front().key);
+        auto fanout=sa_candidates(cell,alternatives,rows,cfg,feedback,search_seed,quota/2,excluded,true);
+        for (const auto& c:fanout) {
+            auto duplicate=std::find_if(pool.begin(),pool.end(),[&](const auto& prior){return prior.key==c.key;});
+            if (duplicate!=pool.end()) pool.erase(duplicate);
+        }
+        pool.insert(pool.begin()+1,std::make_move_iterator(fanout.begin()),std::make_move_iterator(fanout.end()));
+        if (pool.size()>quota) pool.resize(quota);
+    }
     if (Clock::now()>=feedback.deadline) throw std::runtime_error("SA block placement deadline expired");
     search_log("sa-pool candidates=",pool.size()," quota=",quota);
-    auto submit=[&](const PackedCandidate& c) {
+    // Route the ranked packings first, then try electrical phases at the same width.
+    std::vector<Placement> layouts;
+    layouts.reserve(pool.size());
+    for (auto& c:pool) layouts.push_back(std::move(c.layout));
+    if (multirow_population) {
+        for (size_t i=0;i<pool.size();++i) {
+            auto phases=diffusion_phases(layouts[i],search_seed+pool.size()+i,3);
+            for (auto& p:phases) layouts.push_back(std::move(p));
+        }
+    }
+    auto submit=[&](size_t i) {
+        const auto& c=pool[i];
         submitted.insert(c.key);
-        search_log("sa-placement width_cpp=",n7::width(c.layout)/n7::pitch," od_breaks=",c.breaks,
+        search_log("sa-placement width_cpp=",n7::width(layouts[i])/n7::pitch," od_breaks=",c.breaks,
                    " od_islands=",c.od_islands," common_gates=",c.common_gates," md_bridges=",c.md_bridges,
+                   " signal_branches=",c.branches," fanout_cost=",c.fanout_cost,
                    " crossing_terminals=",c.crossing," cut_peak=",c.cut_peak," high_run=",c.high_run,
                    " route_inputs=",c.route_inputs," mandatory_double_mp=",c.double_mp);
     };
     if (feedback.try_route_batch && pool.size()>1) {
-        std::vector<Placement> batch;
-        batch.reserve(pool.size());
-        for (auto& c:pool) {
-            submit(c);
-            batch.push_back(std::move(c.layout));
-        }
-        return feedback.try_route_batch(batch);
+        for (size_t i=0;i<pool.size();++i) submit(i);
+        return feedback.try_route_batch(layouts);
     }
-    for (const auto& c:pool) {
+    for (size_t i=0;i<layouts.size();++i) {
         if ((feedback.cancelled && feedback.cancelled()) || Clock::now()>=feedback.deadline) break;
-        submit(c);
-        if (feedback.try_route(c.layout)) return c.layout;
+        if (i<pool.size()) submit(i);
+        if (feedback.try_route(layouts[i])) return std::move(layouts[i]);
     }
     return std::nullopt;
 }

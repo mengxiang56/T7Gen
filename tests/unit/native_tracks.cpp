@@ -122,6 +122,57 @@ void check_dynamic_tree() {
             "coincident group endpoints reserve both the contact and its pad");
 }
 
+void check_corridor_search() {
+    Tracks grid(18,2,2);
+    std::vector<int> costs(grid.node_count());
+    price_access_group(grid,{{5,4,0}},costs);
+    require(costs[grid.index({4,4,3})]==12 && costs[grid.index({6,4,3})]==12,
+            "a gate has two distinct first M1 exits");
+    Tracks::mark(grid.blocked,grid.index({4,4,2}));
+    std::fill(costs.begin(),costs.end(),0);
+    price_access_group(grid,{{5,4,0},{6,4,0}},costs);
+    require(!costs[grid.index({4,4,3})] && costs[grid.index({6,4,3})]==24 &&
+            costs[grid.index({5,4,1})]>0,"coincident reachable exits share one scarcity price");
+
+    // Two parallel M0 corridors with open endpoints. A tree using the
+    // interior of the shorter corridor can be displaced, or avoided.
+    for (int t=0;t<=grid.top;++t) for (int c=0;c<=grid.last;++c)
+        Tracks::mark(grid.blocked,grid.index({c,t,2}));
+    Job flexible{"load",{{{2,4,0},{2,8,0}},{{12,4,0},{14,8,0}}},false,{}};
+    make_spanning_tree(flexible);
+    for (const auto& group:flexible.contacts) for (Node n:group) Tracks::mark(grid.devices,grid.index(n));
+    auto direct=route_job(grid,flexible,{0});
+    require(direct && direct->terminals.front().y==4*18,"control uses the shorter M0 corridor");
+    Tracks::Bits crossing(grid.blocked.size());
+    grid.mark_keepout(crossing,{8,4,1});
+    std::fill(costs.begin(),costs.end(),0);
+    add_corridor_prices(crossing,costs);
+    auto priced=grid;
+    priced.cut_prices=&costs;
+    auto detour=route_job(priced,flexible,{0});
+    require(detour && detour->terminals.front().y==8*18,"soft interior conflict steers the insertion probe");
+    auto fixed=flexible;
+    for (auto& group:fixed.contacts) group.resize(1);
+    require(route_job(priced,fixed,{0}).has_value(),"a priced obstacle may be displaced");
+    Job spanning{"across",{{{0,4,0}},{{18,4,0}}},false,{}};
+    make_spanning_tree(spanning);
+    auto population_grid=grid;
+    auto both=run_population(population_grid,{flexible,spanning},7,true);
+    require(both.size()==2 && both[0].connected && both[1].connected &&
+            both[0].terminals.front().y==8*18,"compatible replacement trees on both corridors");
+    verify_negotiated_routes(population_grid,both);
+    grid.reserve(Tracks::Bits(crossing.size()),crossing);
+    require(!route_job(grid,fixed,{0}),"replay retains the actual obstacle");
+
+    Job multi{"trunk",{{{2,8,0}},{{12,8,0}},{{16,8,0}}},false,{{0,1},{1,2}}};
+    for (const auto& group:multi.contacts) Tracks::mark(grid.devices,grid.index(group.front()));
+    auto constrained=route_job(grid,multi,{0,1});
+    auto nearest=route_job(grid,multi,{1,0});
+    require(constrained && nearest && constrained->paths.front().front().col==2 &&
+            nearest->paths.front().front().col==12 && nearest->paths.front().back().col==16,
+            "seeded nearest-terminal growth starts at the alternate trunk endpoint");
+}
+
 std::string route_bytes(const std::vector<NetRoute>& routes) {
     std::ostringstream out;
     auto point=[&](Point p){out<<'('<<p.x<<','<<p.y<<','<<p.z<<','<<p.col<<')';};
@@ -136,7 +187,52 @@ std::string route_bytes(const std::vector<NetRoute>& routes) {
     return out.str();
 }
 
+void check_screen_effort() {
+    Config cfg{};
+    Placement p{{},{},8};
+    for (int rows:{1,2,3,4}) for (bool sat:{false,true}) {
+        cfg.rows=rows;
+        cfg.sat_fallback=sat;
+        for (bool packed:{false,true}) for (bool negotiated:{false,true}) {
+            p.packed_rows=packed;
+            cfg.negotiated_routing=negotiated;
+            const auto plain=rows>1 && packed && !negotiated ? RouteEffort::Explore : RouteEffort::Screen;
+            p.plan_contacts=false;
+            for (bool extended:{false,true}) {
+                p.extend_pode=extended;
+                require(screen_effort(p,cfg)==plain,"plain contact variant effort");
+            }
+            p.plan_contacts=true;
+            p.extend_pode=false;
+            require(screen_effort(p,cfg)==(sat ? RouteEffort::Screen : plain),"planned initial variant effort");
+            p.extend_pode=true;
+            require(screen_effort(p,cfg)==RouteEffort::Screen,"fully flexible variant effort");
+        }
+    }
+
+    cfg.rows=3;
+    cfg.sat_fallback=true;
+    cfg.negotiated_routing=false;
+    p.packed_rows=true;
+    p.extend_pode=false;
+    Tracks grid(last_column(p),cfg.rows);
+    Job open{"open",{{{0,2,0}},{{6,2,0}}},false,{}};
+    make_spanning_tree(open);
+    Tracks::mark(grid.blocked,grid.index({0,2,0}));
+    for (bool planned:{false,true}) {
+        p.plan_contacts=planned;
+        for (bool expired:{false,true}) {
+            grid.deadline=expired ? Clock::now() : Clock::time_point::max();
+            bool exhausted=false;
+            auto routes=run_population(grid,{open},1,true,&exhausted,screen_effort(p,cfg));
+            require(routes.size()==1 && !routes.front().connected && exhausted==!expired,
+                    "only a completed disconnected population budget qualifies for SAT retry");
+        }
+    }
+}
+
 void check_parallel_tiers() {
+    check_screen_effort();
     Placement p{{},{},8};
     for (int r:{0,1}) for (int col:{0,6}) for (bool high:{false,true}) {
         const char* rail=high ? "VDD":"VSS";
@@ -166,6 +262,11 @@ void check_parallel_tiers() {
     auto first=run("4",RouteEffort::Screen);
     require(first==run("4",RouteEffort::Screen) && first==run("1",RouteEffort::Screen),
             "all route fields replay across slots and worker counts");
+    auto quick=run("4",RouteEffort::Explore);
+    require(quick==run("1",RouteEffort::Explore) &&
+            route_budget(RouteEffort::Explore).population<route_budget(RouteEffort::Screen).population &&
+            route_budget(RouteEffort::Explore).generations<route_budget(RouteEffort::Screen).generations,
+            "placement exploration has a shorter deterministic population screen");
     run("4",RouteEffort::Deep);
     if (saved) setenv("STDGEN_ROUTE_THREADS",saved->c_str(),1);
     else unsetenv("STDGEN_ROUTE_THREADS");
@@ -1212,4 +1313,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

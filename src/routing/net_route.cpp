@@ -156,7 +156,7 @@ std::optional<std::vector<Node>> shortest(const Tracks& tracks,const Access& sta
                 }
             } else if (!reused) next+=base;
             if (!best_cost.empty()) {
-                if (tracks.landing_cost && !reused && b.z==1) next+=(*tracks.landing_cost)[index/tracks.levels];
+                if (tracks.landing_cost && !reused) next+=(*tracks.landing_cost)[index];
                 if (tracks.cut_prices && !reused) {
                     next+=(*tracks.cut_prices)[index];
                     if (tracks.owner_prices) next+=(*tracks.owner_prices)[index];
@@ -727,19 +727,27 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
         auto count=[&](size_t group) {
             return std::count_if(groups[group].sites.begin(),groups[group].sites.end(),legal);
         };
-        size_t root=0;
-        auto fewest=count(root);
-        for (size_t i=1;i<job.contacts.size();++i) {
-            auto free=count(i);
-            if (free<fewest) {root=i;fewest=free;}
-        }
-        // An MST edge is only a seeded tie-breaker and diagnostic identifier.
+        // Record the shuffled edge ranks for deterministic group tie-breaking.
         // Every committed branch enlarges this same component, including the
         // other legal landings on the newly reached diffusion or gate.
         std::vector<size_t> rank(groups.size(),link_order.size()),links(groups.size());
         for (size_t k=0;k<link_order.size();++k) {
             auto [a,b]=job.spanning_tree[link_order[k]];
             for (auto g:{a,b}) if (k<rank[g]) {rank[g]=k;links[g]=link_order[k];}
+        }
+        // A seeded MST edge supplies a second tree-growth policy. Growing
+        // from its endpoint can reserve a different M1 trunk for the same net.
+        const bool by_distance=!tracks.negotiation && !link_order.empty() && link_order.front()%2!=0;
+        size_t root=0;
+        if (by_distance) {
+            auto [a,b]=job.spanning_tree[link_order.front()];
+            root=a<job.contacts.size() ? a:b;
+        } else {
+            auto fewest=count(root);
+            for (size_t i=1;i<job.contacts.size();++i) {
+                auto free=count(i);
+                if (free<fewest) {root=i;fewest=free;}
+            }
         }
         for (size_t step=1;step<job.contacts.size();++step) {
             std::vector<std::tuple<size_t,int,size_t,size_t>> options;
@@ -750,7 +758,8 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
                     ++free;
                     for (Node a:groups[root].sites) nearest=std::min(nearest,distance(a,n));
                 }
-                options.emplace_back(free,nearest,rank[g],g);
+                if (by_distance) options.emplace_back(nearest,int(free),rank[g],g);
+                else options.emplace_back(free,nearest,rank[g],g);
             }
             std::sort(options.begin(),options.end());
             if (first && step==1) {

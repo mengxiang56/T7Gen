@@ -219,6 +219,8 @@ struct Congestion {
 Row row_columns(const std::vector<Placed>& devices);
 void make_spanning_tree(Job& job);
 std::vector<Job> build_jobs(const Cell& cell, const Placement& p, bool build_tree=true);
+void price_access_group(const Tracks&,const Access&,std::vector<int>& costs);
+void add_corridor_prices(const Tracks::Bits& keepout,std::vector<int>& prices);
 int level(Node n);
 int distance(Node a,Node b);
 void record_cut_node(CutRows& rows,Node n,int owner);

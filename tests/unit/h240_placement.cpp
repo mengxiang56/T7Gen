@@ -317,8 +317,107 @@ void sa_packing() {
         }
     }
     for (const auto& c2:run(seen)) require(!seen.count(c2.key),"resubmitted mirror or previous packing");
+    cfg.negotiated_routing=false;
+    const unsigned seed=std::stoul(std::getenv("STDGEN_SEED"));
+    const auto base=placement::sa_candidates(cell,blocks,{0,0,0,1},cfg,feedback,seed,2,{});
+    const auto alternative=placement::sa_candidates(cell,blocks,{0,0,0,1},cfg,feedback,seed,1,
+                                                     {base.at(0).key},true);
+    require(!alternative.empty(),"distinct high-fanout packing available");
+    bool batched=false;
+    feedback.try_route_batch=[&](const std::vector<Placement>& batch)->std::optional<Placement> {
+        require(batch.size()>=2 && devices(batch[0])==devices(base.front().layout) &&
+                devices(batch[1])==devices(alternative.front().layout),"both annealing objectives reach routing");
+        batched=true;
+        return std::nullopt;
+    };
+    std::set<placement::PackingKey> submitted;
+    placement::route_sa(cell,blocks,{0,0,0,1},cfg,feedback,2,submitted);
+    require(batched && submitted.size()==2,"physical variants preserve the packing quota");
     cfg.fixed_width_nm-=57;
     require(run({}).empty(),"overflowed fixed width");
+}
+
+void multirow_sa_dispatch() {
+    auto cfg=h240(3);
+    cfg.negotiated_routing=false;
+    cfg.fixed_width_nm=4*57;
+    // One two-gate chain per band. Repeated diffusion nets give the two
+    // objectives distinct runner-up packings at the same fixed width.
+    const std::array<std::string,6> chains{"DDB","ADB","DCD","DDD","CCB","ACA"};
+    placement::BlockAlternatives blocks;
+    const std::vector<int> rows{0,1,2};
+    for (int r:rows) {
+        Placement p{{},{},4};
+        for (int high:{0,1}) for (int i:{0,1}) {
+            const auto& chain=chains[2*r+high];
+            auto f=fet(4*r+2*high+i,chain.substr(i,1),"G",chain.substr(i+1,1),high);
+            (high ? p.p:p.n).push_back({f,2*i,false});
+        }
+        blocks.push_back({p});
+    }
+    const auto cell=test_cell(blocks);
+    const auto deadline=std::chrono::steady_clock::time_point::max();
+    const PlacementFeedback budget{deadline,{}};
+    const auto base=placement::sa_candidates(cell,blocks,rows,cfg,budget,1,2,{});
+    require(base.size()==2,"three-row baseline packings available");
+    const auto fanout=placement::sa_candidates(cell,blocks,rows,cfg,budget,1,1,{base[0].key},true);
+    require(fanout.size()==1 && fanout[0].fanout_cost<base[1].fanout_cost,
+            "three-row fanout search finds a distinct lower-demand packing");
+
+    for (bool sat:{false,true}) {
+        cfg.sat_fallback=sat;
+        PlacementFeedback feedback{deadline,{}};
+        std::set<placement::PackingKey> submitted;
+        std::vector<Placement> batch;
+        feedback.try_route_batch=[&](const auto& layouts)->std::optional<Placement> {
+            batch=layouts;
+            return std::nullopt;
+        };
+        placement::route_sa(cell,blocks,rows,cfg,feedback,2,submitted);
+        require(submitted==std::set<placement::PackingKey>{base[0].key,fanout[0].key} &&
+                batch.size()>2 && devices(batch[0])==devices(base[0].layout) &&
+                devices(batch[1])==devices(fanout[0].layout),"route both objectives before diffusion phases");
+        for (const auto& p:batch)
+            require(p.packed_rows && n7::width(p)==2*cfg.fixed_width_nm,"fixed width on every routing attempt");
+
+        submitted.clear();
+        feedback.try_route_batch={};
+        size_t attempts=0;
+        feedback.try_route=[&](const Placement& p) {
+            require(attempts<batch.size() && devices(p)==devices(batch[attempts]),"serial and batch candidate order");
+            require(submitted.size()==std::min(attempts+1,size_t(2)),"charge only attempted packing keys");
+            return ++attempts==batch.size();
+        };
+        auto result=placement::route_sa(cell,blocks,rows,cfg,feedback,2,submitted);
+        require(result && devices(*result)==devices(batch.back()),"serial routing can accept a diffusion phase");
+
+        // With one remaining order even a batch-capable caller takes the serial path.
+        submitted={base[0].key};
+        feedback.try_route_batch=[](const auto&)->std::optional<Placement> {
+            throw std::logic_error("singleton packing sent to batch callback");
+        };
+        attempts=0;
+        feedback.try_route=[&](const Placement& p) {
+            require(n7::width(p)==2*cfg.fixed_width_nm && submitted.size()==2,"singleton phase width and quota");
+            return ++attempts==2;
+        };
+        require(placement::route_sa(cell,blocks,rows,cfg,feedback,2,submitted).has_value() && attempts==2,
+                "one remaining packing can route its phase");
+        require(!placement::route_sa(cell,blocks,rows,cfg,feedback,2,submitted) && attempts==2,
+                "exhausted order quota skips routing");
+    }
+    cfg.sat_fallback=false;
+    cfg.negotiated_routing=true;
+    std::set<placement::PackingKey> submitted;
+    size_t attempts=0;
+    PlacementFeedback negotiated{deadline,[&](const Placement& p) {
+        require(attempts<base.size() && devices(p)==devices(base[attempts].layout),
+                "negotiated routing receives only baseline packings");
+        ++attempts;
+        return false;
+    }};
+    placement::route_sa(cell,blocks,rows,cfg,negotiated,2,submitted);
+    require(attempts==base.size(),"negotiated routing observes the order quota");
 }
 
 void sa_band_packing() {
@@ -452,6 +551,47 @@ void sa_seams() {
     }
 }
 
+void physical_branch_demand() {
+    auto cfg=h240(2);
+    cfg.fixed_width_nm=4*57;
+    placement::BlockAlternatives blocks;
+    for (int r:{0,1}) {
+        Placement p{{},{},4};
+        for (bool high:{false,true}) for (int i:{0,1})
+            (high ? p.p:p.n).push_back({fet(4*r+2*high+i,"W","G","W",high),2*i,false});
+        blocks.push_back({p});
+    }
+    PlacementFeedback feedback{std::chrono::steady_clock::time_point::max(),{}};
+    for (bool fanout:{false,true}) {
+        auto pool=placement::sa_candidates(test_cell(blocks),blocks,{0,1},cfg,feedback,17,2,{},fanout);
+        require(!pool.empty(),"both placement objectives find the aligned chains");
+        for (const auto& c:pool) {
+            // Four bands of three shared W diffusions, minus three facing
+            // bridges. G has two poly columns continuous through both rows.
+            require(c.md_bridges==3 && c.common_gates==2 && c.branches==9 && c.fanout_cost==66,
+                    "charged branches and fanout span must follow physical terminal groups");
+        }
+    }
+}
+
+void diffusion_phase_search() {
+    Placement p{{},{},8};
+    p.packed_rows=true;
+    // Only the N island is reversible. Its two G gates can exchange sites
+    // without changing the projected PO. The unlike P gates must stay put.
+    p.n={{fet(0,"A","G","B",false),0,false},{fet(1,"B","G","C",false),2,false}};
+    p.p={{fet(2,"D","X","E",true),0,false},{fet(3,"E","Y","F",true),2,false}};
+    auto phases=placement::diffusion_phases(p,11,3);
+    require(phases.size()==1 && devices(phases[0])!=devices(p),"one independent electrical reversal");
+    const auto& q=phases[0];
+    auto n=n7::stripe(p.n),reversed=n7::stripe(q.n);
+    require(q.width==p.width && q.packed_rows && n7::stripe(q.p)==n7::stripe(p.p),"fixed gate sequence and width");
+    for (int c=0;c<=4;++c) require(reversed.at(c)==n.at(4-c),"mirror retains the shared diffusion");
+    require(q.n[0].fet.name==p.n[1].fet.name && q.n[1].fet.name==p.n[0].fet.name &&
+            q.n[0].flipped && q.n[1].flipped,"reverse both terminal orientations");
+    require(devices(placement::diffusion_phases(p,11,3).front())==devices(q),"deterministic island phases");
+}
+
 void sa_row_migration() {
     auto cfg=h240(2);
     cfg.fixed_width_nm=5*57; // exactly three contiguous devices per band
@@ -575,7 +715,10 @@ int main() {
     euler_supply_faces();
     contact_filter();
     dense_euler_contacts();
+    physical_branch_demand();
+    diffusion_phase_search();
     sa_packing();
+    multirow_sa_dispatch();
     sa_band_packing();
     sa_row_migration();
     sa_seams();

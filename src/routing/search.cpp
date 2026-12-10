@@ -308,17 +308,9 @@ class Population : private SlotStats {
     // A contact is lost even if a foreign M0 pad only shadows it. Charge
     // every candidate M0 vertex whose printed halo reaches this contact.
     std::vector<int> protect_landings(const Tracks& active,const Candidate& member,size_t net) const {
-        std::vector<int> costs(active.node_count()/active.levels);
+        std::vector<int> costs(active.node_count());
         for (size_t other:net_ids) if (other!=net && !member.genes[other]) {
-            for (const auto& group:jobs[other].contacts) {
-                size_t free=0;
-                for (Node a:group) free+=!Tracks::has(active.blocked,landing(a));
-                if (!free) continue;
-                const int penalty=free==1 ? 4096 : 128/static_cast<int>(free)+1;
-                for (Node a:group) if (!Tracks::has(active.blocked,landing(a)))
-                    for (auto k:grid.halo({a.col,a.track,1},n7::NetRelation::Different))
-                        costs[k/active.levels]=std::min(16384,costs[k/active.levels]+penalty);
-            }
+            for (const auto& group:jobs[other].contacts) price_access_group(active,group,costs);
         }
         return costs;
     }
@@ -569,6 +561,61 @@ class Population : private SlotStats {
         }
         std::stable_sort(population.begin(),population.end(),best_first);
     }
+    bool inherit(Tracks& reserved,CutRows& rows,const RoutedNet& net,size_t i) {
+        for (std::size_t k=0;k<net.occupied.size();++k)
+            if (net.occupied[k]&reserved.blocked[k]) return false;
+        auto contacts=reserved.contacts;
+        for (const auto& pt:net.route.terminals)
+            if (!contacts.add({pt.col,pt.y/18,0})) return false;
+        auto proposed=rows;
+        if (!proposed.empty()) {
+            record_cut_route(proposed,net.route,i);
+            for (const auto& row:proposed)
+                if (!n7::cut_conflict(row,n7::x(grid.last)+n7::pitch).empty()) {
+                    ++cut_intercepts;
+                    return false;
+                }
+        }
+        if (!reserved.accept_pin_access(net.route,net.occupied)) return false;
+        rows=std::move(proposed);
+        reserved.contacts=std::move(contacts);
+        reserved.reserve(net.occupied,net.keepout);
+        return true;
+    }
+
+    // Find a legal tree for an absent net on the fixed placement. A foreign
+    // tree is a price during this probe and a hard obstacle during replay.
+    // This can reopen an interior corridor even if every landing is free.
+    Candidate insert_missing(const Candidate& parent) {
+        auto order=net_ids;
+        shuffle_job(order);
+        auto missing=std::find_if(order.begin(),order.end(),[&](size_t i){return !parent.genes[i];});
+        if (missing==order.end()) return parent;
+        const auto target=*missing;
+        auto prices=cut_history.prices;
+        for (auto id:parent.genes) if (id) add_corridor_prices(entry(id).keepout,prices);
+        auto probe=grid;
+        probe.cut_prices=&prices;
+        for (size_t k=0;k<probe.blocked.size();++k) probe.blocked[k]|=compulsory_keepouts[target][k];
+        std::vector<size_t> links(jobs[target].spanning_tree.size());
+        std::iota(links.begin(),links.end(),0);
+        shuffle_job(links);
+        BranchCutCheck check{compulsory,int(target),n7::x(grid.last)+n7::pitch,cut_intercepts,{},0,nullptr};
+        auto tree=route_job(probe,jobs[target],links,&check);
+        if (!tree) return parent;
+
+        Candidate result{std::vector<size_t>(jobs.size())};
+        Tracks reserved=grid;
+        auto rows=compulsory;
+        auto id=store(target,std::move(*tree));
+        occupy(reserved,id);
+        record_cut_route(rows,entry(id).route,target);
+        result.genes[target]=id;
+        for (auto i:order) if (auto old=parent.genes[i])
+            if (inherit(reserved,rows,entry(old),i)) result.genes[i]=old;
+        reroute(result);
+        return result;
+    }
     Candidate child(const Candidate& p, const Region& remove_p,
                     const Candidate& q, const Region& remove_q) {
         Candidate result{std::vector<std::size_t>(jobs.size())};
@@ -582,26 +629,7 @@ class Population : private SlotStats {
                 if (!id || result.genes[i]) continue;
                 const auto& net=entry(id);
                 if (region.hits(net.route)) continue;
-                bool conflict=false;
-                for (std::size_t k=0;k<net.occupied.size();++k)
-                    if (net.occupied[k]&reserved.blocked[k]) {conflict=true;break;}
-                if (conflict) continue;
-                auto contacts=reserved.contacts;
-                for (const auto& pt:net.route.terminals)
-                    if (!contacts.add({pt.col,pt.y/18,0})) {conflict=true;break;}
-                if (conflict) continue;
-                auto proposed=rows;
-                if (!rows.empty()) {
-                    record_cut_route(proposed,net.route,i);
-                    for (const auto& row:proposed)
-                        if (!n7::cut_conflict(row,n7::x(grid.last)+n7::pitch).empty()) {conflict=true;break;}
-                    if (conflict) {++cut_intercepts;continue;}
-                }
-                if (!reserved.accept_pin_access(net.route,net.occupied)) continue;
-                rows=std::move(proposed);
-                result.genes[i]=id;
-                reserved.contacts=std::move(contacts);
-                reserved.reserve(net.occupied,net.keepout);
+                if (inherit(reserved,rows,net,i)) result.genes[i]=id;
             }
         }
         reroute(result);
@@ -774,6 +802,8 @@ public:
                 };
                 const auto& p=select();
                 const auto& q=select();
+                if (worker.grid.physical_rows && worker.roll(1))
+                    return worker.insert_missing(p.fitness>q.fitness ? p:q);
                 Region lo{0,0,grid.last+1,18*(grid.top+1)},hi=lo;
                 if (worker.roll(1)) lo.x1=hi.x0=worker.roll(grid.last+1);
                 else lo.y1=hi.y0=worker.roll(grid.top+1)*18;

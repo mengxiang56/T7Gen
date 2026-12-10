@@ -21,6 +21,14 @@ namespace {
 using Clock=std::chrono::steady_clock;
 int row_y(int r,int local) {return r*height+(r%2 ? height-local:local);}
 
+RouteEffort screen_effort(const Placement& p,const Config& cfg) {
+    // SAT retries can extend PODE after the planned-contact variant is screened.
+    const bool full_screen_variant=p.plan_contacts && (cfg.sat_fallback || p.extend_pode);
+    if (cfg.rows>=2 && p.packed_rows && !cfg.negotiated_routing && !full_screen_variant)
+        return RouteEffort::Explore;
+    return RouteEffort::Screen;
+}
+
 // Charge only Deep routing time to the placement search's escalation budget.
 class DeepRouteBudget {
     static constexpr unsigned max_trials=12;
@@ -577,9 +585,10 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         }
         const auto before=Clock::now();
         auto until=local_window.deadline;
-        if (cfg.seconds) until=std::min(until,before+route_budget(RouteEffort::Screen).wall);
+        const auto effort=screen_effort(p,cfg);
+        if (cfg.seconds) until=std::min(until,before+route_budget(effort).wall);
         auto routes=route_whole(cell,p,cfg,seed+variant,until,nullptr,exhausted,nullptr,
-                                std::move(inputs),&local_window,RouteEffort::Screen,cancel);
+                                std::move(inputs),&local_window,effort,cancel);
         std::lock_guard lock(state_mu);
         window_remaining+=local_window.remaining;
         window_time+=local_window.elapsed;
