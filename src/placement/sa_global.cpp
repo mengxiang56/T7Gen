@@ -180,21 +180,29 @@ struct Score {
     }
 };
 
-int boundary_violations(const PackedRow& row,int width) {
+int boundary_violations(const PackedRow& row,int width,bool first_stripe) {
     int violations=0;
     for (int side:{0,1}) {
         const auto& band=row.extents[side];
         if (!n7::right_fill_reachable(band.last,row.extents[1-side].last,width)) ++violations;
+        if (first_stripe && band.last>=0 && row.extents[1-side].last<band.last+6 &&
+            (width-band.last)%6==2) ++violations;
     }
-    const auto& a=row.extents[0]; const auto& b=row.extents[1];
-    // At a boundary the two bands either close directly or leave space
-    // for an uncontacted FILL3. Check the actual filler chain on finalists.
-    if ((a.first!=0 || b.first!=0) && std::min(a.first,b.first)<6) ++violations;
-    if ((a.last!=width || b.last!=width) && std::max(a.last,b.last)>width-6) ++violations;
+    if (first_stripe) {
+        const auto& a=row.extents[0];const auto& b=row.extents[1];
+        violations+=((a.first!=0 || b.first!=0) && std::min(a.first,b.first)<6);
+        violations+=((a.last!=width || b.last!=width) && std::max(a.last,b.last)>width-6);
+        return violations;
+    }
+    // One recessed site is printable without filler. Two sites leave
+    // insufficient space for a FILL3 and its 46 nm OD clearance.
+    for (const auto& band:row.extents) {
+        violations+=(band.first==4)+(width-band.last==4);
+    }
     return violations;
 }
 
-Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fixed_width) {
+Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fixed_width,bool first_stripe) {
     Score s;
     for (const auto& r:rows) s.width=std::max(s.width,r.end);
     if (fixed_width>=0) {
@@ -209,7 +217,7 @@ Score evaluate(const Circuit& circuit,const std::vector<PackedRow>& rows,int fix
         s.splits+=row.splits;
         s.peak=std::max(s.peak,row.peak);
         s.run=std::max(s.run,row.run);
-        s.violations+=boundary_violations(row,s.width);
+        s.violations+=boundary_violations(row,s.width,first_stripe);
         if (!r) continue;
         const auto& below=rows[r-1];
         const int near=r%2; // same facing polarity on both sides of this seam
@@ -288,7 +296,7 @@ Placement materialize(const Circuit& circuit,const std::vector<Row>& rows,
     return out;
 }
 
-int printed_islands(const Placement& p,int rows) {
+int printed_islands(const Placement& p,int rows,bool first_stripe) {
     int count=0;
     for (int r=0;r<rows;++r) {
         auto band=n7::row_view(p,r);
@@ -296,9 +304,31 @@ int printed_islands(const Placement& p,int rows) {
         n7::draw(g,band,{});
         std::string failure;
         if (!n7::budget_od(g,band,failure)) return -1;
+        if (first_stripe && !n7::first_stripe_edges(g,n7::width(band))) return -1;
         count+=std::count_if(g.boxes.begin(),g.boxes.end(),[](const auto& b) {
             return b.layer==6 && b.mask==0;
         });
+    }
+    return count;
+}
+
+// A restart is a movable state. Use its width and edge environment to
+// initialize the annealer. Internal PODE spacing and projected flanks are
+// checked on every candidate admitted to its archive by printed_islands.
+int edge_seed_islands(const Placement& p,bool first_stripe) {
+    n7::RowGeometry g;
+    n7::draw(g,p,{});
+    const auto bands=n7::tile_od(g,p);
+    const int w=n7::width(p);
+    int count=0;
+    for (const auto& band:bands) {
+        count+=int(band.size());
+        if (band.empty()) return -1;
+        int left=band.front().first,right=w-band.back().second;
+        if (!n7::logic_od_edge(left) || !n7::logic_od_edge(right)) return -1;
+        if (first_stripe && (left!=n7::edge_od || right!=n7::edge_od)) return -1;
+        for (size_t i=1;i<band.size();++i)
+            if (band[i].first-band[i-1].second>554) return -1;
     }
     return count;
 }
@@ -307,7 +337,7 @@ int printed_islands(const Placement& p,int rows) {
 // At a common trial width, row translations are independent until routing.
 // Seed a restart with a printed witness for each row, without a Cartesian search.
 std::optional<int> align_row_edges(const Circuit& circuit,std::vector<Row>& state,
-        std::vector<PackedRow>& packed,int fixed,std::mt19937& rng,const PlacementFeedback& feedback) {
+        std::vector<PackedRow>& packed,int fixed,std::mt19937& rng,const PlacementFeedback& feedback,bool first_stripe) {
     int minimum=0;
     for (const auto& row:packed) minimum=std::max(minimum,row.end);
     const int limit=fixed>=0 ? fixed : minimum+12; // one FILL3 on each side
@@ -331,8 +361,8 @@ std::optional<int> align_row_edges(const Circuit& circuit,std::vector<Row>& stat
                     if (Clock::now()>=feedback.deadline || (feedback.cancelled && feedback.cancelled())) return {};
                     trial.shift=shift;
                     auto row=pack(circuit,trial);
-                    if (boundary_violations(row,width)) continue;
-                    if (printed_islands(materialize(circuit,{trial},{row},width),1)<0) continue;
+                    if (boundary_violations(row,width,first_stripe)) continue;
+                    if (edge_seed_islands(materialize(circuit,{trial},{row},width),first_stripe)<0) continue;
                     aligned[r]=trial;
                     found=true;
                     break;
@@ -393,7 +423,7 @@ bool move_between(Row& wider,Row& narrower,std::mt19937& rng) {
 
 std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternatives& alternatives,
         const std::vector<int>& rows,const Config& cfg,const PlacementFeedback& feedback,
-        unsigned seed,unsigned quota,const std::set<PackingKey>& submitted,bool fanout) {
+        unsigned seed,unsigned quota,const std::set<PackingKey>& submitted,bool fanout,bool first_stripe) {
     auto expired=[&]{return (feedback.cancelled && feedback.cancelled()) || Clock::now()>=feedback.deadline;};
     if (expired()) return {};
     const Circuit circuit(alternatives);
@@ -411,8 +441,17 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
         Rank rank{s.cost(fanout),key};
         if (submitted.count(key) || pool.count(rank)) return;
         auto p=materialize(circuit,state,packed,s.width);
-        int islands=printed_islands(p,cfg.rows);
-        if (islands<0) return;
+        int islands=0;
+        if (first_stripe) {
+            for (int r=0;r<cfg.rows;++r) {
+                int n=edge_seed_islands(n7::row_view(p,r),true);
+                if (n<0) return;
+                islands+=n;
+            }
+        } else {
+            islands=printed_islands(p,cfg.rows,false);
+            if (islands<0) return;
+        }
         pool.emplace(std::move(rank),PackedCandidate{std::move(p),std::move(key),s.breaks,islands,s.common,s.bridges,
                      s.crossing,s.peak,s.run,s.branches,s.fanout_cost,false,false});
         if (pool.size()>capacity) pool.erase(std::prev(pool.end()));
@@ -430,10 +469,10 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
             packed.push_back(pack(circuit,r));
         }
         if (restart && pool.empty()) {
-            if (auto width=align_row_edges(circuit,state,packed,fixed,rng,feedback))
-                collect(state,packed,evaluate(circuit,packed,*width));
+            if (auto width=align_row_edges(circuit,state,packed,fixed,rng,feedback,first_stripe))
+                collect(state,packed,evaluate(circuit,packed,*width,first_stripe));
         }
-        auto current=evaluate(circuit,packed,fixed);
+        auto current=evaluate(circuit,packed,fixed,first_stripe);
         collect(state,packed,current);
         for (int i=0;i<steps;++i) {
             if (!(i%32) && expired()) return {};
@@ -457,7 +496,7 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
             }
             auto changed=pack(circuit,proposal);
             std::swap(changed,packed[r]); std::swap(proposal,state[r]);
-            auto score=evaluate(circuit,packed,fixed);
+            auto score=evaluate(circuit,packed,fixed,first_stripe);
             collect(state,packed,score);
             const double t=std::exp(-5.0*i/steps)*500;
             const auto delta=score.cost(fanout)-current.cost(fanout);
@@ -480,12 +519,17 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
     for (auto& entry:pool) {
         if (expired()) return {};
         auto& c=entry.second;
+        if (first_stripe && printed_islands(c.layout,cfg.rows,true)<0) continue;
         auto contour=c.layout;
         if (rank_contacts) {
             contour.plan_contacts=true;
             contour.extend_pode=!cfg.sat_fallback;
         }
         auto inputs=n7::prepare_row_route(cell,contour,cfg,c.double_mp);
+        for (int r=0;!inputs && rank_contacts && !first_stripe && !cfg.sat_fallback && r<cfg.rows;++r) {
+            contour.signal_bridge_row=r;
+            inputs=n7::prepare_row_route(cell,contour,cfg,c.double_mp);
+        }
         c.route_inputs=bool(inputs);
         if (inputs && rank_contacts) c.contact_demand=n7::contact_demand(*inputs);
         result.push_back(std::move(c));
@@ -565,7 +609,12 @@ std::vector<Placement> sa_layouts(const Cell& cell,const BlockAlternatives& alte
     if (submitted.size()>=order_limit) return {};
     const unsigned quota=order_limit-submitted.size();
     const unsigned search_seed=seed+submitted.size();
-    auto pool=sa_candidates(cell,alternatives,rows,cfg,feedback,search_seed,quota,submitted,fanout_first);
+    // Keep the near-edge and recessed search spaces from displacing one
+    // another in the small SA archive. Both face the same printed checks.
+    const bool first_stripe=submitted.size()%2==0;
+    auto pool=sa_candidates(cell,alternatives,rows,cfg,feedback,search_seed,quota,submitted,fanout_first,first_stripe);
+    if (pool.empty() && first_stripe)
+        pool=sa_candidates(cell,alternatives,rows,cfg,feedback,search_seed,quota,submitted,fanout_first,false);
     const bool multirow_population=cfg.rows>=2 && !cfg.negotiated_routing;
     // Reserve room for both objectives, even when both archives found
     // the same minimum. Each packing key consumes the order quota once.

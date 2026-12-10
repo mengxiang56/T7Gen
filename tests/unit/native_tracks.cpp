@@ -692,6 +692,63 @@ void check_window_port_access() {
     std::cout<<"Frozen 100 nm port SAT, shaped ports passed, short active port "<<denied.detail<<"\n";
 }
 
+void check_floating_fill_gate() {
+    Placement p;
+    RowGeometry g;
+    int axis=x(1);
+    g.box(6,0,axis-pitch-8,64,axis+pitch+8,140);
+    g.box(17,0,axis-8,0,axis+8,960);
+    require(gate_domains_ok(g,p,{}),"isolated FILL3 centre gate");
+    g.box(84,2,axis-20,700,axis+20,740);
+    require(!gate_domains_ok(g,p,{}),"remote MP biases a FILL3 through the seam");
+    g.box(17,11,axis-57,460,axis+57,500);
+    require(gate_domains_ok(g,p,{}),"seam CPO isolates the remote contact");
+    g.box(17,11,axis-57,80,axis+57,100);
+    require(!gate_domains_ok(g,p,{}),"CPO cannot split the FILL3 gate over OD");
+}
+
+void check_in_row_bridge() {
+    Placement p{{},{},10};
+    p.plan_contacts=true;
+    p.signal_bridge_row=1;
+    auto add=[&](bool high,int col,const char* left,const char* right) {
+        Fet f{"d"+std::to_string(col),left,"G",right,high?"VPP":"VBB",high,2};
+        (high?p.p:p.n).push_back({f,col,false,1});
+    };
+    add(false,0,"lo","n");
+    add(false,6,"shared","n");
+    add(true,0,"hi","p");
+    add(true,2,"p","shared");
+    add(true,8,"hi","p");
+    auto r=row_view(p,1);
+    require(r.md_bridge==4 && r.bridge_source_n==6 && r.bridge_source_p==4,"one-pitch signal strap");
+    auto windows=functional_windows(p,2);
+    RowGeometry g,local;
+    draw(local,r,{});
+    append_device_row(g,local,1,windows);
+    require(signal_bridges_ok(g,p,2),"mirrored MP and continuous CMD aperture");
+    auto missing=r;
+    missing.bridge_source_n=10;
+    require(!local_signal_bridge_ok(g,p,missing,1),"unowned MP source must reject");
+
+    for (int mask:{20,160}) {
+        auto cut=g;
+        cut.box(84,mask,x(4)-24,700,x(4)+24,740);
+        require(!signal_bridges_ok(cut,p,2),"interrupted MD through CMD/BCMD");
+    }
+    auto cut=g;
+    cut.box(17,11,x(5)-57,866,x(5)+57,898);
+    require(!signal_bridges_ok(cut,p,2),"MP must land on conducting PO");
+    cut=g;
+    cut.box(84,2,x(4)-60,860,x(4)-20,900);
+    require(!signal_bridges_ok(cut,p,2),"foreign MP too close to rectangular strap");
+    p.p[1].fet.source="different";
+    require(row_view(p,1).md_bridge!=4,"different signal owners cannot merge");
+    p.p[1].fet.source="VDD";
+    p.n[1].fet.drain="VDD";
+    require(row_view(p,1).md_bridge!=4,"rail cannot become an in-row signal strap");
+}
+
 void check_md_bridge() {
     Placement p{{},{},6};
     for (int r:{0,1}) {
@@ -1260,10 +1317,16 @@ void check_native_boundaries() {
     Cell pin_cell{"edge",{"A"},{}};
     std::string evidence;
     require(pin_windows(ends,pin_cell,2280,2,evidence),"two usable windows on a boundary M1 pin");
+    auto standard=shape_pin_stems(ends,2280,2);
+    require(std::any_of(standard.boxes.begin(),standard.boxes.end(),[](Rectangle b) {
+        return b.left==114-37 && b.bottom==0 && b.top==280;
+    }),"keep a legal original edge pin stem");
+    ends.box(6,0,recessed_od,64,recessed_od+2*pitch+16,140);
     auto shaped=shape_pin_stems(ends,2280,2);
     require(std::any_of(shaped.boxes.begin(),shaped.boxes.end(),[](Rectangle b) {
-        return b.left==114-37 && b.bottom==0 && b.top==280;
-    }),"keep a legal edge pin stem");
+        return b.left==114-37 && b.bottom%80==60 && b.top%80==20 && b.bottom<=120 && 120<=b.top;
+    }),"choose foundry M1 line-end phases while preserving the labelled landing");
+    require(pin_windows(shaped,pin_cell,2280,2,evidence),"line-end phases preserve both access windows");
     --ends.boxes.front().bottom;
     require(!legal(ends),"M1 must stay inside the cell");
     auto internal=low;
@@ -1404,4 +1467,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_single_row_stems();check_order_recovery();check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_floating_fill_gate();check_in_row_bridge();check_single_row_stems();check_order_recovery();check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

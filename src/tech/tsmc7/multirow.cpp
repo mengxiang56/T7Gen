@@ -133,16 +133,9 @@ std::vector<int> row_offsets(const Placement& p,int r,std::string& failure) {
     for (int shift=first;shift<=last;shift+=2) {
         auto test=row;
         RowGeometry g;
-        for (auto band:{&test.n,&test.p}) {
+        for (auto band:{&test.n,&test.p})
             for (auto& d:*band) d.x+=shift;
-            const auto columns=stripe(*band);
-            int base=band==&test.p ? 340 : 64;
-            for (auto it=columns.begin();it!=columns.end();) {
-                int first=it->first,last=first;
-                while (++it!=columns.end() && it->first==last+1) last=it->first;
-                g.box(6,0,x(first)-65,base,x(last)+65,base+76);
-            }
-        }
+        draw(g,test,{});
         if (budget_od(g,test,failure)) offsets.push_back(shift);
     }
     return offsets;
@@ -306,6 +299,7 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
             geometry.text(l.layer,l.name,l.x,row_y(r,l.y),l.type);
         }
     }
+    if (!signal_bridges_ok(geometry,p,cfg.rows)) return reject("signal_bridges");
     if (!md_bridges_ok(geometry,p,windows)) return reject("md_bridges");
     if (!gate_domains_ok(geometry,p,routes)) return reject("gate_domains");
     if (!terminal_geometry_ok(geometry,routes)) return reject("terminal_geometry");
@@ -657,16 +651,22 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         // A shift tuple and contact mode fix all FEOL and access domains for this model.
         // Repeated seeds share the verdict; a different PODE contour is screened afresh.
         struct Screen { std::shared_ptr<const RowRouteInputs> inputs; bool rejected=false; };
-        std::map<std::tuple<std::vector<int>,bool,bool>,Screen> screens;
+        std::map<std::tuple<std::vector<int>,bool,bool,int>,Screen> screens;
         // The SA pool has already explored row translations. Try each distinct
         // contact/PO mode once before moving to the next ranked packing.
         const unsigned variants=p.packed_rows ? (cfg.sat_fallback ? 2u:4u):16u;
-        for (unsigned attempt=0;attempt<variants && Clock::now()<deadline;++attempt) {
-            const unsigned variant=p.packed_rows && !cfg.sat_fallback ? (attempt+variants-1)%variants : attempt;
+        for (unsigned attempt=0;attempt<variants+(cfg.sat_fallback?0:cfg.rows) && Clock::now()<deadline;++attempt) {
+            // Try the optional MD aperture alongside the original planned
+            // contact mapping. Keep their route seeds and cache keys distinct.
+            const unsigned bridge_attempt=p.packed_rows ? 1:0;
+            const bool local_bridge=!cfg.sat_fallback && attempt>=bridge_attempt && attempt<bridge_attempt+cfg.rows;
+            const unsigned ordinal=(!cfg.sat_fallback && attempt>=bridge_attempt+cfg.rows) ? attempt-cfg.rows:attempt;
+            const unsigned variant=local_bridge ? variants+attempt-bridge_attempt :
+                p.packed_rows && !cfg.sat_fallback ? (ordinal+variants-1)%variants : ordinal;
             if (stop_search()) break;
             p=base;
             std::vector<int> shifts;
-            unsigned choice=trial+variant/2;
+            unsigned choice=trial+(local_bridge?0:variant/2);
             for (int r=0;r<cfg.rows;++r) {
                 const auto& options=offsets[r];
                 int shift=cfg.fixed_devices.empty()?options[choice%options.size()]:0;
@@ -675,9 +675,11 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 shifts.push_back(shift);
                 for (auto band:{&p.n,&p.p}) for (auto& d:*band) if (d.row==r) d.x+=shift;
             }
-            p.plan_contacts=(variant%2)!=0;
+            p.plan_contacts=local_bridge || (variant%2)!=0;
             if (!cfg.sat_fallback && variant>=(p.packed_rows ? 2u:8u)) p.extend_pode=true;
-            auto [screen,fresh]=screens.try_emplace(std::make_tuple(shifts,p.plan_contacts,p.extend_pode));
+            p.signal_bridge_row=local_bridge ? int(attempt-bridge_attempt):-1;
+            if (local_bridge && row_view(p,p.signal_bridge_row).md_bridge<0) continue;
+            auto [screen,fresh]=screens.try_emplace(std::make_tuple(shifts,p.plan_contacts,p.extend_pode,p.signal_bridge_row));
             if (fresh) screen->second.inputs=prepare_row_route(cell,p,cfg,screen->second.rejected);
             auto route_start=Clock::now();
             search_log("route-begin trial=",trial," variant=",variant);

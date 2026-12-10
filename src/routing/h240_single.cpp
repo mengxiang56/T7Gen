@@ -1,4 +1,6 @@
+#include "tech/tsmc7/od_budget.hpp"
 #include "routing/detail.hpp"
+#include "tech/tsmc7/single_row_geometry.hpp"
 #include "routing/single_row_contacts.hpp"
 #include "tech/tsmc7/channel.hpp"
 #include "tech/tsmc7/islands.hpp"
@@ -317,7 +319,8 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
             static_cast<int>(trial.size()-connected.size()),
             (candidate.plan_contacts ? n7::contact_window(connected,n7::last_column(candidate),candidate.md_bridge).conflicts : 0)+
             n7::long_od_gaps(candidate)+n7::plan_cuts(connected,n7::width(candidate),candidate.flexible_contacts).violations};
-        if (quality==std::make_pair(0,0) && !assign_contacts(candidate,trial)) ++quality.second;
+        if (quality==std::make_pair(0,0) &&
+            (!assign_contacts(candidate,trial) || !n7::printable_single_devices(candidate,trial))) ++quality.second;
         n7::AccessScore score{};
         if (candidate.m2_jumps && quality==std::make_pair(0,0)) {
             score=n7::escape_score(trial,n7::width(candidate));
@@ -520,6 +523,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
             std::sort(md.begin(),md.end());
             md.erase(std::unique(md.begin(),md.end()),md.end());
             if (!n7::try_md_family(n7::GateContext(p,config.library_neighbors),n7::routed_gates(nets),md,p)) continue;
+            if (!n7::printable_single_devices(p,nets)) continue;
             auto score=n7::escape_score(nets,w);
             if (!score[1]) score=n7::m1_pin_score(nets,p.m2_jumps);
             remember_route(feasible,p,nets,score);

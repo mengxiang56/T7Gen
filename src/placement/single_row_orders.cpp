@@ -1,3 +1,4 @@
+#include "tech/tsmc7/od_budget.hpp"
 #include "placement/single_row_orders.hpp"
 #include "placement/row_trails.hpp"
 #include "tech/tsmc7/islands.hpp"
@@ -59,6 +60,29 @@ std::vector<Trail> trails(const std::vector<Finger>& devices,int slots) {
     };
     walk(walk,devices.size(),-3,0);
     return result;
+}
+
+// One vacant gate leaves two OD polygons overlapping on the same PODE.
+// Open a 49 nm diffusion break, preserving both rails' column ordering.
+// If the cut also splits shared diffusion in the other band, that band
+// needs two vacant gates too.
+void separate_pode_ends(Placement& p) {
+    std::array<std::set<int>,2> gates;
+    std::set<int> cuts;
+    for (const auto* band:{&p.n,&p.p}) {
+        auto& positions=gates[band==&p.p];
+        for (const auto& d:*band) positions.insert(d.x);
+        for (int x:positions) if (positions.count(x-4) && !positions.count(x-2)) cuts.insert(x);
+    }
+    // Work from the right. Previously opened breaks stay open, and the
+    // unshifted coordinates below each cut are still valid.
+    for (auto it=cuts.rbegin();it!=cuts.rend();++it) {
+        int cut=*it;
+        int extra=2;
+        for (const auto& band:gates) if (band.count(cut-2) && band.count(cut)) extra=4;
+        for (auto* band:{&p.n,&p.p}) for (auto& d:*band) if (d.x>=cut) d.x+=extra;
+        p.width+=extra;
+    }
 }
 
 std::vector<Placement> single_row_orders(const Cell& cell,int sites) {
@@ -159,6 +183,7 @@ std::vector<Placement> single_row_portfolio(const Cell& cell,const Placement& pa
     config.rows=1;
     auto trails=row_trail_candidates(cell,config,nullptr);
     bases.insert(bases.end(),std::make_move_iterator(trails.begin()),std::make_move_iterator(trails.end()));
+    for (auto& p:bases) separate_pode_ends(p);
     return bases;
 }
 }

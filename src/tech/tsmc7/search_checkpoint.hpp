@@ -78,7 +78,7 @@ public:
         return dir;
     }
     static std::string mode(const Placement& p) {
-        return std::string(p.extend_pode?"extended":"standard")+(p.plan_contacts?"-planned":"-plain");
+        return std::string(p.extend_pode?"extended":"standard")+(p.plan_contacts?"-planned":"-plain")+(p.signal_bridge_row>=0?"-local-md-"+std::to_string(p.signal_bridge_row):"");
     }
     static Path attempt(const Path& dir,const Placement& p,unsigned seed) {
         return dir.empty()?Path{}:dir/(mode(p)+"-"+std::to_string(seed)+".json");

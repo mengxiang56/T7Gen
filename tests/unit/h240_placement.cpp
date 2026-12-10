@@ -102,6 +102,53 @@ void partitions() {
     }
     require(seen.size()==large.devices.size(),"missing device after split");
 }
+void boundary_contours() {
+    for (int gap:{-65,0,48,50,162,164,277})
+        require(!n7::logic_od_edge(gap),"uncharacterized OD tip");
+    require(n7::logic_od_edge(49) && n7::logic_od_edge(163),"two logic edge classes");
+    n7::OdIntervals lower{{49,407},{505,977}},upper{{163,521},{847,1091}};
+    require(n7::projected_od_flanks_ok(lower,upper),"49/163 nm projected OD flanks");
+    require(n7::projected_od_flanks_ok(upper,lower),"mirrored projected OD flanks");
+    ++upper.back().first;
+    require(!n7::projected_od_flanks_ok(lower,upper),"long projected OD flank");
+    --upper.back().first;
+    --lower.front().second;
+    require(!n7::projected_od_flanks_ok(lower,upper),"one projected OD flank must be at most 49 nm");
+    lower.erase(lower.begin());
+    require(!n7::projected_od_flanks_ok(lower,upper),"no dependence on OD from a neighbor");
+    for (int col:{0,2}) {
+        Placement p{{},{},4};
+        p.n.push_back({fet(0,"N","G","Q"),col,false});
+        p.p.push_back({fet(1,"P","G","Q",true),2-col,false});
+        n7::RowGeometry g;
+        n7::draw(g,p,{});
+        std::string why;
+        require(n7::budget_od(g,p,why),"mirrored complementary recessed bands");
+        auto bad_height=g;
+        auto od=std::find_if(bad_height.boxes.begin(),bad_height.boxes.end(),[](const auto& b){return b.layer==6;});
+        --od->top;
+        require(!n7::budget_od(bad_height,p,why),"incorrect physical OD band height");
+        auto marker=std::find_if(g.boxes.begin(),g.boxes.end(),[](const auto& b){return b.layer==206;});
+        marker->right-=1;
+        require(!n7::budget_od(g,p,why),"partial PODE termination");
+    }
+    Placement p{{},{},8};
+    for (bool high:{false,true})
+        (high?p.p:p.n).push_back({fet(high,"N","G","Q",high),0,false});
+    n7::RowGeometry g;
+    n7::draw(g,p,{});
+    std::string why;
+    auto clear=g;
+    require(n7::budget_od(clear,p,why),"FILL3 on uncontacted center PO");
+    require(n7::unfilled_od_gaps(p)>0 && !n7::long_od_gaps(p),"raw unoccupied columns can take an isolated filler");
+    int center=n7::x(7);
+    for (int cy:{84,396}) {
+        auto shorted=g;
+        shorted.box(84,2,center-20,cy-20,center+20,cy+20);
+        require(!n7::budget_od(shorted,p,why),"contacted FILL3 center");
+    }
+}
+
 void right_fill() {
     // Compare the row solver's necessary condition to the drawn OD budget.
     // Include a stagger of three or more sites, where the opposite active
@@ -435,13 +482,13 @@ void asymmetric_row_edges() {
     placement::BlockAlternatives blocks{{long_row},{short_row}};
     auto cell=test_cell(blocks);
     PlacementFeedback budget{std::chrono::steady_clock::time_point::max(),{}};
-    for (int width:{0,26,24}) {
+    for (int width:{0,26,24,18}) {
         cfg.fixed_width_nm=width ? (width/2+2)*57 : 0;
         auto pool=placement::sa_candidates(cell,blocks,{0,1},cfg,budget,1,2,{});
-        if (width==24) {require(pool.empty(),"insufficient FILL3 boundary space");continue;}
+        if (width==18) {require(pool.empty(),"row exceeds fixed footprint");continue;}
         require(!pool.empty(),"asymmetric rows require simultaneous edge translations");
         for (const auto& c:pool) {
-            require(c.layout.width>=26 && (!width || c.layout.width==width),"actual padded width");
+            require(c.layout.width>=20 && (!width || c.layout.width==width),"actual padded width");
             for (int r:{0,1}) {
                 auto row=n7::row_view(c.layout,r);
                 n7::RowGeometry g;
@@ -937,6 +984,7 @@ int main() {
     rail_loads();
     partitions();
     red_net_stages();
+    boundary_contours();
     right_fill();
     euler();
     euler_supply_faces();

@@ -508,23 +508,16 @@ void block_spacing(z3::optimize& opt, const std::vector<BlockVar>& vars) {
     }
 }
 
-// Coordinates are half-CPP columns. At column zero the OD is 24.5 nm
-// from the edge. A boundary FILL3 occupies [24.5,146.5] nm and needs
-// 46 nm clearance to active OD, hence ceil((122+46)/28.5) = 6 columns.
-// A functional gate at the direct edge occupies the dummy's centre gate
-// in either polarity: both bands must reach the edge, or both leave room.
+// Per-band necessary bounds. The printed row resolves filler obstructions.
 void constrain_h240_od_edges(z3::optimize& opt,const std::vector<Placement>& blocks,
                              const std::vector<BlockVar>& vars,int nrows,const z3::expr& columns) {
     auto& ctx=opt.ctx();
-    constexpr int dummy_clearance_columns=6;
     for (int row=0;row<nrows;++row) {
         // Mirror row_offsets(): a single whole-site translation for both
         // polarities and both edges. The original x's still drive HPWL.
         const auto shift=2*ctx.int_const(("od_shift_sites_"+std::to_string(row)).c_str());
-        std::array<z3::expr,2> at_left{ctx.bool_val(false),ctx.bool_val(false)};
-        auto at_right=at_left;
+        std::array<z3::expr,2> first{columns+6,columns+6};
         std::array<z3::expr,2> last{ctx.int_val(-1),ctx.int_val(-1)};
-        auto dummy_left=ctx.bool_val(true), dummy_right=ctx.bool_val(true);
         for (size_t i=0;i<vars.size();++i) {
             const auto& v=vars[i];
             if (v.row!=row) continue;
@@ -539,16 +532,14 @@ void constrain_h240_od_edges(z3::optimize& opt,const std::vector<Placement>& blo
                 const auto left=v.x+shift+z3::ite(v.flip,ctx.int_val(v.width-hi),ctx.int_val(lo));
                 const auto right=v.x+shift+z3::ite(v.flip,ctx.int_val(v.width-lo),ctx.int_val(hi));
                 opt.add(left>=0 && right<=columns);
-                at_left[p]=at_left[p] || left==0;
-                at_right[p]=at_right[p] || right==columns;
+                first[p]=z3::ite(left<first[p],left,first[p]);
                 last[p]=z3::ite(right>last[p],right,last[p]);
-                dummy_left=dummy_left && left>=dummy_clearance_columns;
-                dummy_right=dummy_right && right<=columns-dummy_clearance_columns;
             }
         }
-        opt.add(((at_left[0] && at_left[1]) || dummy_left).simplify());
-        opt.add(((at_right[0] && at_right[1]) || dummy_right).simplify());
-        for (int p:{0,1}) opt.add(n7::right_fill_reachable(last[p],last[1-p],columns));
+        for (int p:{0,1}) {
+            opt.add(first[p]!=4 && (last[p]<0 || columns-last[p]!=4));
+            opt.add(n7::right_fill_reachable(last[p],last[1-p],columns));
+        }
     }
 }
 

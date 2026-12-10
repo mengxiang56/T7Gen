@@ -30,7 +30,10 @@ inline GateCuts functional_windows(const Placement& p,int rows) {
         std::map<int,int> marked;
         for (auto b:local.boxes) if (b.layer==206 && b.mask==28)
             marked[(b.left+b.right)/2]|=b.bottom==64 ? 1:2;
-        for (auto [axis,both]:marked) if (both==3) double_pode[r].insert(axis);
+        for (auto [axis,both]:marked) if (both==3 &&
+            std::none_of(local.boxes.begin(),local.boxes.end(),[&](const Rectangle& b) {
+                return b.layer==84 && b.mask==2 && b.left<axis+8 && axis-8<b.right;
+            })) double_pode[r].insert(axis);
         bands.push_back(std::move(row));
     }
     for (int edge=1;edge<rows;++edge) {
@@ -283,6 +286,70 @@ inline GateCuts gate_windows(const Placement& p,int rows) {
     return plan;
 }
 
+// Recheck the selected local short on the transformed, cut geometry. Each
+// continuous MD may touch only diffusion of the selected owner, also across
+// a row seam. A contacted dummy PO cannot extend into a different gate.
+inline bool local_signal_bridge_ok(const RowGeometry& g,const Placement& p,const Placement& row,int r) {
+    if (row.md_bridge<0 || row.bridge_source_n<0 || row.bridge_source_p<0) return false;
+    const int c=row.md_bridge;
+    const auto lower=stripe(row.n),upper=stripe(row.p);
+    auto n=lower.find(row.bridge_source_n),u=upper.find(row.bridge_source_p);
+    if (n==lower.end() || u==upper.end() || n->second!=u->second || rail(n->second)) return false;
+    const auto& owner=n->second;
+    const int axis=x(c);
+    const int y0=row_coordinate(r,84), y1=row_coordinate(r,396);
+    const auto spans=conducting_spans(g,84,axis);
+    auto md=std::find_if(spans.begin(),spans.end(),[&](Span s) {
+        return s.first<std::min(y0,y1) && s.second>std::max(y0,y1);
+    });
+    if (md==spans.end()) return false;
+    for (auto band:{&p.n,&p.p}) for (const auto& d:*band) {
+        int cy=row_coordinate(d.row,d.fet.pmos?378:102);
+        if (cy<=md->first || md->second<=cy) continue;
+        if ((d.x==c && (d.flipped?d.fet.source:d.fet.drain)!=owner) ||
+            (d.x+2==c && (d.flipped?d.fet.drain:d.fet.source)!=owner)) return false;
+    }
+    for (bool high:{false,true}) {
+        const int from=high?row.bridge_source_p:row.bridge_source_n;
+        if (from==c) continue;
+        const int gate=x((from+c)/2),cy=high?y1:y0;
+        int l=std::min(axis,x(from)),h=std::max(axis,x(from));
+        bool printed=false;
+        for (const auto& b:g.boxes) if (b.layer==84 && b.mask==2) {
+            if (b.left==l && b.right==h && b.bottom==cy-22 && b.top==cy+22) {
+                printed=true;
+                continue;
+            }
+            int dx=std::max({0,l-b.right,b.left-h});
+            int dy=std::max({0,cy-22-b.top,b.bottom-cy-22});
+            if (dx*double(dx)+dy*double(dy)<82*82) return false;
+        }
+        if (!printed) return false;
+        for (int axis:{x(from),x(c)}) {
+            const auto md_spans=conducting_spans(g,84,axis);
+            if (std::none_of(md_spans.begin(),md_spans.end(),[&](Span s) {
+                return s.first<=cy-22 && cy+22<=s.second;
+            })) return false;
+        }
+        const auto po=conducting_spans(g,17,gate);
+        const auto conductor=std::find_if(po.begin(),po.end(),[&](Span s) {
+            return s.first+46<=cy-22 && cy+22<=s.second-46;
+        });
+        if (conductor==po.end()) return false;
+        for (auto band:{&p.n,&p.p}) for (const auto& d:*band) {
+            int gate_y=row_coordinate(d.row,d.fet.pmos?378:102);
+            if (x(d.x+1)==gate && conductor->first<gate_y && gate_y<conductor->second && d.fet.gate!=owner)
+                return false;
+        }
+    }
+    return true;
+}
+inline bool signal_bridges_ok(const RowGeometry& g,const Placement& p,int rows) {
+    if (p.signal_bridge_row<0)
+        return rows!=1 || p.bridge_source_n<0 || local_signal_bridge_ok(g,p,p,0);
+    if (p.signal_bridge_row>=rows) return false;
+    return local_signal_bridge_ok(g,p,row_view(p,p.signal_bridge_row),p.signal_bridge_row);
+}
 inline bool mp_clear(const RowGeometry& g,int cx,int cy) {
     for (int dx:{-57,57}) for (auto [lo,hi]:conducting_spans(g,84,cx+dx)) {
         const int gx=std::abs(dx)-24-20;
@@ -301,6 +368,27 @@ inline bool gate_domains_ok(const RowGeometry& g,const Placement& p,const std::v
         if (it==spans.end()) return false;
         auto [prior,inserted]=owners.emplace(std::make_pair(axis,*it),d.fet.gate);
         if (!inserted && prior->second!=d.fet.gate) return false;
+    }
+    // A FILL3 and a single functional transistor have the same OD outline.
+    // For each non-device centre, follow the printed PO after seam CPO cuts:
+    // even a contact or a functional gate in a different row would bias it.
+    for (const auto& od:g.boxes) {
+        if (od.layer!=6 || od.mask!=0 || od.right-od.left!=2*pitch+16) continue;
+        const int axis=(od.left+od.right)/2;
+        const int cy=(od.bottom+od.top)/2;
+        bool functional=false;
+        for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band)
+            if (x(d.x+1)==axis && row_coordinate(d.row,d.fet.pmos?378:102)==cy)
+                functional=true;
+        if (functional) continue;
+        const auto spans=conducting_spans(g,17,axis);
+        const auto po=std::find_if(spans.begin(),spans.end(),[&](Span s) {
+            return s.first<=od.bottom && od.top<=s.second;
+        });
+        if (po==spans.end() || owners.count({axis,*po})) return false;
+        for (const auto& mp:g.boxes)
+            if (mp.layer==84 && mp.mask==2 && mp.left<axis+8 && axis-8<mp.right &&
+                mp.bottom<po->second && po->first<mp.top) return false;
     }
     for (const auto& net:routes) for (auto pt:net.terminals) if (pt.col%2) {
         int axis=x(pt.col),cy=y(pt.y/18);

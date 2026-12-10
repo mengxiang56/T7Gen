@@ -73,6 +73,7 @@ struct Placement {
     bool flexible_contacts = false;
     bool plan_contacts = false;
     bool gate_strap_access = false;
+    int signal_bridge_row = -1; // use topology-selected in-row MP/CMD in native row views
     int md_bridge = -1;
     int bridge_source_n = -1, bridge_source_p = -1; // MP straps from OD ends to an unused MD column
     bool packed_rows = false; // row origins and cell width selected by the H240 global placer

@@ -19,7 +19,7 @@ struct PackedCandidate {
 // keys also exclude the simultaneous horizontal mirror on a later visit.
 std::vector<PackedCandidate> sa_candidates(const Cell&, const BlockAlternatives&,
         const std::vector<int>& rows, const Config&, const PlacementFeedback&,
-        unsigned seed, unsigned quota, const std::set<PackingKey>& submitted,bool fanout=false);
+        unsigned seed, unsigned quota, const std::set<PackingKey>& submitted,bool fanout=false,bool first_stripe=false);
 std::vector<Placement> diffusion_phases(const Placement& packed,unsigned seed,unsigned count);
 std::vector<Placement> sa_layouts(const Cell&, const BlockAlternatives&,
         const std::vector<int>& rows, const Config&, const PlacementFeedback&,

@@ -66,7 +66,7 @@ inline int width(const Placement& p) {
 }
 // H240.OD.S.1.10 limits a horizontal OD gap to 277 nm. At an MY
 // abutment the clearance from the OD edge to the boundary occurs twice.
-inline int long_od_gaps(const Placement& p) {
+inline int unfilled_od_gaps(const Placement& p) {
     int violations=0;
     for (const auto* row : {&p.n,&p.p}) {
         std::vector<int> columns;
@@ -80,13 +80,19 @@ inline int long_od_gaps(const Placement& p) {
     }
     return violations;
 }
-// budget_od advances the right edge of an unobstructed FILL3 chain by
-// three sites per filler. Its first centre gate is at last+5, so the
-// opposite band needs to extend through last+6 to disturb that sequence.
-// Accept either integer columns or the row placer's symbolic coordinates.
+// A logic OD terminates on an 8 nm PODE, on the first or second PO
+// stripe from prBoundary. The 138.5 nm tap contour uses a different OD
+// environment. Do not admit it as a functional row termination.
+constexpr int edge_od = pitch/2-8;
+constexpr int recessed_od = edge_od+pitch;
+inline bool logic_od_edge(int setback) {
+    return setback==edge_od || setback==recessed_od;
+}
+// Necessary condition for the greedy right FILL3 chain. Each complete
+// tile advances three sites. The opposite band may block a centre gate.
 template<class Coordinate>
 auto right_fill_reachable(const Coordinate& last,const Coordinate& opposite,const Coordinate& boundary) {
-    return last<0 || opposite>=last+6 || (boundary-last)%6==0;
+    return last<0 || opposite>=last+6 || (boundary-last)%6<=2;
 }
 inline int last_column(const Placement& p) { return (width(p) / pitch - 2) * 2; }
 // Continue the shortened CMD stripe to the nearest cell edge. A one-site

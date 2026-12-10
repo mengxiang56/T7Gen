@@ -1,5 +1,5 @@
 #include "tech/tsmc7/single_row_geometry.hpp"
-#include "tech/tsmc7/layout.hpp"
+#include "tech/tsmc7/od_budget.hpp"
 #include "tech/tsmc7/physical_tracks.hpp"
 #include <z3++.h>
 #include <chrono>
@@ -236,6 +236,11 @@ RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
         }
     }
     int h=rows*height;
+    bool recessed=false;
+    for (int r=0;r<rows;++r) for (int band:{64,340}) {
+        const auto [left,right]=od_edge_setbacks(g,w,r*height+band);
+        recessed|=left==recessed_od || right==recessed_od;
+    }
     for (auto& stem:stems) {
         bool pin=false;
         int required_lo=h,required_hi=0;
@@ -249,12 +254,16 @@ RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
         int length=stem.top-stem.bottom;
         if (!pin && stem.bottom>=0 && stem.top<=h && stem.bottom<=required_lo && stem.top>=required_hi &&
             length>=200 && legal_m1_length(length)) continue;
-        int best=std::numeric_limits<int>::max();
+        // Base-library 37 nm M1 stripes terminate at 30+40k nm below
+        // and 10+40k nm above. Prefer these fill-compatible ends when
+        // they enclose the routed vias and still offer two pin landings.
+        auto best=std::make_pair(3,std::numeric_limits<int>::max());
         Box replacement=stem;
         for (int lo=0;lo<=required_lo;lo+=20) for (int hi=std::max(lo+200,((required_hi+19)/20)*20);hi<=h;hi+=20) {
             if (!legal_m1_length(hi-lo)) continue;
             Box option{31,stem.mask,stem.left,lo,stem.right,hi};
-            int cost=std::abs(stem.bottom-lo)+std::abs(stem.top-hi);
+            int off_grid=int(lo%80!=60)+int(hi%80!=20);
+            auto cost=std::make_pair(recessed ? off_grid : 0,std::abs(stem.bottom-lo)+std::abs(stem.top-hi));
             if (cost>=best || (pin && access_sites(g,option,w,h).size()<2)) continue;
             if (std::any_of(stems.begin(),stems.end(),[&](const Box& s){return &s!=&stem && track_conflict(option,s);})) continue;
             best=cost;replacement=option;

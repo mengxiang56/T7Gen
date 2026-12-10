@@ -18,11 +18,25 @@ struct PinGeometry : RowGeometry {
 };
 inline void routing_owner(PinGeometry& g,const std::string& net) {g.owner=net;}
 
+bool printed_single_devices_ok(RowGeometry& g,const Placement& p,const std::vector<NetRoute>& routes,std::string& failure) {
+    if (!budget_od(g,p,failure)) return false;
+    if (!signal_bridges_ok(g,p,1)) {failure="invalid in-row signal bridge";return false;}
+    if (!gate_domains_ok(g,p,routes)) {failure="invalid printed PO ownership";return false;}
+    return true;
+}
+
+bool printable_single_devices(const Placement& p,const std::vector<NetRoute>& routes) {
+    RowGeometry g;
+    draw(g,p,routes);
+    std::string failure;
+    return printed_single_devices_ok(g,p,routes,failure);
+}
+
 std::optional<RowGeometry> single_row_geometry(const Cell& cell,const Placement& p,const std::vector<NetRoute>& routes) {
     PinGeometry g;
     draw(g,p,routes);
     std::string reason;
-    if (!budget_od(g,p,reason) || !gate_domains_ok(g,p,routes) || !terminal_geometry_ok(g,routes)) return {};
+    if (!printed_single_devices_ok(g,p,routes,reason) || !terminal_geometry_ok(g,routes)) return {};
     for (const auto& e:cpo_endpoints(g,p)) if (e.violated()) return {};
     return legalize_single_row_stems(g,cell,width(p),routes);
 }

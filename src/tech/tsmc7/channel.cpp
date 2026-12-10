@@ -1,4 +1,6 @@
+#include "tech/tsmc7/od_budget.hpp"
 #include "tech/tsmc7/channel.hpp"
+#include "tech/tsmc7/single_row_geometry.hpp"
 #include "tech/tsmc7/cuts.hpp"
 #include "tech/tsmc7/gate_coloring.hpp"
 #include "tech/tsmc7/access.hpp"
@@ -34,7 +36,7 @@ bool search_channel(const Cell& cell,const Config& cfg,Placement& result,std::ve
         if (ms<=0) return false;
         ++tested;
         p.plan_contacts=true;p.flexible_contacts=true;
-        auto nets=route_channel(p,channel_contacts(cell,p),std::min<long>(ms,6000),&conflicts);
+        auto nets=route_channel(p,channel_contacts(cell,p),std::min<long>(ms,6000),&conflicts,-1,nullptr,printable_single_devices);
         if (nets.empty()) return false;
         best=width(p);result=p;routes=std::move(nets);
         end=refinement_end;

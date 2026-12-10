@@ -211,7 +211,7 @@ struct Layout {
     std::vector<int> signature;
 };
 
-std::optional<Layout> pack(const Graph& g,Trails bands,int fixed,std::mt19937& rng) {
+std::optional<Layout> pack(const Graph& g,Trails bands,int fixed,std::mt19937& rng,bool recessed) {
     Layout out;
     out.bands=std::move(bands);
     int breaks=0;
@@ -243,6 +243,10 @@ std::optional<Layout> pack(const Graph& g,Trails bands,int fixed,std::mt19937& r
             std::vector<size_t> cuts;
             for (size_t i=1;i<xs.size();++i)
                 if (xs[i]>xs[i-1]+1 || slack>=2) cuts.push_back(i);
+            if (recessed && slack%3==1) {
+                cuts.push_back(0);
+                cuts.push_back(xs.size());
+            }
             if (cuts.empty()) {
                 if (slack%3) return {};
                 cuts={0,xs.size()};
@@ -324,7 +328,7 @@ std::vector<Placement> row_trail_candidates(const Cell& cell,const Config& cfg,c
             bands=parent->second.bands;
             mutate(bands,graph,rng);
         } else bands=grow(graph,cfg.rows,rng,i%2);
-        auto layout=pack(graph,std::move(bands),fixed,rng);
+        auto layout=pack(graph,std::move(bands),fixed,rng,cfg.rows>1 && i>=samples/2);
         if (!layout) continue;
         Rank rank{layout->width,layout->cost};
         constexpr size_t capacity=64;
@@ -354,6 +358,10 @@ std::vector<Placement> row_trail_candidates(const Cell& cell,const Config& cfg,c
             contour.extend_pode=true;
             bool rejected=false;
             auto inputs=n7::prepare_row_route(cell,contour,cfg,rejected);
+            for (int r=0;!inputs && !cfg.sat_fallback && r<cfg.rows;++r) {
+                contour.signal_bridge_row=r;
+                inputs=n7::prepare_row_route(cell,contour,cfg,rejected);
+            }
             if (!inputs || rejected) continue;
             demand=n7::contact_demand(*inputs);
         }

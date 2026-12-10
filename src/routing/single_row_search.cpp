@@ -1,6 +1,7 @@
 #include "routing/single_row_search.hpp"
 #include "routing/single_row_contacts.hpp"
 #include "tech/tsmc7/channel.hpp"
+#include "tech/tsmc7/islands.hpp"
 #include "tech/tsmc7/gate_coloring.hpp"
 #include "tech/tsmc7/native_contacts.hpp"
 #include <iostream>
@@ -31,19 +32,20 @@ static auto trial_rank(const Cell& cell,const Placement& p) {
 
 template<class Probe>
 static void search_block_orders(const Cell& cell,const std::vector<Placement>& orders,
-                                std::chrono::steady_clock::time_point deadline,Probe&& probe) {
+                                std::chrono::steady_clock::time_point deadline,int width_limit,Probe&& probe) {
     using Rank=std::tuple<int,int,int,int>;
-    std::map<int,std::multimap<Rank,Placement>> widths;
+    std::array<std::map<int,std::multimap<Rank,Placement>>,2> cohorts;
     std::set<std::pair<Row,Row>> seen;
     for (const auto& order:orders) {
         if (std::chrono::steady_clock::now()>=deadline) return;
-        if (n7::long_od_gaps(order) || !n7::supply_gates_connected(order)) continue;
+        if (n7::width(order)>=width_limit || n7::long_od_gaps(order) || !n7::supply_gates_connected(order)) continue;
         if (!seen.emplace(row_columns(order.n),row_columns(order.p)).second) continue;
         n7::RowGeometry devices;
         n7::draw(devices,order,{});
         std::string reason;
         if (!n7::budget_od(devices,order,reason)) continue;
-        auto& bucket=widths[n7::width(order)];
+        const int w=n7::width(order);
+        auto& bucket=cohorts[!n7::first_stripe_edges(devices,w)][w];
         for (auto p:contact_variants(order)) {
             auto rank=trial_rank(cell,p);
             if (bucket.size()>=96 && rank>=bucket.rbegin()->first) continue;
@@ -56,22 +58,37 @@ static void search_block_orders(const Cell& cell,const std::vector<Placement>& o
         bucket.erase(bucket.begin());
         return probe(std::move(p));
     };
-    std::map<int,unsigned> visited;
-    // Get a connected witness across widths first. With one in hand,
-    // revisit slimmer neighbors without consuming the publication budget.
-    for (int round=0;round<96;++round) for (auto it=widths.begin();it!=widths.end();++it) {
-        if (Clock::now()>=deadline) return;
-        if (it->second.empty()) continue;
-        ++visited[it->first];
-        if (!take(it->second)) continue;
-        auto refine_end=std::min(deadline,Clock::now()+std::chrono::seconds(10));
-        for (auto narrow=std::make_reverse_iterator(it);narrow!=widths.rend() && Clock::now()<refine_end;++narrow) {
+    // Every width gets a trial in both edge populations before revisiting a
+    // rank. A difficult first-stripe placement must not consume the entire
+    // deadline while a recessed one at the same width is still untested.
+    std::map<int,std::array<unsigned,2>> visited;
+    for (const auto& cohort:cohorts)
+        for (const auto& entry:cohort) visited.try_emplace(entry.first);
+    int best_width=std::numeric_limits<int>::max();
+    for (int round=0;round<96 && best_width==std::numeric_limits<int>::max();++round) {
+        for (auto& [w,counts]:visited) {
+            for (size_t i=0;i<cohorts.size();++i) {
+                if (Clock::now()>=deadline) return;
+                auto at=cohorts[i].find(w);
+                if (at==cohorts[i].end() || at->second.empty()) continue;
+                ++counts[i];
+                if (take(at->second)) {best_width=w;break;}
+            }
+            if (best_width==w) break;
+        }
+    }
+    if (best_width==std::numeric_limits<int>::max()) return;
+    const auto refine_end=std::min(deadline,Clock::now()+std::chrono::seconds(10));
+    for (auto it=std::make_reverse_iterator(visited.lower_bound(best_width));
+         it!=visited.rend() && Clock::now()<refine_end;++it) {
+        const int w=it->first;
+        for (size_t i=0;i<cohorts.size();++i) {
+            auto at=cohorts[i].find(w);
+            if (at==cohorts[i].end()) continue;
             auto slice=std::min(refine_end,Clock::now()+std::chrono::seconds(2));
-            // Tied contact ranks often differ only by one MD phase. Sample
-            // across the ranking before examining adjacent variants.
             std::array<std::vector<Placement>,4> lanes;
-            unsigned rank=visited[narrow->first];
-            for (auto& entry:narrow->second) lanes[rank++%lanes.size()].push_back(std::move(entry.second));
+            unsigned rank=it->second[i];
+            for (auto& entry:at->second) lanes[rank++%lanes.size()].push_back(std::move(entry.second));
             bool found=false;
             for (const auto& lane:lanes) {
                 for (const auto& candidate:lane) {
@@ -80,8 +97,8 @@ static void search_block_orders(const Cell& cell,const std::vector<Placement>& o
                 }
                 if (found || Clock::now()>=slice) break;
             }
+            if (found) break;
         }
-        return;
     }
 }
 
@@ -129,7 +146,10 @@ std::optional<n7::RowGeometry> route_single_row_blocks(const Cell& cell,const Co
             if (geometry) break;
         }
     }
-    if (!geometry) search_block_orders(cell,orders,end,[&](Placement p) {
+    // The DP width is a witness, not a lower bound on independent trails.
+    const int width_limit=geometry ? n7::width(packed) : std::numeric_limits<int>::max();
+    const auto block_end=geometry ? std::min(end,Clock::now()+std::chrono::seconds(5)) : end;
+    if (!geometry || width_limit>n7::diffusion_lower_bound(cell)) search_block_orders(cell,orders,block_end,width_limit,[&](Placement p) {
         auto jobs=build_jobs(cell,p,false);
         bool accepted=false;
         single_row_contacts(jobs,p,[&](const auto& fixed) {

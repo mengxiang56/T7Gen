@@ -1,6 +1,7 @@
 #include "core.hpp"
 #include "tech/tsmc7/multirow.hpp"
 #include "tech/tsmc7/layout.hpp"
+#include "tech/tsmc7/single_row_geometry.hpp"
 
 #include <cerrno>
 #include <cstdint>
@@ -169,15 +170,11 @@ void validate_n7(const Cell& c) {
 
 void write_n7(const std::filesystem::path& path, const Cell& cell, const Placement& placement,
               const std::vector<NetRoute>& routes) {
-    const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-    StagingDirectory stage(parent);
-    const auto staged = stage.path / "layout";
-    Gds layout(staged, cell.name);
-    n7::draw(layout, placement, routes);
-    layout.finish();
-    PublishLock lock(parent);
-    check_destination(path);
-    std::filesystem::rename(staged, path);
+    n7::RowGeometry geometry;
+    n7::draw(geometry,placement,routes);
+    std::string failure;
+    if (!n7::printed_single_devices_ok(geometry,placement,routes,failure)) throw std::runtime_error(failure);
+    n7::write_rows(path,cell,geometry);
 }
 
 void n7::write_rows(const std::filesystem::path& path,const Cell& cell,const RowGeometry& geometry) {

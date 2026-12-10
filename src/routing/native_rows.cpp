@@ -178,9 +178,15 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
     auto windows=gate_windows(p,cfg.rows);
     for (int r=0;r<cfg.rows;++r) {
         RowGeometry local_geometry;
-        draw(local_geometry,row_view(p,r),{});
+        const auto row=row_view(p,r);
+        draw(local_geometry,row,{});
+        if (p.signal_bridge_row==r) {
+            std::string failure;
+            if (!budget_od(local_geometry,row,failure)) return {};
+        }
         append_device_row(devices,local_geometry,r,windows,p.fixed_cpo);
     }
+    if (!signal_bridges_ok(devices,p,cfg.rows)) return {};
     if (!md_bridges_ok(devices,p,windows)) return {};
     for (const auto& seam:windows.md) inputs->md_bridges+=seam.size();
     for (auto& [name,groups]:all) {

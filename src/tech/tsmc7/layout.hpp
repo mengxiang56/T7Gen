@@ -1,6 +1,6 @@
 #pragma once
 #include "tech/tsmc7/cuts.hpp"
-#include "tech/tsmc7/access.hpp"
+#include "tech/tsmc7/local_interconnect.hpp"
 #include "tech/tsmc7/pin_access.hpp"
 #include <algorithm>
 #include <map>
@@ -8,20 +8,23 @@
 #include <stdexcept>
 
 namespace stdgen::n7 {
-inline bool rail(const std::string& net) { return net=="VDD" || net=="VSS"; }
-
-inline std::map<int,std::string> stripe(const std::vector<Placed>& devices) {
-    std::map<int,std::string> columns;
-    for (const auto& device : devices) {
-        const auto& f=device.fet;
-        const std::string nets[]={device.flipped ? f.source : f.drain, f.gate,
-                                  device.flipped ? f.drain : f.source};
-        for (int i=0;i<3;++i) {
-            auto [it,added]=columns.emplace(device.x+i,nets[i]);
-            if (!added && it->second!=nets[i]) throw std::runtime_error("H240 diffusion sharing conflict");
+template<class Writer>
+void draw_od(Writer& g,const std::map<int,std::string>& n,const std::map<int,std::string>& upper) {
+    // One OD rectangle per diffusion-sharing run. Every island terminates
+    // in its own PODE, including islands inside the cell.
+    for (bool high : {false,true}) {
+        const auto& columns = high ? upper : n;
+        const int base = high ? 340 : 64;
+        for (auto it=columns.begin(); it!=columns.end();) {
+            const int first=it->first;
+            int last=first;
+            ++it;
+            while (it!=columns.end() && it->first==last+1) last=(it++)->first;
+            g.box(6,0,x(first)-65,base,x(last)+65,base+76);
+            for (int gate : {x(first)-57,x(last)+57})
+                g.box(206,28,gate-8,base,gate+8,base+76);
         }
     }
-    return columns;
 }
 
 template<class Writer> void routing_owner(Writer&,const std::string&) {}
@@ -54,21 +57,7 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
     g.box(3,0,0,height/2,w,height);
     for (int layer:{23,26}) g.box(layer,0,0,0,w,height/2);
     for (int layer:{24,25}) g.box(layer,0,0,height/2,w,height);
-    // One OD rectangle per diffusion-sharing run. Every island terminates
-    // in its own PODE, including islands inside the cell.
-    for (bool high : {false,true}) {
-        const auto& columns = high ? upper : n;
-        const int base = high ? 340 : 64;
-        for (auto it=columns.begin(); it!=columns.end();) {
-            const int first=it->first;
-            int last=first;
-            ++it;
-            while (it!=columns.end() && it->first==last+1) last=(it++)->first;
-            g.box(6,0,x(first)-65,base,x(last)+65,base+76);
-            for (int gate : {x(first)-57,x(last)+57})
-                g.box(206,28,gate-8,base,gate+8,base+76);
-        }
-    }
+    draw_od(g,n,upper);
     for (const auto* row : {&p.n,&p.p}) {
         bool high=row==&p.p;
         for (int gate:RailGateRuns(*row).straps)
