@@ -1,5 +1,7 @@
 #include "placement/euler_block.hpp"
 #include "placement/row_assignment.hpp"
+#include "placement/row_trails.hpp"
+#include "placement/trail_cones.hpp"
 #include "placement/h240_blocks.hpp"
 #include "placement/single_block.hpp"
 #include "placement/sa_global.hpp"
@@ -654,6 +656,133 @@ void sa_row_migration() {
     }
 }
 
+void mutable_trails() {
+    Cell cell{"trails",{"in","out"},{}};
+    for (int i=0;i<9;++i) for (bool high:{false,true}) {
+        bool first=i<6;
+        cell.devices.push_back(fet(2*i+high,first ? "node":"out",first ? "in":"node",
+                                   high ? "VDD":"VSS",high));
+    }
+    // Two electrical stages, nine devices per polarity. Every full-width
+    // row needs three fingers. Six equivalent fingers cannot remain together.
+    auto cfg=h240(3);
+    cfg.fixed_width_nm=5*57;
+    auto groups=placement::components_for_h240(cell,3);
+    require(groups.size()==2,"expected two whole stages");
+    auto pool=placement::row_trail_candidates(cell,cfg,nullptr);
+    require(!pool.empty(),"balanced trail decomposition missing");
+    bool rejoined=false;
+    std::set<std::string> distinct;
+    for (const auto& p:pool) {
+        std::set<std::string> ids;
+        std::set<int> stage_rows;
+        for (int r=0;r<3;++r) {
+            auto row=n7::row_view(p,r);
+            require(row.n.size()==3 && row.p.size()==3 && row.width==6,"wrong trail extent");
+            for (const auto* band:{&row.n,&row.p}) {
+                auto stripe=n7::stripe(*band);
+                require(stripe.size()==7,"broken diffusion trail");
+                for (size_t i=0;i<band->size();++i) {
+                    auto& d=band->at(i);
+                    require(ids.insert(d.fet.name).second,"duplicated finger");
+                    if (d.fet.gate=="in") stage_rows.insert(r);
+                    if (i && d.fet.gate!=band->at(i-1).fet.gate) rejoined=true;
+                    require(d.x==2*int(i),"overlapping or off-grid finger");
+                }
+            }
+            n7::RowGeometry g;
+            n7::draw(g,row,{});
+            std::string failure;
+            require(n7::budget_od(g,row,failure),"trail violated OD budget");
+        }
+        require(ids.size()==cell.devices.size() && stage_rows.size()>1,"lost or confined fingers");
+        std::string stripe_key;
+        for (const auto& d:p.n) stripe_key+=d.fet.gate+(d.flipped?"<":">");
+        distinct.insert(stripe_key);
+    }
+    require(rejoined && distinct.size()>1,"no alternative cross-stage trail joins");
+    PlacementFeedback accept{std::chrono::steady_clock::now()+std::chrono::seconds(5),
+                             [](const Placement&){return true;}};
+    require(place(cell,cfg,&accept).width==6,"whole-block count excluded valid fixed-width placement");
+    cfg.fixed_width_nm-=57;
+    require(placement::row_trail_candidates(cell,cfg,nullptr).empty(),"overfilled fixed width");
+    cfg.rows=1; cfg.fixed_width_nm=0;
+    require(!placement::row_trail_candidates(cell,cfg,nullptr).empty(),"missing one-row trail orders");
+    accept.cancelled=[] {return true;};
+    require(placement::row_trail_candidates(cell,cfg,&accept).empty(),"ignored cancellation");
+}
+
+void split_gate_trails() {
+    Cell cell{"split",{"u","v","w","out"},{}};
+    // The two n-only and two p-only gate occurrences force separate PO
+    // domains at the device-count bound. Swapping D/S on the second copy
+    // exercises electrically equivalent fingers with different CDL polarity.
+    for (int i=0;i<2;++i) for (bool high:{false,true}) {
+        std::string rail=high ? "VDD":"VSS";
+        for (std::string gate:{"u",high ? "v":"w"}) {
+            auto f=fet(cell.devices.size(),"out",gate,rail,high);
+            if (i) std::swap(f.source,f.drain);
+            cell.devices.push_back(f);
+        }
+    }
+    auto cfg=h240(2);
+    cfg.fixed_width_nm=4*57;
+    auto pool=placement::row_trail_candidates(cell,cfg,nullptr);
+    require(!pool.empty(),"split gates excluded from minimum-width candidates");
+    for (const auto& p:pool) {
+        int split=0;
+        for (int r:{0,1}) {
+            auto row=n7::row_view(p,r);
+            auto low=n7::stripe(row.n),high=n7::stripe(row.p);
+            for (int x:{1,3}) split+=low.at(x)!=high.at(x);
+        }
+        require(p.width==4 && split>=2,"lost independent N/P gate domains");
+    }
+}
+
+void repeated_cones() {
+    Cell cell{"slices",{"control"},{}};
+    for (int i=0;i<4;++i) {
+        auto suffix=std::to_string(i);
+        auto input="input"+suffix, state="state"+suffix, output="output"+suffix;
+        cell.pins.insert(cell.pins.end(),{input,output});
+        for (bool high:{false,true}) {
+            std::string rail=high ? "VDD":"VSS";
+            cell.devices.push_back(fet(cell.devices.size(),state,input,rail,high));
+            cell.devices.push_back(fet(cell.devices.size(),output,state,rail,high));
+            cell.devices.push_back(fet(cell.devices.size(),output,"control",rail,high));
+        }
+    }
+    auto labels=placement::repeated_port_cones(cell);
+    std::set<int> copies(labels.begin(),labels.end());
+    require(copies.size()==4 && *copies.begin()>=0,"shared control collapsed independent slices");
+    for (int i=0;i<24;++i) require(labels[i]==labels[6*(i/6)],"split a local cone");
+    auto renamed=cell;
+    std::map<std::string,std::string> nets;
+    auto rename=[&](std::string& net) {
+        if (net!="VSS" && net!="VDD") net=nets.emplace(net,"n"+std::to_string(nets.size())).first->second;
+    };
+    for (auto& pin:renamed.pins) rename(pin);
+    for (auto& f:renamed.devices) {
+        rename(f.gate); rename(f.drain); rename(f.source);
+        std::swap(f.source,f.drain);
+    }
+    std::reverse(renamed.devices.begin(),renamed.devices.end());
+    auto other=placement::repeated_port_cones(renamed);
+    std::reverse(other.begin(),other.end());
+    for (size_t i=0;i<labels.size();++i) for (size_t j=0;j<i;++j)
+        require((other[i]==other[j])==(labels[i]==labels[j]),"cone membership depends on spelling or order");
+    auto pool=placement::row_trail_candidates(renamed,h240(4),nullptr);
+    require(!pool.empty(),"missing repeated-cone placements");
+    for (const auto& p:pool) {
+        std::array<std::set<int>,4> rows;
+        for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band)
+            rows[std::stoi(d.fet.name.substr(1))/6].insert(d.row);
+        for (const auto& slice:rows)
+            require(slice.size()==2 && *slice.rbegin()==*slice.begin()+1,"slice escaped adjacent rows");
+    }
+}
+
 void global_dispatch() {
     auto cfg=h240();
     Cell cell{"dispatch",{},{fet(0,"X","A","VSS"),fet(1,"X","A","VDD",true),
@@ -815,6 +944,9 @@ int main() {
     dense_euler_contacts();
     physical_branch_demand();
     diffusion_phase_search();
+    mutable_trails();
+    split_gate_trails();
+    repeated_cones();
     sa_packing();
     multirow_sa_dispatch();
     width_cohorts();
@@ -826,5 +958,5 @@ int main() {
     row_ranking();
     multirow_assignment();
     single_row_blocks();
-    std::cout<<"PASS rail loads, red-net partitions, Euler contacts and supply faces, row ranking, SA band packing and migration, printed seams and Z3 fallback\n";
+    std::cout<<"PASS rail loads, red-net partitions, Euler contacts and supply faces, row ranking, SA band packing and migration, printed seams, row-aware trails, repeated cones and Z3 fallback\n";
 }

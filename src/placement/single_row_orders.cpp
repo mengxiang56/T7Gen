@@ -1,4 +1,5 @@
 #include "placement/single_row_orders.hpp"
+#include "placement/row_trails.hpp"
 #include "tech/tsmc7/islands.hpp"
 #include "tech/tsmc7/layout.hpp"
 
@@ -154,6 +155,10 @@ std::vector<Placement> single_row_portfolio(const Cell& cell,const Placement& pa
         }
         if (!n7::long_od_gaps(p)) bases.push_back(std::move(p));
     }
+    Config config;
+    config.rows=1;
+    auto trails=row_trail_candidates(cell,config,nullptr);
+    bases.insert(bases.end(),std::make_move_iterator(trails.begin()),std::make_move_iterator(trails.end()));
     return bases;
 }
 }

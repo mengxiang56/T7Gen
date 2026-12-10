@@ -40,6 +40,8 @@ target_include_directories(mgen-routing PRIVATE ${Z3_INCLUDE_DIR})
 add_library(mgen-local-placement STATIC
   src/placement/placement.cpp
   src/placement/row_assignment.cpp
+  src/placement/row_trails.cpp
+  src/placement/trail_cones.cpp
   src/placement/single_row_orders.cpp
   src/placement/placement_blocks.cpp
   ${tsmc7}/paired_rows.cpp

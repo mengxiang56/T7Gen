@@ -6,6 +6,7 @@
 #include "placement/single_block.hpp"
 #include "placement/h240_blocks.hpp"
 #include "placement/sa_global.hpp"
+#include "placement/row_trails.hpp"
 #include "placement/row_assignment.hpp"
 #include "placement/single_row_orders.hpp"
 
@@ -73,11 +74,35 @@ std::vector<Placement> partial_placement(const Cell& cell, const std::vector<siz
 using BlockOrder=std::vector<std::vector<size_t>>;
 struct LayoutCohort {
     std::vector<std::vector<Placement>> assignments;
+    std::vector<Placement> trails;
     std::optional<Placement> accepted;
+    bool first_wave=true;
 
     bool flush(const PlacementFeedback& feedback) {
+        if (first_wave && !trails.empty()) {
+            first_wave=false;
+            int width=std::numeric_limits<int>::max();
+            for (const auto& group:assignments) for (const auto& p:group)
+                width=std::min(width,p.width);
+            // In the first width cohort, interleave at most three ranked
+            // device-level seeds with competitive whole-block packings.
+            size_t count=0;
+            while (count<trails.size() && count<3 && trails[count].width<=width) ++count;
+            if (count) {
+                auto end=trails.begin()+count;
+                assignments.emplace_back(std::make_move_iterator(trails.begin()),std::make_move_iterator(end));
+                trails.erase(trails.begin(),end);
+            }
+        }
         accepted=placement::route_width_cohort(assignments,feedback);
         return accepted.has_value();
+    }
+
+    std::optional<Placement> try_remaining_trails(const PlacementFeedback& feedback) {
+        if (trails.empty()) return {};
+        std::vector<std::vector<Placement>> remaining;
+        remaining.push_back(std::move(trails));
+        return placement::route_width_cohort(remaining,feedback);
     }
 };
 
@@ -399,7 +424,7 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
             }
             visited+=batch.size();
         }
-        if (!visited) throw std::runtime_error("row-assignment constraints are infeasible");
+        if (!visited) search_log("no feasible whole-block row assignment");
         return;
     }
     placement::remaining(opt,feedback);
@@ -736,16 +761,37 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
         std::cout << "size: " << group.size() << '\n';
     }
     std::cout << "disperseTransistors to " << groups.size() << std::endl;
-    if (feedback) search_log("eligible_rows=",std::min(groups.size(),size_t(config.rows))," requested_rows=",config.rows);
-    if (feedback && groups.size()<size_t(config.rows))
-        throw std::runtime_error("insufficient electrical blocks for occupied rows: requested "+
-            std::to_string(config.rows)+", available "+std::to_string(groups.size()));
-    if (!multi_h240 && groups.size() == 1)
-        return placement::solve_single_block(cell,nullptr,feedback,true);
+    if (feedback) search_log("whole_block_eligible_rows=",std::min(groups.size(),size_t(config.rows))," requested_rows=",config.rows);
+    LayoutCohort cohort;
+    if (feedback && multi_h240 && config.global_placer=="sa") {
+        cohort.trails=placement::row_trail_candidates(cell,config,feedback);
+        if (!cohort.trails.empty())
+            search_log("row-trails candidates=",cohort.trails.size()," best_cpp=",n7::width(cohort.trails.front())/n7::pitch);
+    }
+    if (feedback && groups.size()<size_t(config.rows)) {
+        if (auto accepted=cohort.try_remaining_trails(*feedback)) return *accepted;
+        throw std::runtime_error("no accepted placement for "+std::to_string(config.rows)+
+                                 " occupied rows with "+std::to_string(groups.size())+" whole blocks");
+    }
+    if (!multi_h240 && groups.size()==1) {
+        auto primary=placement::solve_single_block(cell,nullptr,feedback,true);
+        if (single_row_orders && !config.fixed_width_nm &&
+            primary.width>2*int(std::max(primary.n.size(),primary.p.size()))) {
+            auto trails=placement::row_trail_candidates(cell,config,feedback);
+            for (auto& p:trails) if (p.width<primary.width) single_row_orders->push_back(std::move(p));
+        }
+        return primary;
+    }
     std::vector<std::vector<Placement>> candidates;
     for (const auto& group : groups) {
         if (feedback) search_log("local block ",candidates.size()," devices=",group.size());
-        candidates.push_back(partial_placement(cell,group,config,feedback,candidates.size()));
+        try {
+            candidates.push_back(partial_placement(cell,group,config,feedback,candidates.size()));
+        } catch (const std::runtime_error&) {
+            // Failure to solve a whole block need not exclude its split trails.
+            if (feedback) if (auto accepted=cohort.try_remaining_trails(*feedback)) return *accepted;
+            throw;
+        }
         if (multi_h240) search_log("local result block=",candidates.size()-1," candidates=",candidates.back().size(),
                                    " width_columns=",candidates.back().front().width);
     }
@@ -787,7 +833,6 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
         if (!cancelled(feedback) && !seeds.empty() && feedback->finish_seed_batch)
             if (auto accepted=feedback->finish_seed_batch()) return *accepted;
     }
-    LayoutCohort cohort;
     assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search,bool end_of_round) {
         if (cancelled(feedback)) return true;
         search_log("RowAssignmentCluster : ",cell.name," : ",usable);
@@ -806,6 +851,8 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     });
     if (!cohort.accepted && !cohort.assignments.empty()) cohort.flush(*feedback);
     if (cohort.accepted) return std::move(*cohort.accepted);
+    if (!result && feedback)
+        if (auto accepted=cohort.try_remaining_trails(*feedback)) return *accepted;
     if (!result) throw std::runtime_error("all eligible row assignments and bounded block orders exhausted");
     if (single_row_orders && !multi_h240 && !config.fixed_width_nm && groups.size()>1)
         *single_row_orders=placement::single_row_portfolio(cell,*result,blocks);
