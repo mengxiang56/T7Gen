@@ -35,14 +35,14 @@ FingerKey finger_key(const Fet& f) {
 
 // Pack complete parallel bundles around shared inputs and diffusion branches.
 // A bundle larger than a whole band is split only at the band capacity.
-void split_large(const Cell& cell,const std::vector<size_t>& group,DeviceGroups& result) {
+void split_large(const Cell& cell,const std::vector<size_t>& group,DeviceGroups& result,size_t capacity) {
     std::map<FingerKey,std::vector<size_t>> fingers;
     for (auto i:group) fingers[finger_key(cell.devices[i])].push_back(i);
     DeviceGroups bundles;
     for (const auto& entry:fingers) {
         const auto& bundle=entry.second;
-        for (size_t i=0;i<bundle.size();i+=side_limit)
-            bundles.emplace_back(bundle.begin()+i,bundle.begin()+std::min(i+side_limit,bundle.size()));
+        for (size_t i=0;i<bundle.size();i+=capacity)
+            bundles.emplace_back(bundle.begin()+i,bundle.begin()+std::min(i+capacity,bundle.size()));
     }
     while (!bundles.empty()) {
         auto& part=result.emplace_back();
@@ -53,7 +53,7 @@ void split_large(const Cell& cell,const std::vector<size_t>& group,DeviceGroups&
             std::tuple<int,int,int> best_score;
             for (auto it=bundles.begin();it!=bundles.end();++it) {
                 const auto& f=cell.devices[it->front()];
-                if (count[f.pmos]+it->size()>side_limit) continue;
+                if (count[f.pmos]+it->size()>capacity) continue;
                 auto score=std::make_tuple(int(gates.count(f.gate)),
                     int(diffusions.count(f.source)+diffusions.count(f.drain)),int(it->size()));
                 if (best==bundles.end() || score>best_score) {best=it;best_score=score;}
@@ -71,7 +71,7 @@ void split_large(const Cell& cell,const std::vector<size_t>& group,DeviceGroups&
 }
 }
 
-DeviceGroups components_for_h240(const Cell& cell) {
+DeviceGroups components_for_h240(const Cell& cell,int rows) {
     DisjointSets sets(cell.devices.size());
     std::map<FingerKey,size_t> fingers;
     std::map<std::string,size_t> diffusion;
@@ -152,7 +152,17 @@ DeviceGroups components_for_h240(const Cell& cell) {
     }
     for (auto& group:natural) {
         size_t p=std::count_if(group.begin(),group.end(),[&](auto i){return cell.devices[i].pmos;});
-        if (std::max(p,group.size()-p)>side_limit) split_large(cell,group,result);
+        if (std::max(p,group.size()-p)>side_limit) {
+            size_t capacity=side_limit;
+            // A homogeneous complementary finger bank can be striped evenly
+            // across physical rows without cutting a series diffusion path.
+            if (rows>=3 && p*2==group.size() && p%rows==0) {
+                std::set<FingerKey> types;
+                for (auto i:group) types.insert(finger_key(cell.devices[i]));
+                if (types.size()==2) capacity=std::min(capacity,p/rows);
+            }
+            split_large(cell,group,result,capacity);
+        }
         else result.push_back(std::move(group));
     }
     return result;

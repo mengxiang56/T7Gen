@@ -1,4 +1,5 @@
-#include "tech/tsmc7/multirow.hpp"
+#include "tech/tsmc7/single_row_geometry.hpp"
+#include "tech/tsmc7/layout.hpp"
 #include "tech/tsmc7/physical_tracks.hpp"
 #include <z3++.h>
 #include <chrono>
@@ -39,7 +40,7 @@ struct Conductors {
         }
         return found;
     }
-    bool read(const RowGeometry& g,int w,int rows) {
+    bool read(const RowGeometry& g,int w,int rows,bool broad_m2=false) {
         for (auto b:g.boxes) if (b.layer>=33 && b.layer<=35) return false;
         std::set<int> axes{rows*height};
         for (int r=0;r<rows;++r) {
@@ -70,6 +71,9 @@ struct Conductors {
             bool vertical=level==1;
             std::map<XY,std::vector<XY>> stripes;
             for (auto b:g.boxes) if (b.layer==30+level) {
+                // Connectivity needs the centre line. Keep the original width
+                // for drawing and halo checks on compact single-row M2 bars.
+                if (broad_m2 && !vertical && b.top-b.bottom==80) {b.bottom+=20;b.top-=20;}
                 if ((b.mask!=255 && b.mask!=256) ||
                     (vertical ? b.right-b.left!=74 : b.top-b.bottom!=40)) return false;
                 stripes[{b.mask,vertical?cx(b):cy(b)}].emplace_back(vertical?b.bottom:b.left,vertical?b.top:b.right);
@@ -283,6 +287,181 @@ bool pin_windows(const RowGeometry& g,const Cell& cell,int w,int rows,std::strin
     }
     failure=std::move(evidence);
     return true;
+}
+
+// Move M1 stems and CM0 cuts while preserving the order of all contacted
+// M0 segments. A VIA1 anchors its stem at the original M2 connection.
+std::optional<RowGeometry> legalize_single_row_stems(const RowGeometry& original,const Cell& cell,int w,const std::vector<NetRoute>& routes) {
+    Conductors wires;
+    if (!wires.read(original,w,1,true)) return {};
+    // A contact fixes the order of M0 segments, but its nearest cut may
+    // slide. Retain each segment separately even for repeated net names.
+    std::map<int,NetRoute> segments;
+    std::map<int,std::pair<int,int>> bounds;
+    for (int seg:wires.tracks[0]) bounds[seg]={w,0};
+    for (const auto& net:routes) for (auto pt:net.terminals) {
+        int seg=wires.hit(0,x(pt.col),y(pt.y/18));
+        if (seg<0) return {};
+        pt.z=1;
+        segments[seg].edges.emplace_back(pt,pt);
+        auto& [lo,hi]=bounds.at(seg);
+        lo=std::min(lo,x(pt.col));hi=std::max(hi,x(pt.col));
+    }
+    RowGeometry base;
+    std::vector<Box> fixed;
+    for (auto b:original.boxes) {
+        if (b.layer==159 || b.layer==31) continue;
+        if (b.layer==180 && (b.mask==109 || b.mask==110 || b.mask==165 || b.mask==166) &&
+            cx(b)>0 && cx(b)<w) continue;
+        if (b.layer==32 || (b.layer==51 && b.mask!=250)) {
+            for (auto other:fixed) if (track_conflict(b,other)) return {};
+            fixed.push_back(b);
+        }
+        base.boxes.push_back(b);
+    }
+    for (auto l:original.labels) if (l.layer!=202 || l.type!=31) base.labels.push_back(l);
+
+    struct Option {Box stripe;std::vector<Box> cuts;};
+    std::map<int,std::vector<Option>> options;
+    for (int i:wires.tracks[1]) {
+        auto stem=wires.boxes[i];
+        bool anchored=false;
+        for (const auto& entry:wires.upper) anchored|=entry.second.count(i)!=0;
+        const int axis=cx(stem);
+        auto& choices=options[i];
+        for (int at=pitch;at<w;at+=pitch) {
+            if (anchored && at!=axis) continue;
+            Option option{{31,m1_mask(2*(at/pitch-1)),at-37,0,at+37,height},{}};
+            bool legal=true;
+            for (int seg:wires.lower[i]) {
+                const auto& b=wires.boxes[seg];
+                int x=at,y=cy(b);
+                for (int other:wires.tracks[0]) {
+                    const auto& line=wires.boxes[other];
+                    if (cy(line)!=y || other==seg) continue;
+                    if ((line.right<=b.left && at<bounds[other].second+pitch) ||
+                        (line.left>=b.right && at>bounds[other].first-pitch)) legal=false;
+                }
+                if (!legal) break;
+                Box cut{159,250,x-20,y-20,x+20,y+20};
+                for (const auto& prior:option.cuts)
+                    if (track_conflict(cut,prior,NetRelation::Same,&option.stripe,&option.stripe)) legal=false;
+                option.cuts.push_back(cut);
+            }
+            if (legal) choices.push_back(std::move(option));
+        }
+        if (choices.empty()) return {};
+        std::stable_sort(choices.begin(),choices.end(),[&](const auto& a,const auto& b){
+            return std::abs(cx(a.stripe)-axis)<std::abs(cx(b.stripe)-axis);
+        });
+    }
+    auto order=wires.tracks[1];
+    std::stable_sort(order.begin(),order.end(),[&](int a,int b){return options[a].size()<options[b].size();});
+    std::vector<const Option*> selected;
+    unsigned explored=0;
+    std::optional<RowGeometry> result;
+    auto search=[&](auto&& self,size_t depth)->bool {
+        if (++explored>16000) return true;
+        if (depth==order.size()) {
+            auto g=base;
+            auto owners=segments;
+            auto limits=bounds;
+            CutPlan cuts;
+            for (size_t j=0;j<depth;++j) {
+                int at=cx(selected[j]->stripe),col=2*(at/pitch-1);
+                for (int seg:wires.lower[order[j]]) {
+                    int track=(cy(wires.boxes[seg])-40)/40;
+                    Point via{28*col,18*track,2,col};
+                    owners[seg].edges.emplace_back(via,via);
+                    auto& [lo,hi]=limits.at(seg);
+                    lo=std::min(lo,at);hi=std::max(hi,at);
+                }
+            }
+            std::map<int,int> end;
+            std::vector<const NetRoute*> patterns;
+            for (const auto& [seg,net]:owners) {
+                int& last=end[cy(wires.boxes[seg])];
+                if (limits[seg].first<last+pitch) return false;
+                last=limits[seg].second;
+                patterns.push_back(&net);
+            }
+            cuts=plan_cuts(patterns,w,true);
+            if (cuts.violations) return false;
+            draw_internal_cuts(g,cuts);
+            std::map<XY,int> vias;
+            std::vector<std::pair<Box,size_t>> printed;
+            for (size_t j=0;j<depth;++j) {
+                const auto& o=*selected[j];
+                g.boxes.push_back(o.stripe);
+                for (auto cut:o.cuts) {
+                    int shift=cuts.via_shift(2*(cx(o.stripe)/pitch-1),(cy(cut)-40)/40);
+                    cut.left+=shift;cut.right+=shift;
+                    for (const auto& [v,k]:printed) {
+                        auto relation=wires.root(order[j])==wires.root(order[k]) ? NetRelation::Same:NetRelation::Different;
+                        if (track_conflict(cut,v,relation,&o.stripe,&selected[k]->stripe)) return false;
+                    }
+                    printed.emplace_back(cut,j);
+                    g.boxes.push_back(cut);vias[{cx(cut),cy(cut)}]=order[j];
+                }
+                auto port=wires.pins.find(wires.root(order[j]));
+                if (port!=wires.pins.end()) g.text(202,port->second,cx(o.stripe),height/2,31);
+            }
+            if (!dense_clusters(vias).empty()) return false;
+            // Trim M1 to the shortest legal interval enclosing its actual
+            // cuts. Port stems additionally retain the two landing windows.
+            for (auto& stem:g.boxes) if (stem.layer==31) {
+                int lo=height,hi=0;
+                for (auto cut:g.boxes) if ((cut.layer==159 || cut.layer==51) && cut.mask==250 &&
+                    cut.left>=stem.left && cut.right<=stem.right) {
+                    lo=std::min(lo,cy(cut));hi=std::max(hi,cy(cut));
+                }
+                if (lo>hi) return false;
+                std::tie(stem.bottom,stem.top)=m1_interval(lo,hi,lo,hi);
+                for (auto& l:g.labels) if (l.layer==202 && l.type==31 && l.x==cx(stem)) l.y=cy(stem);
+            }
+            g=shape_pin_stems(g,w,1);
+            std::string evidence;
+            if (!native_metal_edges_ok(g,w,1) || !pin_windows(g,cell,w,1,evidence)) return false;
+            // Re-extract cut M0, both vias and upper metal. Every terminal
+            // must still reach the correct component after moving its stem.
+            Conductors check;
+            if (!check.read(g,w,1,true)) return false;
+            auto names=check.pins;
+            for (const auto& n:routes) {
+                int owner=-1;
+                for (auto pt:n.terminals) {
+                    int segment=check.hit(0,x(pt.col),y(pt.y/18));
+                    if (segment<0) return false;
+                    int root=check.root(segment);
+                    if (check.supplies.count(root) || (owner>=0 && root!=owner)) return false;
+                    owner=root;
+                }
+                if (owner<0 || (n.pin.z>=0 && (!names.count(owner) || names.at(owner)!=n.name))) return false;
+                auto [prior,inserted]=names.emplace(owner,n.name);
+                if (!inserted && prior->second!=n.name) return false;
+            }
+            result=std::move(g);
+            return true;
+        }
+        int id=order[depth];
+        for (const auto& candidate:options[id]) {
+            bool legal=true;
+            for (size_t j=0;j<depth && legal;++j) {
+                auto& previous=*selected[j];
+                if (track_conflict(candidate.stripe,previous.stripe)) {legal=false;break;}
+                auto relation=wires.root(id)==wires.root(order[j]) ? NetRelation::Same:NetRelation::Different;
+                for (auto a:candidate.cuts) for (auto b:previous.cuts)
+                    if (track_conflict(a,b,relation,&candidate.stripe,&previous.stripe)) legal=false;
+            }
+            if (!legal) continue;
+            selected.push_back(&candidate);
+            if (self(self,depth+1)) return true;
+            selected.pop_back();
+        }
+        return false;
+    };
+    search(search,0);
+    return result;
 }
 
 std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w,int rows,

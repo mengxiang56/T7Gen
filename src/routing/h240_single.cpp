@@ -1,4 +1,5 @@
 #include "routing/detail.hpp"
+#include "routing/single_row_contacts.hpp"
 #include "tech/tsmc7/channel.hpp"
 #include "tech/tsmc7/islands.hpp"
 #include "tech/tsmc7/trails.hpp"
@@ -57,46 +58,6 @@ static void remember_route(WidthChoices& feasible,const Placement& p,
         if (same) return;
     }
     choices.emplace(score,H240Candidate{p,r,score[1]});
-}
-
-static std::vector<Placement> contact_variants(const Placement& order) {
-    auto low=row_columns(order.n),high=row_columns(order.p);
-    std::vector<Placement> variants;
-    Placement base=order;
-    base.flexible_contacts=true;
-    base.plan_contacts=true;
-    base.gate_strap_access=true;
-    for (int c=2;c<order.width;c+=2) {
-        if (low.count(c) && high.count(c) && low.at(c)!=high.at(c)) continue;
-        for (int nc:{c-2,c,c+2}) for (int pc:{c-2,c,c+2}) {
-            if (low.count(c)!=(nc==c) || high.count(c)!=(pc==c)) continue;
-            if (!low.count(nc) || !high.count(pc)) continue;
-            const auto& net=low.at(nc);
-            if (net=="VSS" || net=="VDD" || net!=high.at(pc)) continue;
-            if (nc!=c && high.count((nc+c)/2) && high.at((nc+c)/2)!=net) continue;
-            if (pc!=c && low.count((pc+c)/2) && low.at((pc+c)/2)!=net) continue;
-            auto joined=base;
-            joined.md_bridge=c;
-            joined.bridge_source_n=nc;
-            joined.bridge_source_p=pc;
-            variants.push_back(std::move(joined));
-        }
-    }
-    std::array<std::vector<int>,2> gaps;
-    for (int top=0;top<2;++top) {
-        const auto& row=top ? high : low;
-        for (int c=2;c<order.width;c+=2)
-            if (!row.count(c) && row.count(c-2) && row.count(c+2) &&
-                row.at(c-2)==row.at(c+2) &&
-                row.at(c-2)!="VDD" && row.at(c-2)!="VSS") gaps[top].push_back(c);
-        gaps[top].push_back(-1);
-    }
-    for (int n:gaps[0]) for (int p:gaps[1]) {
-        auto joined=base;
-        joined.gap_strap={n,p};
-        variants.push_back(std::move(joined));
-    }
-    return variants;
 }
 
 // Choose a contact track for every mandatory gate before growing any M0

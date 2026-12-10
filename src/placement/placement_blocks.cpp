@@ -6,6 +6,8 @@
 #include "placement/single_block.hpp"
 #include "placement/h240_blocks.hpp"
 #include "placement/sa_global.hpp"
+#include "placement/row_assignment.hpp"
+#include "placement/single_row_orders.hpp"
 
 #include <algorithm>
 #include <array>
@@ -87,15 +89,29 @@ struct OrderSearch {
     bool exhausted=false;
 };
 
-// Visit row assignments in solver order. The visitor receives one row per block,
+// Visit row assignments in ranked batches. The visitor receives one row per block,
 // its order quota and retry state, and returns true when a placement is accepted.
 void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& groups,
                  const std::vector<Placement>& blocks, int nrows, int fixed_width_nm,
-                 const PlacementFeedback* feedback,LayoutCohort& cohort,
+                 const PlacementFeedback* feedback,
                  const std::function<bool(const std::vector<int>&,unsigned,OrderSearch&,bool)>& visit) {
     if (cancelled(feedback)) return;
     OrderSearch single_pass;
     if (nrows==1) { visit(std::vector<int>(groups.size()),10,single_pass,true); return; }
+    if (nrows>=3) {
+        auto ranked=placement::ranked_row_assignments(blocks,nrows,feedback);
+        std::vector<OrderSearch> histories(ranked.size());
+        for (unsigned quota:{4u,10u}) {
+            for (size_t i=0;i<ranked.size();++i) {
+                if (cancelled(feedback) || (feedback && std::chrono::steady_clock::now()>=feedback->deadline)) return;
+                if (histories[i].exhausted) continue;
+                search_log("row-search assignment=",i+1," ranked=",ranked.size()," quota=",quota);
+                if (visit(ranked[i],quota,histories[i],i+1==ranked.size())) return;
+            }
+            if (!feedback) break;
+        }
+        return;
+    }
     const bool enumerate=feedback!=nullptr;
     z3::context c;
     z3::optimize opt(c);
@@ -177,10 +193,9 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
     }
     opt.minimize(peak);
     auto terminal_cost=zero;
-    std::optional<z3::optimize::handle> cost_handle;
     if (enumerate) {
         terminal_cost=placement::crossing_terminals(cell,group_of,row,nrows);
-        cost_handle=opt.minimize(terminal_cost);
+        opt.minimize(terminal_cost);
         // Blocks on the same row may share an endpoint but cannot overlap.
         for (int r=0;r<nrows;++r) {
             auto extent=zero;
@@ -387,56 +402,14 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
         if (!visited) throw std::runtime_error("row-assignment constraints are infeasible");
         return;
     }
-    unsigned number=0;
-    for (;;) {
-        if (cancelled(feedback)) return;
-        placement::remaining(opt,feedback);
-        // For three or more rows, proving even the next assignment's rank can
-        // be expensive. Give lookahead a short slice while routable work waits.
-        const bool pending=!cohort.assignments.empty();
-        if (pending) {
-            auto until=std::min(feedback->deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(250));
-            PlacementFeedback lookahead{until,{}};
-            placement::remaining(opt,&lookahead);
-        }
-        const auto status=opt.check();
-        if (pending) {
-            const bool proven=status==z3::sat &&
-                z3::eq(opt.lower(*cost_handle).simplify(),opt.get_model().eval(terminal_cost).simplify());
-            if (feedback->deadline==std::chrono::steady_clock::time_point::max()) {
-                z3::params defaults(c);
-                defaults.set("timeout",0u);
-                opt.set(defaults);
-            }
-            if (!proven) {
-                if (cohort.flush(*feedback) || status==z3::unsat) return;
-                continue; // Retry with the remaining cell budget.
-            }
-        }
-        if (status==z3::unsat && number) return;
-        if (status!=z3::sat) throw std::runtime_error(status==z3::unsat
-            ? "row-assignment constraints are infeasible" : "row-assignment solver unknown/timeout");
-        const auto model=opt.get_model();
-        std::vector<int> result;
-        z3::expr_vector different(c);
-        for (const auto& r:row) {
-            result.push_back(model.eval(r).get_numeral_int());
-            different.push_back(r!=result.back());
-        }
-        ++number;
-        if (enumerate) {
-            const auto cost=model.eval(terminal_cost);
-            if (!z3::eq(opt.lower(*cost_handle).simplify(),cost.simplify()))
-                throw std::runtime_error("row-assignment minimum not proven before deadline");
-            std::ostringstream line;
-            line<<"row-search assignment="<<number<<" crossing_terminals="<<cost<<" rows=";
-            for (size_t i=0;i<result.size();++i) line<<(i?",":"")<<result[i];
-            search_log(line.str());
-        }
-        OrderSearch search;
-        if (visit(result,10,search,false) || !enumerate) return;
-        opt.add(z3::mk_or(different));
-    }
+    placement::remaining(opt,feedback);
+    const auto status=opt.check();
+    if (status!=z3::sat) throw std::runtime_error(status==z3::unsat ?
+        "row-assignment constraints are infeasible" : "row-assignment solver unknown/timeout");
+    const auto model=opt.get_model();
+    std::vector<int> result;
+    for (const auto& r:row) result.push_back(model.eval(r).get_numeral_int());
+    visit(result,10,single_pass,true);
 }
 
 struct BlockVar {
@@ -561,9 +534,18 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
                            int nrows,const PlacementFeedback* feedback,const Config& config,
                            unsigned order_limit,OrderSearch& search) {
     if (cancelled(feedback)) return std::nullopt;
-    if (config.complex_channel && config.rows==1 &&
-        cell.devices.size()>24 && blocks.size()>=5 && blocks.size()<=14) {
-        auto result=n7::order_blocks(blocks);
+    if (!feedback && config.rows==1 && !config.fixed_width_nm) {
+        auto clustered=blocks;
+        // Keep each subset DP bounded for large single-row fused netlists.
+        while (clustered.size()>14) {
+            std::vector<Placement> next;
+            for (size_t i=0;i<clustered.size();i+=8) {
+                auto end=clustered.begin()+std::min(i+8,clustered.size());
+                next.push_back(n7::order_blocks({clustered.begin()+i,end}));
+            }
+            clustered=std::move(next);
+        }
+        auto result=n7::order_blocks(clustered);
         search_log("H240 subset placement: ",blocks.size()," blocks, ",n7::width(result)/2," nm");
         return result;
     }
@@ -740,14 +722,14 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
 
 }
 
-Placement place(const Cell& cell, const Config& config,const PlacementFeedback* feedback) {
+Placement place(const Cell& cell, const Config& config,const PlacementFeedback* feedback,std::vector<Placement>* single_row_orders) {
     if (config.rows < 1) throw std::runtime_error("NUM_ROWS must be positive");
     if (cell.devices.empty()) throw std::runtime_error("cell has no active MOS devices");
     Z3_global_param_set("opt.enable_sat","true");
     Z3_global_param_set("timeout",feedback && config.seconds==0 ? "0" : "5000000");
     Z3_global_param_set("model","true");
     const bool multi_h240=config.rows>1;
-    auto groups = multi_h240 ? placement::components_for_h240(cell) : single_row_components(cell);
+    auto groups = multi_h240 ? placement::components_for_h240(cell,config.rows) : single_row_components(cell);
     std::cout << "Partitioning------ \n";
     for (const auto& group : groups) {
         for (auto index : group) std::cout << index << ' ';
@@ -806,7 +788,7 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
             if (auto accepted=feedback->finish_seed_batch()) return *accepted;
     }
     LayoutCohort cohort;
-    assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,cohort,[&](const auto& rows,unsigned quota,OrderSearch& search,bool end_of_round) {
+    assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search,bool end_of_round) {
         if (cancelled(feedback)) return true;
         search_log("RowAssignmentCluster : ",cell.name," : ",usable);
         for (size_t i=0;i<rows.size();++i) search_log("cluster_",i," : ",rows[i]);
@@ -825,6 +807,8 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     if (!cohort.accepted && !cohort.assignments.empty()) cohort.flush(*feedback);
     if (cohort.accepted) return std::move(*cohort.accepted);
     if (!result) throw std::runtime_error("all eligible row assignments and bounded block orders exhausted");
+    if (single_row_orders && !multi_h240 && !config.fixed_width_nm && groups.size()>1)
+        *single_row_orders=placement::single_row_portfolio(cell,*result,blocks);
     return std::move(*result);
 }
 }

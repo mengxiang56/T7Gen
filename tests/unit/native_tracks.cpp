@@ -5,6 +5,7 @@
 #include "tech/tsmc7/multirow.cpp"
 #undef MGEN_TEST_DRAW_DEVICES
 #include "tech/tsmc7/sat_router.hpp"
+#include "tech/tsmc7/single_row_geometry.hpp"
 #include "model_pool.hpp"
 #include <iostream>
 #include <fstream>
@@ -17,6 +18,32 @@ using namespace stdgen;
 using namespace stdgen::routing_detail;
 using namespace stdgen::n7;
 void require(bool condition,const char* error) {if (!condition) throw std::runtime_error(error);}
+void check_single_row_stems() {
+    Placement p{{},{},16};
+    RowGeometry g;
+    draw(g,p,{});
+    Cell cell{"ports",{"input","output"},{}};
+    std::vector<NetRoute> routes;
+    for (int i=0;i<2;++i) {
+        int col=4+2*i, axis=x(col), cy=y(2+2*i);
+        g.box(31,m1_mask(col),axis-37,cy-100,axis+37,cy+100);
+        g.box(159,250,axis-20,cy-20,axis+20,cy+20);
+        g.text(202,cell.pins[i],axis,cy,31);
+        Point contact{28*col,18*(2+2*i),0,col};
+        auto pin=contact;pin.z=3;
+        routes.push_back({cell.pins[i],{contact},{},pin,true});
+    }
+    auto legal=legalize_single_row_stems(g,cell,width(p),routes);
+    require(legal.has_value(),"failed to separate diagonal VIA0s on continuous M0");
+    std::vector<Rectangle> cuts;
+    for (auto b:legal->boxes) if (b.layer==159) cuts.push_back(b);
+    require(cuts.size()==2 && !track_conflict(cuts[0],cuts[1],NetRelation::Different),
+            "single-row output retained a VIA0 halo conflict");
+    std::string reason;
+    require(pin_windows(*legal,cell,width(p),1,reason),"single-row output lacks two port entries");
+    cell.pins.push_back("unconnected");
+    require(!legalize_single_row_stems(g,cell,width(p),routes),"accepted a port without metal");
+}
 void check_cancellation() {
     using namespace std::chrono;
     Tracks grid(10,2);
@@ -1377,4 +1404,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_order_recovery();check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_single_row_stems();check_order_recovery();check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

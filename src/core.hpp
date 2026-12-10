@@ -106,7 +106,7 @@ struct PlacementFeedback {
     std::function<std::optional<Placement>(const std::vector<Placement>&)> try_route_batch{};
     std::function<bool()> cancelled{};
 };
-Placement place(const Cell&, const Config&, const PlacementFeedback* = nullptr);
+Placement place(const Cell&, const Config&, const PlacementFeedback* = nullptr, std::vector<Placement>* single_row_orders=nullptr);
 struct H240Candidate {
     Placement placement;
     std::vector<NetRoute> routes;

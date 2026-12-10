@@ -1,4 +1,5 @@
 #include "placement/euler_block.hpp"
+#include "placement/row_assignment.hpp"
 #include "placement/h240_blocks.hpp"
 #include "placement/single_block.hpp"
 #include "placement/sa_global.hpp"
@@ -684,6 +685,73 @@ void row_ranking() {
     for (int r:{0,1}) require(n7::row_view(p,r).n.size()==3,"row ranking lost width balance");
 }
 
+void multirow_assignment() {
+    // Independent N/P blocks on a signal chain. Equal-width rows can place
+    // each contiguous segment adjacent, so only nrows-1 nets need cross rows.
+    for (int rows:{3,4}) {
+        std::vector<Placement> blocks;
+        for (int i=0;i<rows*9;++i) {
+            Placement p{{},{},2};
+            for (bool high:{false,true}) {
+                auto f=fet(2*i+high,"q"+std::to_string(i+1),"q"+std::to_string(i),high ? "VDD" : "VSS",high);
+                (high ? p.p : p.n).push_back({f,0,false});
+            }
+            blocks.push_back(std::move(p));
+        }
+        PlacementFeedback budget{std::chrono::steady_clock::now()+std::chrono::seconds(2),{}};
+        auto partitions=placement::ranked_row_assignments(blocks,rows,&budget);
+        require(!partitions.empty(),"large assignment produced no seed before its deadline");
+        std::vector<int> loads(rows);
+        for (int r:partitions.front()) ++loads.at(r);
+        require(*std::min_element(loads.begin(),loads.end())==9,"unbalanced multirow seed");
+        require(partitions==placement::ranked_row_assignments(blocks,rows,nullptr),"nondeterministic row beam");
+        for (const auto& v:partitions)
+            require(std::set<int>(v.begin(),v.end()).size()==size_t(rows),"unoccupied physical row");
+        budget.cancelled=[] {return true;};
+        require(placement::ranked_row_assignments(blocks,rows,&budget).empty(),"row assignment ignored cancellation");
+    }
+
+    // Five eight-finger complementary bundles and one four-finger bundle.
+    // With the bundles intact, the minimum peak is 16, above floor(44/4)+3.
+    Cell bank{"unequal",{},{}};
+    std::vector<Placement> bundles;
+    for (int b=0;b<6;++b) {
+        int fingers=b==5 ? 4:8;
+        Placement p{{},{},2*fingers};
+        for (bool high:{false,true}) for (int i=0;i<fingers;++i) {
+            auto f=fet(bank.devices.size(),b<4 ? "out":"mid",b<4 ? "mid":"in",high ? "VDD":"VSS",high);
+            bank.devices.push_back(f);
+            (high ? p.p:p.n).push_back({f,2*i,bool(i%2)});
+        }
+        bundles.push_back(std::move(p));
+    }
+    auto seeds=placement::ranked_row_assignments(bundles,4,nullptr);
+    require(!seeds.empty(),"target load treated as a hard constraint");
+    std::array<int,4> loads{};
+    for (size_t b=0;b<bundles.size();++b) loads.at(seeds.front().at(b))+=bundles[b].p.size();
+    require(*std::max_element(loads.begin(),loads.end())==16,"lost the feasible minimum bundle peak");
+    auto groups=placement::components_for_h240(bank,4);
+    require(groups.size()==8,"parallel input and output stages did not stripe over four rows");
+    PlacementFeedback feedback{std::chrono::steady_clock::now()+std::chrono::seconds(10),
+                               [](const Placement&){return true;}};
+    auto placed=place(bank,h240(4),&feedback);
+    require(placed.packed_rows && placed.p.size()+placed.n.size()==88,"four-row assembly lost a finger");
+}
+
+void single_row_blocks() {
+    Cell cell{"cascade",{"a","q"},{}};
+    for (int i=0;i<5;++i) for (bool high:{false,true})
+        cell.devices.push_back(fet(2*i+high,i==4 ? "q":std::to_string(i),
+                                   i==0 ? "a":std::to_string(i-1),high ? "VDD":"VSS",high));
+    auto p=place(cell,h240(1));
+    for (const auto* side:{&p.n,&p.p}) {
+        auto stripe=n7::stripe(*side);  // rejects inconsistent diffusion sharing
+        require(side->size()==5 && !stripe.empty(),"single-row assembly lost a stage");
+        for (auto d:*side) require(d.row==0 && d.x>=0 && d.x+2<=p.width,"invalid one-row block extent");
+    }
+    require(p.width==18,"single-row minimum-width block joins");
+}
+
 void contact_filter() {
     Cell cell{"contacts",{},{}};
     Placement tight{{},{},8};
@@ -756,5 +824,7 @@ int main() {
     sa_seams();
     global_dispatch();
     row_ranking();
+    multirow_assignment();
+    single_row_blocks();
     std::cout<<"PASS rail loads, red-net partitions, Euler contacts and supply faces, row ranking, SA band packing and migration, printed seams and Z3 fallback\n";
 }

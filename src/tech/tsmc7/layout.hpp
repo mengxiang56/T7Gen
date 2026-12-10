@@ -27,6 +27,23 @@ inline std::map<int,std::string> stripe(const std::vector<Placed>& devices) {
 template<class Writer> void routing_owner(Writer&,const std::string&) {}
 
 template<class Writer>
+void draw_internal_cuts(Writer& g,const CutPlan& cuts) {
+    std::map<std::pair<int,int>,std::pair<int,int>> masks;
+    for (auto cut:cuts.cuts) {
+        auto key=std::make_pair(m0_mask(cut.track)==255 ? 109 : 110,cut.center);
+        int cy=y(cut.track);
+        auto [it,fresh]=masks.emplace(key,std::make_pair(cy-80,cy+80));
+        it->second.first=std::min(it->second.first,cy-80);
+        it->second.second=std::max(it->second.second,cy+80);
+    }
+    for (auto [key,range]:masks) {
+        auto [dt,cx]=key;auto [bottom,top]=range;
+        g.box(180,dt,cx-24,bottom,cx+24,top);
+        if (bottom<=60 || top>=420) g.box(180,dt+56,cx-24,bottom,cx+24,top);
+    }
+}
+
+template<class Writer>
 void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
           const CutPlan* resolved=nullptr) {
     const auto n=stripe(p.n), upper=stripe(p.p);
@@ -238,19 +255,7 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
         g.text(202,pin.net,cx,(top+bottom)/2,31);
         g.text(202,pin.net,cx,pin.cy,32);
     }
-    std::map<std::pair<int,int>,std::pair<int,int>> masks;
-    for (auto cut:cuts.cuts) {
-        auto key=std::make_pair(m0_mask(cut.track)==255 ? 109 : 110,cut.center);
-        int cy=y(cut.track);
-        auto [it,fresh]=masks.emplace(key,std::make_pair(cy-80,cy+80));
-        it->second.first=std::min(it->second.first,cy-80);
-        it->second.second=std::max(it->second.second,cy+80);
-    }
-    for (auto [key,range]:masks) {
-        auto [dt,cx]=key;auto [bottom,top]=range;
-        g.box(180,dt,cx-24,bottom,cx+24,top);
-        if (bottom<=60 || top>=420) g.box(180,dt+56,cx-24,bottom,cx+24,top);
-    }
+    draw_internal_cuts(g,cuts);
     g.text(202,"VSS",57,0,180);
     g.text(202,"VDD",57,height,180);
     g.text(202,"VBB",171,0,2);

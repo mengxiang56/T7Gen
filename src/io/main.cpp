@@ -4,6 +4,7 @@
 #include "tech/tsmc7/islands.hpp"
 #include "tech/tsmc7/channel.hpp"
 #include "tech/tsmc7/multirow.hpp"
+#include "routing/single_row_search.hpp"
 #include "tech/tsmc7/pin_landing.hpp"
 
 #include "nlohmann/json.hpp"
@@ -204,12 +205,20 @@ int main(int argc, char** argv) {
             routed=stdgen::n7::search_channel(cell,cfg,layout,routes,cfg.save_width_steps ? &width_steps : nullptr);
             if (routed && alternatives) alternatives->push_back({layout,routes,int(stdgen::n7::TopMetal(routes,stdgen::n7::width(layout)).bars.size())});
         }
-        if (!routed) layout=stdgen::place(cell,cfg);
+        std::vector<stdgen::Placement> block_orders;
+        if (!routed) layout=stdgen::place(cell,cfg,nullptr,alternatives ? nullptr : &block_orders);
         const auto x_extent = (layout.width / 2LL + 2) * cpp_nm + 128;
         if (x_extent > nm_limit)
             throw std::runtime_error("cell width exceeds 32-bit GDS database coordinates");
-        if (!routed) {
-            routes = stdgen::route_h240(cell, layout, cfg, alternatives);
+        std::optional<stdgen::n7::RowGeometry> single_geometry;
+        if (!block_orders.empty())
+            single_geometry=stdgen::route_single_row_blocks(cell,cfg,block_orders,layout,routes);
+        if (!routed && !single_geometry) {
+            routes=stdgen::route_h240(cell,layout,cfg,alternatives);
+            if (!block_orders.empty()) {
+                single_geometry=stdgen::n7::single_row_geometry(cell,layout,routes);
+                if (!single_geometry) throw std::runtime_error("single-row route failed physical access checks");
+            }
         }
         for (const auto* devices : {&layout.n, &layout.p}) {
             std::set<std::pair<int,int>> occupied;
@@ -234,7 +243,8 @@ int main(int argc, char** argv) {
         // outputPath is a literal filename prefix, including any trailing slash.
         const auto output = cfg.output.string() + cell.name + ".gds2";
         if (failed) return 255;
-        stdgen::write_n7(output, cell, layout, routes);
+        if (single_geometry) stdgen::n7::write_rows(output,cell,*single_geometry);
+        else stdgen::write_n7(output,cell,layout,routes);
         if (cfg.emit_route_alternatives) {
             auto prefix=cfg.output.string()+cell.name;
             // Publish the list only after writing every named file.

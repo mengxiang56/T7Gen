@@ -27,11 +27,20 @@ add_library(mgen-routing STATIC
   src/routing/search.cpp
   src/routing/window_repair.cpp
   src/routing/native_rows.cpp
+  ${tsmc7}/channel_solver.cpp
+  ${tsmc7}/single_row_geometry.cpp
+  ${tsmc7}/row_access.cpp
+  src/routing/single_row_search.cpp
+  src/routing/single_row_trunks.cpp
+  src/routing/single_row_contacts.cpp
   src/routing/h240_single.cpp)
-target_link_libraries(mgen-routing PRIVATE h240-sat-router)
+target_link_libraries(mgen-routing PRIVATE h240-sat-router ${Z3_LIBRARY})
+target_include_directories(mgen-routing PRIVATE ${Z3_INCLUDE_DIR})
 
 add_library(mgen-local-placement STATIC
   src/placement/placement.cpp
+  src/placement/row_assignment.cpp
+  src/placement/single_row_orders.cpp
   src/placement/placement_blocks.cpp
   ${tsmc7}/paired_rows.cpp
   src/placement/sa_global.cpp
@@ -45,13 +54,12 @@ add_executable(stdgen-rebuilt
   src/io/main.cpp
   src/io/gds.cpp
   ${tsmc7}/channel.cpp
-  ${tsmc7}/multirow.cpp
-  ${tsmc7}/row_access.cpp)
+  ${tsmc7}/multirow.cpp)
 target_link_libraries(stdgen-rebuilt PRIVATE mgen-local-placement)
 
 add_executable(gate-coloring-check EXCLUDE_FROM_ALL tests/unit/gate_coloring.cpp)
 add_executable(h240-metal-access-check EXCLUDE_FROM_ALL tests/unit/h240_metal_access.cpp)
-add_executable(h240-native-tracks-check EXCLUDE_FROM_ALL tests/unit/native_tracks.cpp ${tsmc7}/row_access.cpp)
+add_executable(h240-native-tracks-check EXCLUDE_FROM_ALL tests/unit/native_tracks.cpp)
 add_executable(h240-block-contacts-check EXCLUDE_FROM_ALL tests/unit/block_contacts.cpp ${tsmc7}/block_contacts.cpp)
 
 add_executable(h240-placement-check EXCLUDE_FROM_ALL tests/unit/h240_placement.cpp src/io/gds.cpp)
