@@ -44,6 +44,7 @@ add_library(mgen-local-placement STATIC
   src/placement/row_trails.cpp
   src/placement/trail_cones.cpp
   src/placement/single_row_orders.cpp
+  src/placement/producer_schedule.cpp
   src/placement/placement_blocks.cpp
   ${tsmc7}/paired_rows.cpp
   src/placement/sa_global.cpp

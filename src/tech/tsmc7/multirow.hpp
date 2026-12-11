@@ -20,10 +20,10 @@ struct RowGeometry {
     void text(int l,const std::string& n,int x,int y,int t) {labels.push_back({l,t,x,y,n});}
 };
 inline void routing_owner(RowGeometry& g,const std::string& n) {g.owner=n;}
-bool native_metal_edges_ok(const RowGeometry&,int width,int rows);
+bool native_metal_edges_ok(const RowGeometry&,int width,int rows,std::string* failure=nullptr);
 RowGeometry shape_pin_stems(const RowGeometry&,int width,int rows);
 bool pin_windows(const RowGeometry&,const Cell&,int width,int rows,std::string& failure);
-std::optional<RowGeometry> legalize_row_access(const RowGeometry&,int width,int rows,std::chrono::steady_clock::time_point deadline,unsigned seed);
+std::optional<RowGeometry> legalize_row_access(const RowGeometry&,int width,int rows,std::chrono::steady_clock::time_point deadline,unsigned seed,std::string* failure=nullptr);
 struct SatRoute;
 struct WindowBudget;
 struct RowRouteInputs;
@@ -39,6 +39,7 @@ constexpr RouteBudget route_budget(RouteEffort effort) {
     return effort==RouteEffort::Deep ? RouteBudget{48,64,std::chrono::seconds(45)}
                                     : RouteBudget{16,12,std::chrono::seconds(5)};
 }
+std::optional<int> compulsory_cut_failure(const RowRouteInputs&,std::string& evidence);
 int contact_demand(const RowRouteInputs&);
 std::pair<int,int> repair_demand(const RowRouteInputs&,const std::vector<NetRoute>&);
 std::shared_ptr<const RowRouteInputs> prepare_row_route(const Cell&,const Placement&,const Config&,bool& cpo_rejected);

@@ -41,7 +41,7 @@ struct Circuit {
     bool compatible(int a,int b) const {
         return !a || !b || a==b || (signal[a] && signal[b]);
     }
-    bool load(Profile& profile) {
+    bool load(Profile& profile,size_t block,size_t shape) {
         const auto& p=profile.layout;
         if (p.width<2 || p.width%2 || (p.n.empty() && p.p.empty())) return false;
         std::vector<int> n_gates(p.width/2);
@@ -65,6 +65,20 @@ struct Circuit {
             for (auto it=band.rbegin();it!=band.rend();++it)
                 profile.oriented[1][side].push_back({p.width-it->x-2,{it->pins[2],it->pins[1],it->pins[0]}});
         }
+        Placement mirror=p;
+        for (auto* band:{&mirror.n,&mirror.p}) for (auto& d:*band) {
+            d.x=p.width-d.x-2;
+            d.flipped=!d.flipped;
+        }
+        // The existential tiling proof is reflection invariant on the CPP
+        // grid. Keep a profile if either orientation admits a completion.
+        std::string reason,reflected;
+        if (!n7::local_od_ok(p,reason) && !n7::local_od_ok(mirror,reflected)) {
+            search_log("enclosed-od rejected source=sa block=",block," shape=",shape,
+                       " intended_columns=",p.width," printed_cpp=",n7::width(p)/n7::pitch,
+                       " forward=",reason," mirror=",reflected);
+            return false;
+        }
         return true;
     }
     explicit Circuit(const BlockAlternatives& alternatives) {
@@ -72,7 +86,7 @@ struct Circuit {
             auto& profiles=blocks.emplace_back();
             for (const auto& p:choices) {
                 Profile profile{p,{}};
-                if (load(profile)) profiles.push_back(std::move(profile));
+                if (load(profile,blocks.size()-1,&p-choices.data())) profiles.push_back(std::move(profile));
             }
         }
     }
@@ -603,12 +617,12 @@ std::vector<Placement> diffusion_phases(const Placement& p,unsigned seed,unsigne
 
 std::vector<Placement> sa_layouts(const Cell& cell,const BlockAlternatives& alternatives,
         const std::vector<int>& rows,const Config& cfg,const PlacementFeedback& feedback,
-        unsigned order_limit,std::set<PackingKey>& submitted,bool fanout_first) {
+        unsigned order_limit,std::set<PackingKey>& submitted,bool fanout_first,unsigned visit) {
     unsigned seed=1;
     if (auto env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
     if (submitted.size()>=order_limit) return {};
     const unsigned quota=order_limit-submitted.size();
-    const unsigned search_seed=seed+submitted.size();
+    const unsigned search_seed=seed+submitted.size()+visit;
     // Keep the near-edge and recessed search spaces from displacing one
     // another in the small SA archive. Both face the same printed checks.
     const bool first_stripe=submitted.size()%2==0;
@@ -629,8 +643,8 @@ std::vector<Placement> sa_layouts(const Cell& cell,const BlockAlternatives& alte
         pool.insert(pool.begin()+1,std::make_move_iterator(fanout.begin()),std::make_move_iterator(fanout.end()));
         if (pool.size()>quota) pool.resize(quota);
     }
-    if (Clock::now()>=feedback.deadline) throw std::runtime_error("SA block placement deadline expired");
-    search_log("sa-pool candidates=",pool.size()," quota=",quota);
+    if (Clock::now()>=feedback.deadline) return {};
+    search_log("sa-pool candidates=",pool.size()," quota=",quota," seed=",search_seed);
     // Route the ranked packings first, then try electrical phases at the same width.
     std::vector<Placement> layouts;
     layouts.reserve(pool.size());

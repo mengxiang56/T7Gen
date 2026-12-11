@@ -44,6 +44,61 @@ inline bool projected_od_flanks_ok(const OdIntervals& lower,const OdIntervals& u
     return true;
 }
 
+inline bool fill3_center_clear(const RowGeometry& geometry,const Placement& row,int mid) {
+    auto active=[&](const Placed& d){return x(d.x+1)==mid;};
+    return std::none_of(row.p.begin(),row.p.end(),active) &&
+           std::none_of(row.n.begin(),row.n.end(),active) &&
+           std::none_of(geometry.boxes.begin(),geometry.boxes.end(),[&](const Rectangle& box) {
+               return box.layer==84 && box.mask==2 && box.left<mid+8 && mid-8<box.right;
+           });
+}
+
+inline std::pair<int,int> fill3_extent(int gate) {return {gate-8,gate+2*pitch+8};}
+constexpr int min_od_gap=92, max_od_gap=554;
+inline bool enclosed_gap_ok(int gap) { return gap>=min_od_gap && gap<=max_od_gap; }
+
+// A later opposite-band block can obstruct a greedy tile. Admit a gap if
+// *any* chain of production FILL3 sites can finish it. Additional immutable
+// obstacles only remove sites. No boundary setbacks enter this proof.
+inline bool enclosed_od_ok(const Placement& row,const RowGeometry& geometry,std::string& reason) {
+    for (int base:{64,340}) {
+        OdIntervals islands;
+        for (const auto& b:geometry.boxes) if (b.layer==6 && b.mask==0 && b.bottom==base)
+            islands.emplace_back(b.left,b.right);
+        std::sort(islands.begin(),islands.end());
+        for (size_t i=1;i<islands.size();++i) {
+            const int left=islands[i-1].second, stop=islands[i].first;
+            if (enclosed_gap_ok(stop-left)) continue;
+            std::set<int> ends{left};
+            bool filled=false;
+            for (int gate=pitch/2;gate+2*pitch+8<=stop-min_od_gap;gate+=pitch) {
+                auto [a,b]=fill3_extent(gate);
+                auto prev=ends.lower_bound(a-max_od_gap);
+                if (prev==ends.end() || a-*prev<min_od_gap ||
+                    !fill3_center_clear(geometry,row,gate+pitch)) continue;
+                if (enclosed_gap_ok(stop-b)) {filled=true;break;}
+                ends.insert(b);
+            }
+            if (!filled) {
+                reason=std::string(stop<left ? "overlap" : "unfillable_gap")+
+                    " band_y_nm="+std::to_string(base/2)+" gap_nm="+std::to_string((stop-left)/2.0)+
+                    " at_x_nm="+std::to_string(left/2.0);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool local_od_ok(const Placement& p,std::string& reason) {
+    RowGeometry g;
+    draw_od(g,stripe(p.n),stripe(p.p));
+    draw_rail_gate_straps(g,p);
+    // Local profiles fix only the device stripes and their rail taps. Route-selected MP bridges
+    // and flank geometry are supplied later by the composed row.
+    return enclosed_od_ok(p,g,reason);
+}
+
 // Use the 122 x 38 nm FILL3 diffusion geometry (two PODE ends).
 // Keep the centre gate floating on both halves of the device row.
 inline std::array<OdIntervals,2> tile_od(RowGeometry& local,const Placement& row) {
@@ -58,19 +113,11 @@ inline std::array<OdIntervals,2> tile_od(RowGeometry& local,const Placement& row
         int left=0;
         auto fill=[&](int stop,bool boundary) {
             for (int gate=57;gate+2*pitch+8<=stop;gate+=pitch) {
-                int gap_limit=left && !boundary ? 554 : recessed_od;
+                int gap_limit=left && !boundary ? max_od_gap : recessed_od;
                 if (stop-left<=gap_limit) break;
-                int a=gate-8,b=gate+2*pitch+8;
-                if (a<left+(left?92:0) || (!boundary && b>stop-92)) continue;
-                // A metal/poly contact on either half of the central gate
-                // would turn a filler gate into an active circuit device.
-                const int mid=gate+pitch;
-                auto active=[&](const Placed& d){return x(d.x+1)==mid;};
-                if (std::any_of(row.p.begin(),row.p.end(),active) ||
-                    std::any_of(row.n.begin(),row.n.end(),active)) continue;
-                if (std::any_of(local.boxes.begin(),local.boxes.end(),[&](const Rectangle& box) {
-                    return box.layer==84 && box.mask==2 && box.left<mid+8 && mid-8<box.right;
-                })) continue;
+                auto [a,b]=fill3_extent(gate);
+                if (a<left+(left?min_od_gap:0) || (!boundary && b>stop-min_od_gap)) continue;
+                if (!fill3_center_clear(local,row,gate+pitch)) continue;
                 local.box(6,0,a,base,b,base+76);
                 for (int x0:{gate,gate+2*pitch}) local.box(206,28,x0-8,base,x0+8,base+76);
                 left=b;
@@ -109,7 +156,7 @@ inline bool budget_od(RowGeometry& local,const Placement& row,std::string& failu
                 failure="OD end lacks an 8 x 38 nm PODE";
                 return false;
             }
-            if (end ? (lo-end<92 || lo-end>554) : !logic_od_edge(lo)) {
+            if (end ? !enclosed_gap_ok(lo-end) : !logic_od_edge(lo)) {
                 failure="OD band_y_nm="+std::to_string(base/2)+" gap_nm="+
                     std::to_string((lo-end)/2.0)+" at_x_nm="+std::to_string(end/2.0);
                 return false;

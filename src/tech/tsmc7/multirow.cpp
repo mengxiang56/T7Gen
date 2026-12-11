@@ -397,7 +397,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         throw std::runtime_error("requested routing grid exceeds supported cell size");
     SearchCheckpoint checkpoint(cell,cfg);
     const auto start=Clock::now();
-    PlacementFeedback feedback{cfg.seconds ? start+std::chrono::seconds(cfg.seconds) : Clock::time_point::max(),{}};
+    PlacementFeedback feedback{cfg.deadline,{}};
     auto& deadline=feedback.deadline;
     const unsigned cores=std::thread::hardware_concurrency();
     const auto layout_workers=worker_count("STDGEN_LAYOUT_WORKERS",
@@ -413,7 +413,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     std::exception_ptr worker_error;
     std::optional<Placement> winner;
     auto stop_search=[&] {
-        return (found.load(std::memory_order_acquire) && !cfg.emit_route_alternatives) ||
+        return (cancel_flag.load(std::memory_order_acquire) && !cfg.emit_route_alternatives) ||
                abort_sat.load(std::memory_order_relaxed);
     };
     auto stop_workers=[&](std::exception_ptr error={}) {
@@ -499,8 +499,12 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 search_log("access rejected ",id," ",failure);
                 return;
             }
-            if (!legal_m1_stripes(geometry) || !native_metal_edges_ok(geometry,cell_width,cfg.rows)) {
-                search_log("route rejected by native metal length, enclosure or boundary check");
+            if (!legal_m1_stripes(geometry)) {
+                search_log("metal rejected ",id," predicate=merged_m1_length");
+                return;
+            }
+            if (!native_metal_edges_ok(geometry,cell_width,cfg.rows,&failure)) {
+                search_log("metal rejected ",id," predicate=",failure);
                 return;
             }
             int top=0;
@@ -513,7 +517,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             if (top>cfg.max_metal_layer) throw std::logic_error("routed metal exceeds configured cap");
             std::unique_lock publish(accept_mu);
             if (stop_search()) return;
-            const bool primary=!found.load(std::memory_order_relaxed);
+            const bool primary=!winner || (!cfg.emit_route_alternatives && width(p)<width(*winner));
             if (primary) write_candidate(prefix,cell,p,geometry);
             if (cfg.emit_route_alternatives) write_candidate(prefix+"."+id,cell,p,geometry);
             std::ofstream report(prefix+".candidates",primary?std::ios::trunc:std::ios::app);
@@ -539,12 +543,13 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         archive(direct,id+"-stem");
         if (stop_search()) return wrote;
         const auto until=search_deadline();
+        std::string access_reason;
         auto access=legalize_row_access(g,cell_width,cfg.rows,
-                cfg.seconds ? std::min(until,Clock::now()+std::chrono::seconds(3)) : until,route_seed);
+                cfg.seconds ? std::min(until,Clock::now()+std::chrono::seconds(3)) : until,route_seed,&access_reason);
         if (access) archive(*access,id+"-access");
         if (!access) {
             if (access_failed) *access_failed=true;
-            search_log("access rejected: no verified landing at this placement / rail choice");
+            search_log("access rejected ",id," predicate=",access_reason);
         }
         return wrote;
     };
@@ -620,8 +625,16 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             if (std::getenv("STDGEN_TRACE_ROUTE_FEEDBACK")) placement::trace_conflict(conflict,trial);
             auto options=feedback.repair_candidates(cell,cfg,parent,conflict,forest,end);
             bool improved=false;
-            for (size_t i=0;i<std::min<size_t>(6,options.size()) && !stop_search() && Clock::now()<end;++i) {
+            size_t slots=0;
+            for (size_t i=0;i<options.size() && slots<6 && !stop_search() && Clock::now()<end;++i) {
                 auto& [p,inputs,score]=options[i];
+                std::string evidence;
+                if (auto row=compulsory_cut_failure(*inputs,evidence)) {
+                    search_log("local preflight rejected trial=",trial," variant=",variant," option=",i,
+                               " width_cpp=",width(p)/pitch," row=",*row," compulsory_sites=",evidence);
+                    continue;
+                }
+                ++slots;
                 placement::RouteConflict next;
                 const auto before=Clock::now();
                 auto nets=route_whole(cell,p,cfg,seed+variant,std::min(end,before+std::chrono::milliseconds(180)),
@@ -642,7 +655,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 bool solved=!next.missing && accept(p,nets,nullptr,nullptr,"feedback-"+std::to_string(trial)+"-"+
                                     std::to_string(step)+"-"+std::to_string(i),seed+variant,cross,occupied,false);
                 search_log("feedback-route trial=",trial," variant=",variant," step=",step," option=",i,
-                           " width_cpp=",width(p)/pitch," source=",p.from_row_trails ? "trails" : "blocks"," contact_only=",contact_only," prior_missing=",conflict.missing," prior_jobs=",forest.size()," unbound=",score.second," jobs=",nets.size()," disconnected=",next.missing,
+                           " width_cpp=",width(p)/pitch," source=",p.from_row_trails ? "trails" : "blocks"," contact_only=",contact_only," prior_missing=",conflict.missing," prior_jobs=",forest.size()," demand_score=",score.first," unbound_est=",score.second," inherited=",next.inherited," jobs=",nets.size()," disconnected=",next.missing,
                            " accepted=",solved);
                 if (solved) return true;
                 if (next.missing && next.missing<conflict.missing) {
@@ -721,7 +734,8 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             std::lock_guard lock(state_mu);
             trial=++trials;
         }
-        search_log("native-layout trial=",trial," width_nm=",cell_width/2," requested_rows=",cfg.rows,
+        search_log("native-layout trial=",trial," source=",p.from_row_trails ? "trails":"blocks",
+                   " intended_columns=",model.width," printed_cpp=",cell_width/pitch," width_nm=",cell_width/2," requested_rows=",cfg.rows,
                    " occupied_rows=",occupied.size()," cross_row_signals=",cross," cap=M",cfg.max_metal_layer);
         bool wrote=false;
         auto base=p;
@@ -858,13 +872,28 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     // The main thread owns placement and is the only writer of feedback.deadline.
     // Background retries take a snapshot under state_mu.
     Clock::duration callback_time{};
-    feedback.cancelled=stop_search;
+    const bool refine=cfg.global_placer=="sa" && cfg.fixed_devices.empty() &&
+                      !cfg.sat_fallback && !cfg.emit_route_alternatives;
+    if (refine) {
+        int n=std::count_if(cell.devices.begin(),cell.devices.end(),[](const Fet& f){return !f.pmos;});
+        int fingers=std::max(n,int(cell.devices.size())-n);
+        feedback.refinement_floor=cfg.fixed_width_nm ? 2*(cfg.fixed_width_nm/57-2)
+                                                    : 2*((fingers+cfg.rows-1)/cfg.rows);
+    }
+    feedback.cancelled=[&]{return refine ? abort_sat.load() : stop_search();};
+    feedback.batch_workers=layout_workers;
     feedback.try_route=[&](const Placement& p) {
         Timer callback{callback_time,state_mu};
         return evaluate_layout(p);
     };
     feedback.try_route_batch=[&](const std::vector<Placement>& batch) {
         Timer callback{callback_time,state_mu};
+        if (refine && found.load()) {
+            auto prior=winning_placement();
+            if (!std::any_of(batch.begin(),batch.end(),[&](const auto& p){return width(p)<width(*prior);}))
+                return prior;
+            cancel_flag=false;
+        }
         const auto count=std::min<size_t>(layout_workers,batch.size());
         std::vector<RepairSeed> pending;
         std::atomic<size_t> next{0};

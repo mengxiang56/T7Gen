@@ -66,7 +66,7 @@ static void remember_route(WidthChoices& feasible,const Placement& p,
 // branches. A mixed diffusion/gate group (a local strap) keeps its options;
 // its actual contacts are checked again with the completed route.
 template<class Evaluate>
-static void route_gate_patterns(const Cell& cell, Placement p,Evaluate&& evaluate,int quota) {
+static void route_gate_patterns(const Cell& cell, Placement p,Evaluate&& evaluate,int quota,Config::Clock::time_point deadline) {
     auto jobs=build_jobs(cell,p);
     std::map<int,int> allowed;
     for (const auto& job:jobs) for (const auto& group:job.contacts) {
@@ -86,7 +86,7 @@ static void route_gate_patterns(const Cell& cell, Placement p,Evaluate&& evaluat
     unsigned examined=0;
     int emitted=0;
     auto choose=[&](auto&& self,size_t i)->void {
-        if (emitted>=quota || ++examined>4096) return;
+        if (Config::Clock::now()>=deadline || emitted>=quota || ++examined>4096) return;
         if (i<columns.size()) {
             auto [col,mask]=columns[i];
             int preferred=(i%2) ? 4 : 6;
@@ -116,7 +116,7 @@ static void route_gate_patterns(const Cell& cell, Placement p,Evaluate&& evaluat
         for (int track:{-1,2,8,4,6}) {
             p.m2_jumps=track>=0;p.jump_track=std::max(0,track);
             for (unsigned seed=0;seed<2;++seed)
-                evaluate(p,search_routes(cell,p,true,seed,&fixed));
+                if (Config::Clock::now()<deadline) evaluate(p,search_routes(cell,p,true,seed,&fixed,deadline));
         }
     };
     choose(choose,0);
@@ -124,7 +124,7 @@ static void route_gate_patterns(const Cell& cell, Placement p,Evaluate&& evaluat
 
 template<class Evaluate>
 static void search_widths(const Cell& cell,int ceiling,
-                          const WidthChoices& feasible,Evaluate&& evaluate) {
+                          const WidthChoices& feasible,Evaluate&& evaluate,Config::Clock::time_point deadline) {
     int lower=n7::diffusion_lower_bound(cell);
     // The preceding probes supply an upper bound. Revisit compact orders even
     // when the first electrically clean placement had excellent pin access.
@@ -132,8 +132,8 @@ static void search_widths(const Cell& cell,int ceiling,
     int upper=feasible.empty() ? ceiling : feasible.begin()->first;
     std::map<int,std::pair<int,int>> audit;
     if (feasible.empty() || upper>lower || feasible.begin()->second.begin()->first[1]>0) {
-        auto orders=n7::island_orders(cell,true);
-        for (int budget=lower;budget<=ceiling;budget+=n7::pitch) {
+        auto orders=n7::island_orders(cell,true,deadline);
+        for (int budget=lower;budget<=ceiling && Config::Clock::now()<deadline;budget+=n7::pitch) {
             auto paired=n7::paired_trails(cell,budget/n7::pitch);
             auto staggered=n7::staggered_trails(cell,budget/n7::pitch);
             paired.insert(paired.end(),std::make_move_iterator(staggered.begin()),std::make_move_iterator(staggered.end()));
@@ -154,7 +154,7 @@ static void search_widths(const Cell& cell,int ceiling,
         std::set<std::vector<std::tuple<std::string,int,bool>>> seen;
         for (const auto& order:orders) {
             int w=n7::width(order);
-            if (w>ceiling) break;
+            if (w>ceiling || Config::Clock::now()>=deadline) break;
             // Spend the larger search budget on the narrowest orders first. Also retain a
             // small set of fallback orders at each larger integer site width.
             auto& [inspected,routed]=audit[w];
@@ -168,7 +168,7 @@ static void search_widths(const Cell& cell,int ceiling,
             ++inspected;
             if (inspected<=16 && w<=upper) {
                 auto patterned=order;patterned.plan_contacts=true;patterned.flexible_contacts=true;
-                route_gate_patterns(cell,patterned,evaluate,4);
+                route_gate_patterns(cell,patterned,evaluate,4,deadline);
             }
             for (auto candidate:contact_variants(order)) {
                 if (w<=upper && w<=13*n7::pitch && !n7::long_od_gaps(candidate)) {
@@ -183,14 +183,15 @@ static void search_widths(const Cell& cell,int ceiling,
                         candidate.gate_strap_access=gate_access;
                         int seed_count=track<0 && w<=upper ? 3 : 1;
                         for (int seed=0;seed<seed_count;++seed) {
-                            auto trial=search_routes(cell,candidate,true,seed);
+                            if (Config::Clock::now()>=deadline) return;
+                            auto trial=search_routes(cell,candidate,true,seed,nullptr,deadline);
                             if (track<0 && std::all_of(trial.begin(),trial.end(),[](const auto& n){return n.connected;})) {
                                 std::vector<const NetRoute*> owners;
                                 for (auto& net:trial) owners.push_back(&net);
                                 auto window=n7::contact_window(owners,n7::last_column(candidate),candidate.md_bridge);
                                 auto fixed=candidate;
                                 fixed.cmd_sites=std::move(window.sites);
-                                evaluate(fixed,search_routes(cell,fixed,true,seed));
+                                evaluate(fixed,search_routes(cell,fixed,true,seed,nullptr,deadline));
                             }
                             evaluate(candidate,std::move(trial));
                             // The two sides of a 57 nm opening are coupled.
@@ -203,7 +204,7 @@ static void search_widths(const Cell& cell,int ceiling,
                                     fixed.cmd_sites.assign(n7::last_column(candidate)/2+1,-1);
                                     fixed.cmd_sites[c/2-1]=side;fixed.cmd_sites[c/2]=3;
                                     fixed.cmd_sites[c/2+1]=3-side;
-                                    evaluate(fixed,search_routes(cell,fixed,true,seed));
+                                    evaluate(fixed,search_routes(cell,fixed,true,seed,nullptr,deadline));
                                 }
                             }
                         }
@@ -339,7 +340,8 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         return finished();
     };
     auto try_layout = [&](const Placement& candidate,bool probe=false) {
-        auto trial=search_routes(cell,candidate,probe);
+        if (Config::Clock::now()>=config.deadline) return true;
+        auto trial=search_routes(cell,candidate,probe,0,nullptr,config.deadline);
         if (!candidate.plan_contacts) return evaluate(candidate,std::move(trial));
         std::vector<const NetRoute*> active;
         for (const auto& net:trial) if (net.connected) active.push_back(&net);
@@ -347,7 +349,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         if (evaluate(candidate,std::move(trial))) return true;
         auto fixed=candidate;
         fixed.cmd_sites=std::move(window.sites);
-        return evaluate(fixed,search_routes(cell,fixed,true));
+        return evaluate(fixed,search_routes(cell,fixed,true,0,nullptr,config.deadline));
     };
     const int lower_bound=n7::diffusion_lower_bound(cell);
     if (probe_minimum) {
@@ -377,7 +379,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
     if (!probe_minimum || feasible.empty()) {
         for (auto start:{primary,mirror}) {
             start.plan_contacts=true;start.flexible_contacts=true;
-            route_gate_patterns(cell,start,evaluate,16);
+            route_gate_patterns(cell,start,evaluate,16,config.deadline);
         }
     }
     if (probe_minimum && feasible.empty()) {
@@ -416,10 +418,10 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         }
     }
     if (!probe_minimum && (separated || std::any_of(cell.devices.begin(),cell.devices.end(),n7::local_short)) && (best.first || best.second)) {
-        auto orders=n7::island_orders(cell);
+        auto orders=n7::island_orders(cell,false,config.deadline);
         orders.insert(orders.begin(),layout);
         orders.insert(orders.begin(),primary);
-        auto clean=finished;
+        auto clean=[&]{return finished() || Config::Clock::now()>=config.deadline;};
         auto probe_contacts = [&](Placement order) {
             if (try_layout(order,true)) return;
             for (int track : {4,6}) {
@@ -434,7 +436,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
             }
         };
         auto search_contacts = [&]() {
-            auto contact_orders=n7::island_orders(cell,true);
+            auto contact_orders=n7::island_orders(cell,true,config.deadline);
             contact_orders.insert(contact_orders.begin(),orders.begin(),orders.end());
             for (auto order:contact_orders) {
                 if (clean()) break;
@@ -506,7 +508,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
             if (clean()) break;
         }
     }
-    if (!probe_minimum) search_widths(cell,n7::width(layout),feasible,evaluate);
+    if (!probe_minimum && Config::Clock::now()<config.deadline) search_widths(cell,n7::width(layout),feasible,evaluate,config.deadline);
     else std::cout<<"H240 diffusion width lower bound: "<<lower_bound/2<<" nm\n";
     for (auto& [w,patterns]:family_fallbacks) {
         if (!feasible.empty() && w>feasible.begin()->first) break;
@@ -514,7 +516,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         auto target=already_routed ? metal_cost(feasible.at(w).begin()->second.routes,w)
                                    : std::make_pair(std::numeric_limits<int>::max(),std::numeric_limits<int>::max());
         for (auto& [cost,option]:patterns) {
-            if (already_routed && cost>=target) break;
+            if (Config::Clock::now()>=config.deadline || (already_routed && cost>=target)) break;
             auto& p=option.placement;
             const auto& nets=option.routes;
             n7::GateSites md;

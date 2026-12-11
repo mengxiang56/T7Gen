@@ -191,7 +191,13 @@ void check_corridor_search() {
     // The imported lower tree seals the long corridor. The local repair
     // must move its owner to the upper corridor to insert the spanning net.
     std::vector<NetRoute> prior{*direct};
-    auto repaired=run_population(population_grid,{flexible,spanning},7,true,nullptr,RouteEffort::Local,nullptr,&prior);
+    placement::RouteConflict repair_stats;
+    auto repaired=run_population(population_grid,{flexible,spanning},7,true,nullptr,RouteEffort::Local,&repair_stats,&prior);
+    require(!repair_stats.inherited && !repair_stats.missing,
+            "incompatible lower donor counted as inherited after a fresh successful route");
+    auto preserved=run_population(population_grid,{flexible,spanning},7,true,nullptr,RouteEffort::Local,&repair_stats,&both);
+    require(preserved.size()==2 && repair_stats.inherited==both.size() && !repair_stats.missing,
+            "unchanged compatible forest lost inherited trees");
     require(repaired.size()==2 && repaired[0].connected && repaired[1].connected &&
             repaired[0].terminals.front().y==8*18,"local forest failed to reopen an occupied corridor");
     verify_negotiated_routes(population_grid,repaired);
@@ -1489,6 +1495,47 @@ void check_feedback() {
     require(p.width==1 && seen.size()==3,"same-width retry before wider tier");
 }
 
+void check_compulsory_preflight() {
+    Tracks grid(32,2,2);
+    const int width=x(grid.last)+pitch;
+    auto anchored=[](int c,int track) {
+        Job job{"net"+std::to_string(c),{{{c,track,0}}},true,{}};
+        make_spanning_tree(job);
+        return job;
+    };
+    std::vector<CutSite> witness;
+    for (auto cols:{std::array<int,3>{8,10,12},std::array<int,3>{4,14,24}}) {
+        std::vector<Job> jobs;
+        for (int c:cols) jobs.push_back(anchored(c,4));
+        auto failure=compulsory_cut_conflict(jobs,2,width,witness);
+        auto nets=run_population(grid,jobs,1,true,nullptr,RouteEffort::Screen);
+        bool connected=std::all_of(nets.begin(),nets.end(),[](const auto& n){return n.connected;});
+        require(connected==(cols.front()==4) && connected==!failure,"compulsory preflight/full population disagreement");
+        if (failure) require(*failure==0 && !witness.empty(),"missing physical cut witness");
+    }
+    auto jobs=std::vector<Job>{anchored(8,4),anchored(10,4),anchored(12,4)};
+    for (auto& group:jobs[1].contacts) group.push_back({24,group.front().track,0});
+    require(!compulsory_cut_conflict(jobs,2,width,witness),"optional site made a hard cut witness");
+    auto feasible=run_population(grid,jobs,1,true);
+    require(std::all_of(feasible.begin(),feasible.end(),[](const auto& n){return n.connected;}),
+            "optional alternate landing failed to route");
+    jobs={anchored(8,4),anchored(10,4)};
+    require(compulsory_cut_conflict(jobs,2,x(10)+pitch,witness)==0 &&
+            !compulsory_cut_conflict(jobs,2,x(10)+2*pitch,witness),
+            "cut proof ignored exact printed width");
+    // A third owner may enter the opposite track between equal pads.
+    // The final router preserves the bracket once routing is fixed.
+    CutRow row;
+    for (CutSite site:std::vector<CutSite>{{0,2,0,false},{2,2,1,false},
+                                           {0,6,2,false},{2,6,2,false}}) add_site(row,site);
+    require(!realize_cut_row(row,width,nullptr,nullptr) &&
+            realize_cut_row(row,width,nullptr,nullptr,false,true),"modifiable flank entered compulsory proof");
+    jobs={anchored(8,16),anchored(10,16),anchored(12,16)};
+    require(compulsory_cut_conflict(jobs,2,width,witness)==1,"wrong mirrored physical row");
+    jobs.push_back(jobs[1]);
+    require(!compulsory_cut_conflict(jobs,2,width,witness),"ambiguous ownership used in cut proof");
+}
+
 void check_negotiation() {
     Tracks grid(20,2,2);
     // build_jobs supplies M0 sites; route_job lands on their device contacts.
@@ -1531,4 +1578,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_floating_fill_gate();check_in_row_bridge();check_single_row_stems();check_order_recovery();check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_compulsory_preflight();check_floating_fill_gate();check_in_row_bridge();check_single_row_stems();check_order_recovery();check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

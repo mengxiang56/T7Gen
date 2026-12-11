@@ -11,6 +11,9 @@
 #include "tech/tsmc7/block_contacts.hpp"
 #include "tech/tsmc7/od_budget.hpp"
 #include <cstdlib>
+#include <future>
+#include <thread>
+#include "placement/producer_schedule.hpp"
 #include <iostream>
 
 using namespace stdgen;
@@ -998,6 +1001,101 @@ void single_row_blocks() {
     require(p.width==18,"single-row minimum-width block joins");
 }
 
+void enclosed_od_contract() {
+    Placement shape{{},{},18};
+    auto add=[&](int pos,bool high) {
+        auto& band=high ? shape.p:shape.n;
+        band.push_back({fet(band.size(),"sd","gate","sd",high),pos,false});
+    };
+    auto both=[&](bool expected) {
+        std::string reason;
+        for (int i:{0,1}) {
+            require(n7::local_od_ok(shape,reason)==expected,"enclosed OD classification in either orientation");
+            if (!i) for (auto* side:{&shape.n,&shape.p}) for (auto& d:*side) {
+                d.x=shape.width-d.x-2;d.flipped=!d.flipped;
+            }
+        }
+    };
+    add(2,false);
+    both(true); // recessed actual device, open flanks and absent upper band
+    shape.n.clear();
+    add(0,false);add(4,false);
+    both(false); // one missing device leaves overlapping printed ends
+    PlacementFeedback f{Config::Clock::now()+std::chrono::seconds(1),{}};
+    Cell cell{"od",{},{}};
+    require(placement::sa_candidates(cell,{{shape},{}},{0,1},h240(),f,1,2,{}).empty(),
+            "invalid/empty archive entered rigid packing");
+    shape.n.clear();
+    add(0,false);add(16,false);
+    std::string reason;
+    n7::RowGeometry printed;
+    n7::draw_od(printed,n7::stripe(shape.n),{});
+    auto obstructed=printed;
+    obstructed.box(84,2,n7::x(4),60,n7::x(14),106);
+    require(!n7::enclosed_od_ok(shape,obstructed,reason),"immutable MP failed to block filler centres");
+    auto tiles=n7::tile_od(printed,shape);
+    require(tiles[0].size()>2,"positive control requires a real FILL3 tile");
+    both(true);
+    for (int c=4;c<=12;c+=2) add(c,true);
+    both(false); // every eligible centre obstructed by an opposite-band device
+    std::reverse(shape.n.begin(),shape.n.end());
+    std::reverse(shape.p.begin(),shape.p.end());
+    for (auto* band:{&shape.n,&shape.p}) for (auto& d:*band)
+        d.fet.drain=d.fet.source="renamed";
+    both(false);
+}
+
+void producer_service() {
+    using namespace placement;
+    using Clock=Config::Clock;
+    PlacementFeedback feedback{Clock::now()+std::chrono::seconds(2),{}};
+    std::promise<void> first,second_ready;
+    auto waiting=second_ready.get_future();
+    auto started=first.get_future().share();
+    int calls=0;
+    feedback.try_route=[&](const Placement& p) {
+        if (!calls++) {
+            first.set_value();
+            require(waiting.wait_until(feedback.deadline)==std::future_status::ready,"slow producer failed to publish");
+        }
+        return p.width==4;
+    };
+    auto slow=[&](const PlacementFeedback& budget,const Publish& publish) {
+        if (started.wait_until(budget.deadline)==std::future_status::ready) {
+            publish({Placement{{},{},4}});
+            second_ready.set_value();
+        }
+    };
+    auto fast=[](const PlacementFeedback&,const Publish& publish) {
+        publish(std::vector<Placement>(32,Placement{{},{},2}));
+    };
+    auto empty=[](const PlacementFeedback&,const Publish& publish){publish({});};
+    auto accepted=service_producers(feedback,{slow,empty,fast});
+    require(accepted && accepted->width==4 && calls==2,"ready producer blocked behind slow/empty producer");
+
+    // Preserve a verified wider candidate while its competitor runs out of time.
+    feedback.deadline=Clock::now()+std::chrono::milliseconds(50);
+    feedback.try_route=[](const Placement&){return true;};
+    feedback.refinement_floor=0;
+    auto expires=[](const PlacementFeedback& f,const Publish&) {
+        while (!f.cancelled()) std::this_thread::yield();
+    };
+    require(service_producers(feedback,{expires,fast})->width==2,"incumbent lost at cancellation");
+    Cell part{"timeout",{},{}};
+    for (int i=0;i<18;++i) part.devices.push_back(fet(i,"left","g","right",i%2));
+    feedback.deadline=Clock::now()+std::chrono::seconds(1);
+    feedback.try_route={};
+    auto recovered=local_candidates(part,part,h240(1),&feedback);
+    require(Clock::now()<feedback.deadline,"one-row local search consumed remaining routing time");
+    auto alternate=row_trail_candidates(part,h240(1),&feedback);
+    require(!recovered.empty() || !alternate.empty(),"local slice left no alternative order");
+    feedback.deadline=Clock::now()-std::chrono::milliseconds(1);
+    require(local_candidates(part,part,h240(1),&feedback).empty(),"expired one-row local solve did not yield");
+    auto cfg=h240(1);
+    cfg.seconds=0;cfg.start_budget();
+    require(cfg.deadline==Clock::time_point::max(),"unlimited 1R deadline");
+}
+
 void contact_filter() {
     Cell cell{"contacts",{},{}};
     Placement tight{{},{},8};
@@ -1050,6 +1148,8 @@ void dense_euler_contacts() {
 }
 }
 int main() {
+    enclosed_od_contract();
+    producer_service();
     route_feedback_loop();
     contact_feedback_candidates();
     setenv("STDGEN_SEED","1",1);

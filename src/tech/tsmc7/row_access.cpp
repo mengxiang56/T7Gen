@@ -190,13 +190,14 @@ std::vector<int> access_sites(const RowGeometry& g,Box b,int w,int h) {
     return sites;
 }
 
-bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
+bool native_metal_edges_ok(const RowGeometry& g,int w,int rows,std::string* failure) {
+    auto reject=[&](const char* reason){if (failure) *failure=reason;return false;};
     const int h=height*rows;
-    if (!printed_cm0_ok(g,w,rows)) return false;
+    if (!printed_cm0_ok(g,w,rows)) return reject("printed_cm0");
     std::vector<Box> stripes;
     for (const auto& b:g.boxes) {
         if ((b.layer==31 || b.layer==32) &&
-            (b.left<0 || b.right>w || b.bottom<0 || b.top>h)) return false;
+            (b.left<0 || b.right>w || b.bottom<0 || b.top>h)) return reject("metal_boundary");
         if (b.layer==31) stripes.push_back(b);
     }
     // The raw router can contribute several overlapping M1 pads.
@@ -211,9 +212,9 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
         else merged.push_back(b);
     }
     for (auto a:merged) {
-        if (a.top-a.bottom<240 || !legal_m1_length(a.top-a.bottom)) return false;
+        if (a.top-a.bottom<240 || !legal_m1_length(a.top-a.bottom)) return reject("m1_length");
         for (auto b:merged) {
-            if (a.left==b.left && a.top<b.bottom && b.bottom-a.top<240) return false;
+            if (a.left==b.left && a.top<b.bottom && b.bottom-a.top<240) return reject("m1_tip_spacing");
         }
     }
     std::vector<std::pair<Box,const Box*>> via_pads;
@@ -224,11 +225,11 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
             return cut.right-cut.left==40 && cut.top-cut.bottom==40 && b.right-b.left==74 &&
                    b.left+side<=cut.left && cut.right+side<=b.right && b.bottom+60<=cut.bottom && cut.top+60<=b.top;
         });
-        if (pad==merged.end()) return false;
+        if (pad==merged.end()) return reject("via_m1_enclosure");
         if (cut.layer==159) {
             for (auto [other,cover]:via_pads) {
                 if (!track_conflict(cut,other,NetRelation::Different,&*pad,cover)) continue;
-                if (track_conflict(cut,other,NetRelation::Same,&*pad,cover)) return false;
+                if (track_conflict(cut,other,NetRelation::Same,&*pad,cover)) return reject("via0_pair_spacing");
                 if (&*pad!=cover) {
                     // On the H240 lattice the remaining same-net exception
                     // is a facing pair on the same M0 track. At <42 nm edge
@@ -239,23 +240,23 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
                     if (axis!=cy(other) || std::none_of(g.boxes.begin(),g.boxes.end(),[&](Box metal) {
                         return metal.layer==180 && metal.mask==mask && metal.left<=lo && hi<=metal.right &&
                                metal.bottom<axis && axis<metal.top;
-                    })) return false;
+                    })) return reject("via0_m0_continuity");
                     for (auto c:g.boxes) if (c.layer==180 && c.mask==mask-146 && c.left<hi && c.right>lo &&
-                        c.bottom<axis && axis<c.top) return false;
+                        c.bottom<axis && axis<c.top) return reject("via0_intervening_cm0");
                 }
             }
             via_pads.emplace_back(cut,&*pad);
             holes.push_back({cx(cut),cx(cut),cy(cut)});
             int delta=std::abs(cx(cut)-pitch*((cx(cut)+pitch/2)/pitch));
-            if (delta!=0 && delta!=5) return false;
+            if (delta!=0 && delta!=5) return reject("via0_grid_bias");
             for (auto c:g.boxes) if (c.layer==180 && (c.mask==109 || c.mask==110) &&
                 c.bottom<cy(cut) && cy(cut)<c.top) {
                 int t=local_track((cy(cut)-40)/40);
-                if (c.mask==m0_mask(t)-146 && std::abs(cx(cut)-cx(c))<62) return false;
+                if (c.mask==m0_mask(t)-146 && std::abs(cx(cut)-cx(c))<62) return reject("via0_cut_spacing");
             }
         }
     }
-    return via0_pattern_conflict(holes).empty();
+    return via0_pattern_conflict(holes).empty() || reject("via0_pattern");
 }
 RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
     RowGeometry g=original;
@@ -519,11 +520,16 @@ std::optional<RowGeometry> legalize_single_row_stems(const RowGeometry& original
 }
 
 std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w,int rows,
-                                               Clock::time_point deadline,unsigned seed) {
-    if (Clock::now()>=deadline) return {};
+                                               Clock::time_point deadline,unsigned seed,std::string* failure) {
+    auto reject=[&](const char* reason)->std::optional<RowGeometry> {
+        if (failure) *failure=reason;
+        return {};
+    };
+    if (Clock::now()>=deadline) return reject("access_deadline");
     Conductors wires;
     const int h=rows*height;
-    if (!wires.read(original,w,rows) || wires.pins.empty()) return {};
+    if (!wires.read(original,w,rows)) return reject("input_conductors");
+    if (wires.pins.empty()) return reject("no_pin_components");
     auto& b=wires.boxes;
     std::map<int,std::set<int>> trunks;
     std::set<int> exported;
@@ -539,7 +545,7 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
             int rank=b[i].top-b[i].bottom;
             if (rank>score) {best=i;score=rank;}
         }
-        if (best<0) return {};
+        if (best<0) return reject("no_port_stem");
         trunks[-best-1]={best};
     }
     z3::context ctx;
@@ -560,7 +566,8 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
                 allowed.push_back(x==at);
             }
         }
-        if (allowed.empty() || Clock::now()>=deadline) return {};
+        if (allowed.empty()) return reject("no_stem_landing");
+        if (Clock::now()>=deadline) return reject("access_deadline");
         sat.add(z3::mk_or(allowed));
         if (wires.supplies.count(wires.root(i))) {sat.add(x==cx(b[i]));sat.add(lo==b[i].bottom);sat.add(hi==b[i].top);}
         else {
@@ -581,7 +588,7 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
         sat.add(k>=1 && k<h/80-1);
         sat.add(left>=0 && right<=w && right-left>=368);
         auto y=40+80*k;
-        if (Clock::now()>=deadline) return {};
+        if (Clock::now()>=deadline) return reject("access_deadline");
         for (int id:ids) {
             auto& a=stems.at(id);
             sat.add(a.bottom<=y-80 && a.top>=y+80);
@@ -604,14 +611,15 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
     std::map<std::pair<int,int>,int> landing_y;
     for (const auto& cut:original.boxes) if (cut.layer==159 && cut.mask==250) {
         int lo=wires.hit(0,cx(cut),cy(cut)),hi=wires.hit(1,cx(cut),cy(cut));
-        if (lo<0 || hi<0) return {};
+        if (lo<0 || hi<0) return reject("via0_conductor_hit");
         landing_y[{hi,lo}]=cy(cut);
     }
     for (;;) {
         auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-Clock::now()).count();
-        if (ms<1) return {};
+        if (ms<1) return reject("access_deadline");
         if (deadline!=Clock::time_point::max()) sat.set("timeout",static_cast<unsigned>(ms));
-        if (sat.check()!=z3::sat) return {};
+        auto status=sat.check();
+        if (status!=z3::sat) return reject(status==z3::unsat ? "stem_constraints_unsat" : "stem_solver_unknown");
         auto model=sat.get_model();
         auto value=[&](const z3::expr& e){return model.eval(e,true).get_numeral_int();};
         std::map<XY,int> vias;
@@ -657,19 +665,19 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
         // Check resulting phases and spacing on the same physical rule
         // implementation used by A*. Moving a stem must preserve its halo.
         Conductors updated;
-        if (!updated.read(g,w,rows)) return {};
+        if (!updated.read(g,w,rows)) return reject("updated_conductors");
         for (int level:{1,2}) for (int a:updated.tracks[level]) for (int b:updated.tracks[level]) {
             if (a>=b || updated.root(a)==updated.root(b)) continue;
-            if (track_conflict(updated.boxes[a],updated.boxes[b])) return {};
+            if (track_conflict(updated.boxes[a],updated.boxes[b])) return reject("foreign_track_spacing");
         }
         std::vector<Box> cuts;
         for (const auto& box:g.boxes) {
             if (box.layer!=51 || box.mask==250) continue;
-            for (const auto& other:cuts) if (track_conflict(box,other)) return {};
+            for (const auto& other:cuts) if (track_conflict(box,other)) return reject("via1_spacing");
             cuts.push_back(box);
         }
         g=shape_pin_stems(g,w,rows);
-        if (!native_metal_edges_ok(g,w,rows)) return {};
+        if (!native_metal_edges_ok(g,w,rows,failure)) return {};
         return g;
     }
 }

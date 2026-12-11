@@ -349,6 +349,27 @@ PairWindows::Action PairWindows::observe(size_t a,size_t b,Node n) {
     windows.push_back({n,1});return Action::Single;
 }
 
+std::map<Node,size_t> compulsory_anchors(const std::vector<Job>& jobs) {
+    std::map<Node,std::set<size_t>> owners;
+    for (size_t i=0;i<jobs.size();++i) for (const auto& group:jobs[i].contacts) {
+        if (group.size()!=1) continue;
+        auto n=group.front();
+        owners[{n.col,n.track,1}].insert(i);
+    }
+    std::map<Node,size_t> anchors;
+    for (const auto& [n,ids]:owners) if (ids.size()==1) anchors.emplace(n,*ids.begin());
+    return anchors;
+}
+
+std::optional<int> compulsory_cut_conflict(const std::vector<Job>& jobs,int rows,int width,
+                                            std::vector<n7::CutSite>& witness) {
+    CutRows mandatory(rows);
+    for (auto [site,owner]:compulsory_anchors(jobs)) record_cut_node(mandatory,site,owner);
+    for (int r=0;r<rows;++r)
+        if (!n7::realize_cut_row(mandatory[r],width,nullptr,&witness,false,true)) return r;
+    return {};
+}
+
 void record_cut_node(CutRows& rows,Node n,int owner) {
     if (n.z!=1 && n.z!=2) return;
     n7::add_site(rows.at(n.track/12),{n.col,n7::local_track(n.track),owner,n.z==2});

@@ -122,7 +122,7 @@ bool color_contacts(Placement& p,const Config& cfg,const std::vector<NetRoute>& 
 std::optional<n7::RowGeometry> route_single_row_blocks(const Cell& cell,const Config& cfg,
                            const std::vector<Placement>& orders,Placement& packed,std::vector<NetRoute>& result) {
     const auto start=Clock::now();
-    const auto end=cfg.seconds ? start+std::chrono::seconds(std::max(1,3*cfg.seconds/4)) : Clock::time_point::max();
+    const auto end=cfg.deadline==Clock::time_point::max() ? cfg.deadline : start+(cfg.deadline-start)*3/4;
     std::optional<n7::RowGeometry> geometry;
     auto accept=[&](const Placement& p,const std::vector<NetRoute>& nets) {
         auto g=n7::single_row_geometry(cell,p,nets);
@@ -142,7 +142,9 @@ std::optional<n7::RowGeometry> route_single_row_blocks(const Cell& cell,const Co
         for (auto p:contact_variants(base)) {
             if (Clock::now()>=compact_end) break;
             auto jobs=n7::channel_contacts(cell,p);
-            n7::route_channel(p,jobs,350,nullptr,1,nullptr,accept,cfg.library_neighbors);
+            const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(compact_end-Clock::now()).count();
+            if (ms<=0) break;
+            n7::route_channel(p,jobs,std::min<int64_t>(350,ms),nullptr,1,nullptr,accept,cfg.library_neighbors);
             if (geometry) break;
         }
     }
@@ -153,6 +155,7 @@ std::optional<n7::RowGeometry> route_single_row_blocks(const Cell& cell,const Co
         auto jobs=build_jobs(cell,p,false);
         bool accepted=false;
         single_row_contacts(jobs,p,[&](const auto& fixed) {
+            if (Clock::now()>=block_end) return true;
             return single_row_trunks(p,fixed,[&](auto placed,auto nets) {
                 std::vector<const NetRoute*> owners;
                 for (const auto& n:nets) owners.push_back(&n);

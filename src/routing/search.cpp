@@ -876,13 +876,8 @@ public:
             // A one-site physical terminal must own its M0 pad in every
             // completed tree. Include it before a different net takes a cut
             // or biased via that makes this future terminal impossible.
-            std::map<Node,std::set<size_t>> anchors;
-            for (size_t i:net_ids) for (const auto& group:jobs[i].contacts) if (group.size()==1) {
-                auto n=group.front();anchors[{n.col,n.track,1}].insert(i);
-            }
             compulsory_keepouts.assign(net_ids.size(),Tracks::Bits(grid.blocked.size()));
-            for (const auto& [n,owners]:anchors) if (owners.size()==1) {
-                size_t owner=*owners.begin();
+            for (const auto& [n,owner]:compulsory_anchors(jobs)) {
                 record_cut_node(compulsory,n,owner);
                 for (size_t i:net_ids) if (i!=owner) grid.mark_keepout(compulsory_keepouts[i],n);
             }
@@ -925,6 +920,7 @@ public:
         if (prior) witness=transfer_forest(*prior);
         std::vector<size_t> unbound;
         if (witness) for (auto i:net_ids) if (!witness->genes[i]) unbound.push_back(i);
+        if (conflict && witness) conflict->inherited=jobs.size()-unbound.size();
         auto population=evaluate(0,population_size,threads,[&](Population& worker,size_t slot) {
             if (local && witness && slot>=2 && !unbound.empty())
                 return worker.reopen_landing(*witness,unbound[(slot-2)%unbound.size()],(slot-2)/unbound.size());
@@ -1115,7 +1111,7 @@ std::vector<NetRoute> run_population(Tracks grid, std::vector<Job> jobs, unsigne
     return population.run(probe,exhausted,effort,conflict,prior);
 }
 
-std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,bool probe,unsigned variant,const std::vector<Job>* assigned) {
+std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,bool probe,unsigned variant,const std::vector<Job>* assigned,Config::Clock::time_point deadline) {
     if (placement.width<0 || placement.width>(std::numeric_limits<int>::max()-2*n7::pitch)/(n7::pitch/2))
         throw std::overflow_error("routing grid dimensions outside supported range");
     auto seed=static_cast<unsigned long>(std::chrono::system_clock::now().time_since_epoch().count());
@@ -1128,6 +1124,7 @@ std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,
     seed+=variant;
     if (!probe) search_log("GA seed: ",seed);
     Tracks tracks(n7::last_column(placement),1);
+    tracks.deadline=deadline;
     tracks.m2_jumps=placement.m2_jumps;
     tracks.jump_track=placement.jump_track;
     tracks.bridge=placement.md_bridge;

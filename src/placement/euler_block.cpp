@@ -1,6 +1,8 @@
 #include "placement/euler_block.hpp"
 #include "placement/placement_internal.hpp"
 #include "tech/tsmc7/block_contacts.hpp"
+#include "tech/tsmc7/od_budget.hpp"
+#include "search_log.hpp"
 #include <algorithm>
 #include <map>
 #include <tuple>
@@ -44,6 +46,8 @@ class EulerSearch {
     int previous_width=-1,width_limit=0;
     bool split_gates=false;
     Clock::time_point deadline;
+    const PlacementFeedback* feedback;
+    bool cancelled() const {return feedback && feedback->cancelled && feedback->cancelled();}
 
     std::vector<Step> steps(int side) const {
         std::vector<Step> options;
@@ -115,7 +119,7 @@ class EulerSearch {
     }
 
     void dfs(int next,int breaks,int shared,int splits,size_t quota,int depth) {
-        if (nodes>=quota || Clock::now()>=deadline) return;
+        if (nodes>=quota || Clock::now()>=deadline || cancelled()) return;
         ++nodes;
         int remaining=std::max(edges[0].size()-bands[0].size(),edges[1].size()-bands[1].size());
         if (!split_gates) {
@@ -153,7 +157,7 @@ class EulerSearch {
         // cannot consume the search before other Euler endpoints are visited.
         const size_t slice=depth==0 ? (quota-nodes)/std::max<size_t>(moves.size(),1) : quota;
         for (const auto& m:moves) {
-            if (nodes>=quota || Clock::now()>=deadline) break;
+            if (nodes>=quota || Clock::now()>=deadline || cancelled()) break;
             for (int s:{0,1}) if (m.pair[s].edge>=0) {
                 --gates_left[edges[s][m.pair[s].edge].gate][s];
                 used[s][m.pair[s].edge]=true;
@@ -169,7 +173,7 @@ class EulerSearch {
     }
 
 public:
-    explicit EulerSearch(const Cell& part) {
+    EulerSearch(const Cell& part,const PlacementFeedback* budget):feedback(budget) {
         std::map<std::string,int> nets;
         auto id=[&](const std::string& net) {
             auto [it,added]=nets.emplace(net,int(nets.size()));
@@ -190,17 +194,18 @@ public:
         }
     }
 
-    std::vector<Placement> run(const Cell& whole,Clock::time_point check_end) {
+    std::vector<Placement> run(const Cell& whole,Clock::time_point check_end,size_t block) {
         int minimum=2*int(std::max(edges[0].size(),edges[1].size()));
         size_t limit=0;
         struct Selected {Face face; Score score; Placement layout; bool full;};
         std::vector<Selected> selected;
-        size_t partial=0;
+        size_t partial=0, shape=0;
+        std::set<std::string> diagnosed;
         // Each pass ranks only newly reachable widths. Tight rejected faces
         // must not set the pool's width bound for the next pass.
         for (int slack:{0,2,4,8,16,int(6*(edges[0].size()+edges[1].size()))}) {
             const auto now=Clock::now();
-            if (now>=check_end) break;
+            if (now>=check_end || cancelled()) break;
             width_limit=minimum+slack;
             if (width_limit<=previous_width) continue;
             pool.clear();
@@ -213,7 +218,7 @@ public:
             }
             try {
                 for (const auto& [score,candidate]:pool) {
-                    if (Clock::now()>=check_end) break;
+                    if (Clock::now()>=check_end || cancelled()) break;
                     const auto& [face,order]=candidate;
                     auto existing=std::find_if(selected.begin(),selected.end(),
                         [&](const Selected& entry){return entry.face==face;});
@@ -222,6 +227,14 @@ public:
                     for (int s:{0,1}) for (const auto& site:order[s])
                         (s ? p.p : p.n).push_back({*edges[s][site.step.edge].fet,site.x,site.step.flipped});
 
+                    ++shape;
+                    std::string reason;
+                    if (!n7::local_od_ok(p,reason)) {
+                        if (diagnosed.insert(reason).second)
+                            search_log("enclosed-od rejected source=euler block=",block," shape=",shape,
+                                       " intended_columns=",p.width," printed_cpp=",n7::width(p)/n7::pitch," ",reason);
+                        continue;
+                    }
                     // A full witness also satisfies every mandatory group.
                     const auto all=n7::block_contacts(whole,p,true);
                     const bool full=n7::block_contacts_feasible(all,check_end);
@@ -256,10 +269,10 @@ public:
 }
 
 std::vector<Placement> euler_candidates(const Cell& part,const Cell& whole,
-                                        Clock::time_point deadline) {
+                                        Clock::time_point deadline,size_t block,const PlacementFeedback* feedback) {
     auto now=Clock::now();
     if (part.devices.empty() || deadline<=now) return {};
-    EulerSearch search(part);
-    return search.run(whole,deadline);
+    EulerSearch search(part,feedback);
+    return search.run(whole,deadline,block);
 }
 }

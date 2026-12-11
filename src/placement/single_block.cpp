@@ -1,6 +1,9 @@
 #include "tech/tsmc7/layout.hpp"
 #include "model_pool.hpp"
+#include "tech/tsmc7/od_budget.hpp"
+#include "search_log.hpp"
 #include "placement/single_block.hpp"
+#include "placement/single_row_orders.hpp"
 #include "placement/placement_internal.hpp"
 #include "placement/euler_block.hpp"
 #include "tech/tsmc7/block_contacts.hpp"
@@ -194,7 +197,7 @@ void exclude_dead_diffusions(z3::optimize& opt,const std::vector<Vars>& vars,con
 
 }
 
-Placement solve_single_block(const Cell& cell, const Cell* whole_cell, const PlacementFeedback* feedback, bool enumerate, bool check_block_contacts,size_t block_index) {
+Placement solve_single_block(const Cell& cell, const Cell* whole_cell, const PlacementFeedback* feedback, bool enumerate, bool check_block_contacts,size_t block_index,Placement* compact_order) {
     if (cell.devices.empty()) throw std::runtime_error("no devices in "+cell.name);
     z3::context c;
     z3::optimize opt(c);
@@ -233,50 +236,93 @@ Placement solve_single_block(const Cell& cell, const Cell* whole_cell, const Pla
     z3::expr_vector decisions(c);
     for (const auto& a:vars) { decisions.push_back(a.x); decisions.push_back(a.flip); }
     auto read=[&](const z3::model& model) {
-    Placement result{{},{},model.eval(width).get_numeral_int()};
-    for (const auto& a : vars) {
-        auto& row = a.fet.pmos ? result.p : result.n;
-        row.push_back({a.fet,model.eval(a.x).get_numeral_int(),model.eval(a.flip).is_true()});
-    }
-    for (auto* row : {&result.n,&result.p})
-        std::sort(row->begin(),row->end(),[](const Placed& a,const Placed& b){return a.x<b.x;});
-    return result;
+        Placement result{{},{},model.eval(width).get_numeral_int()};
+        for (const auto& a : vars) {
+            auto& row = a.fet.pmos ? result.p : result.n;
+            row.push_back({a.fet,model.eval(a.x).get_numeral_int(),model.eval(a.flip).is_true()});
+        }
+        for (auto* row : {&result.n,&result.p})
+            std::sort(row->begin(),row->end(),[](const Placed& a,const Placed& b){return a.x<b.x;});
+        // 1R routes device orders and can open a PODE break before locking
+        // the shape. Feed the regenerated shape through the same admission.
+        if (!check_block_contacts) {
+            if (compact_order) *compact_order=result;
+            separate_pode_ends(result);
+        }
+        return result;
     };
-    if (!check_block_contacts) return solve_pool(opt,decisions,enumerate ? feedback : nullptr,read);
-    unsigned rejects=0;
+    unsigned shape=0;
     std::vector<n7::DiffusionGroup> contacts;
-    PlacementFeedback local{feedback->deadline,[&](const Placement& p) {
-        contacts=n7::block_diffusions(netlist,p);
-        if (n7::block_contacts_feasible(contacts,feedback->deadline)) return true;
-        std::cout<<"local MD/CM0 rejected block="<<block_index<<" candidate="<<++rejects
-                 <<" diffusion_groups="<<contacts.size()<<" columns="<<p.width<<std::endl;
-        return false;
+    const auto deadline=feedback ? feedback->deadline : Config::Clock::time_point::max();
+    PlacementFeedback local{deadline,[&](const Placement& p) {
+        ++shape;
+        contacts.clear();
+        std::string reason;
+        if (!n7::local_od_ok(p,reason)) {
+            search_log("enclosed-od rejected source=smt block=",block_index," shape=",shape,
+                       " intended_columns=",p.width," printed_cpp=",n7::width(p)/n7::pitch," ",reason);
+            return false;
+        }
+        if (check_block_contacts) {
+            contacts=n7::block_diffusions(netlist,p);
+            if (!n7::block_contacts_feasible(contacts,deadline)) {
+                search_log("local MD/CM0 rejected block=",block_index," shape=",shape,
+                           " diffusion_groups=",contacts.size()," columns=",p.width);
+                return false;
+            }
+        }
+        return !enumerate || !feedback || !feedback->try_route || feedback->try_route(p);
     }};
+    if (feedback) local.cancelled=feedback->cancelled;
     return solve_pool(opt,decisions,&local,read,[&](const Placement&) {
-        exclude_dead_diffusions(opt,vars,ids,netlist,bound,contacts,feedback->deadline);
+        if (!contacts.empty()) exclude_dead_diffusions(opt,vars,ids,netlist,bound,contacts,feedback->deadline);
     });
 }
 std::vector<Placement> local_candidates(const Cell& part,const Cell& whole,const Config& config,
-                                        const PlacementFeedback* feedback,size_t block_index) {
-    if (config.rows<=1)
-        return {solve_single_block(part,&whole,feedback)};
+                                        const PlacementFeedback* feedback,size_t block_index,Placement* compact_order) {
+
     using Clock=std::chrono::steady_clock;
     const auto now=Clock::now();
+    if (feedback && (now>=feedback->deadline || (feedback->cancelled && feedback->cancelled()))) return {};
     auto end=now+std::chrono::seconds(60);
     if (feedback) end=std::min(end,now+(feedback->deadline-now)/4);
     const size_t p=std::count_if(part.devices.begin(),part.devices.end(),[](const Fet& f){return f.pmos;});
-    if (std::max(p,part.devices.size()-p)>4) {
+    if (config.rows>1 && std::max(p,part.devices.size()-p)>4) {
         const auto dfs_end=now+(end-now)/2;
-        auto candidates=euler_candidates(part,whole,dfs_end);
+        auto candidates=euler_candidates(part,whole,dfs_end,block_index,feedback);
         if (!candidates.empty()) return candidates;
     }
     PlacementFeedback bounded{end,{}};
-    auto primary=solve_single_block(part,&whole,&bounded,false,true,block_index);
+    if (feedback) bounded.cancelled=feedback->cancelled;
+    Placement primary{};
+    try {
+        const bool route_local=config.rows==1 && &part==&whole && feedback && feedback->try_route;
+        if (route_local) bounded.try_route=feedback->try_route;
+        primary=solve_single_block(part,&whole,&bounded,route_local,config.rows>1,block_index,compact_order);
+    } catch (const PoolExhausted& error) {
+        search_log("local solve yielded block=",block_index," rows=",config.rows," reason=",error.what());
+        if (compact_order) *compact_order={};
+        if (config.rows==1) {
+            auto next=Clock::now();
+            auto until=std::min(next+std::chrono::seconds(60),
+                                feedback ? next+(feedback->deadline-next)/4 : Clock::time_point::max());
+            auto paths=euler_candidates(part,whole,until,block_index,feedback);
+            if (&part==&whole && feedback && feedback->try_route) {
+                for (const auto& path:paths) if (feedback->try_route(path)) return {path};
+                return {};
+            }
+            return paths;
+        }
+        return {};
+    } catch (const n7::ContactCheckInconclusive& error) {
+        search_log("local contacts yielded block=",block_index," reason=",error.what());
+        return {};
+    }
     std::vector<Placement> choices{primary};
-    if (feedback && config.global_placer=="sa" && !config.negotiated_routing && part.devices.size()>2 && std::max(p,part.devices.size()-p)<=4) {
+    if (config.rows>1 && feedback && config.global_placer=="sa" && !config.negotiated_routing && part.devices.size()>2 && std::max(p,part.devices.size()-p)<=4) {
         // SA can change an internal diffusion order only if the local archive
         // exposes it. Keep the solver optimum along with distinct Euler faces.
-        auto paths=euler_candidates(part,whole,end);
+        auto paths=euler_candidates(part,whole,end,block_index,feedback);
         const auto nf=n7::stripe(primary.n), pf=n7::stripe(primary.p);
         for (auto& path:paths) {
             if (n7::stripe(path.n)==nf && n7::stripe(path.p)==pf) continue;

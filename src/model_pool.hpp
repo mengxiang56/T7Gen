@@ -2,14 +2,20 @@
 #include "core.hpp"
 #include <z3++.h>
 #include <iostream>
+#include <future>
 #include <stdexcept>
 
 namespace stdgen::placement {
+class PoolExhausted : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 inline void remaining(z3::optimize& opt, const PlacementFeedback* feedback) {
     if (!feedback || feedback->deadline==std::chrono::steady_clock::time_point::max()) return;
     auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(
         feedback->deadline-std::chrono::steady_clock::now()).count();
-    if (ms<=0) throw std::runtime_error("layout search deadline expired");
+    if (ms<=0) throw PoolExhausted("layout search deadline expired");
     z3::params params(opt.ctx());
     params.set("timeout",static_cast<unsigned>(ms));
     opt.set(params);
@@ -24,12 +30,20 @@ Placement solve_pool(z3::optimize& opt,const z3::expr_vector& decisions,
     int last_width=-1,at_width=0;
     for (;;) {
         remaining(opt,feedback);
-        auto status=opt.check();
+        auto check=[&] {
+            if (!feedback || !feedback->cancelled) return opt.check();
+            if (feedback->cancelled()) throw PoolExhausted("placement cancelled");
+            auto pending=std::async(std::launch::async,[&]{return opt.check();});
+            while (pending.wait_for(std::chrono::milliseconds(10))!=std::future_status::ready)
+                if (feedback->cancelled()) opt.ctx().interrupt();
+            return pending.get();
+        };
+        auto status=check();
         if (status!=z3::sat)
-            throw std::runtime_error(status==z3::unsat ? "placement pool exhausted" : "placement solver unknown/timeout");
+            throw PoolExhausted(status==z3::unsat ? "placement pool exhausted" : "placement solver unknown/timeout");
         auto model=opt.get_model();
         auto p=read(model);
-        if (!feedback || feedback->try_route(p)) return p;
+        if (!feedback || !feedback->try_route || feedback->try_route(p)) return p;
         if (on_reject) on_reject(p);
         z3::expr_vector differences(opt.ctx());
         for (auto d:decisions) differences.push_back(d!=model.eval(d,true));

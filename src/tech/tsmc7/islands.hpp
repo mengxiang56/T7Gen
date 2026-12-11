@@ -42,14 +42,15 @@ inline int diffusion_lower_bound(const Cell& cell) {
 // Pair gates with the same net, including repeated gate fingers. Unmatched
 // fingers get an island in their own polarity. A shared OD needs matching
 // source/drain nets in both rows, otherwise reserve two PODE columns.
-inline std::vector<Placement> island_orders(const Cell& cell,bool pair_by_net=false) {
+inline std::vector<Placement> island_orders(const Cell& cell,bool pair_by_net=false,
+                                             Config::Clock::time_point deadline=Config::Clock::time_point::max()) {
     using Pair = std::array<const Fet*,2>;
     std::map<std::string,std::array<std::vector<const Fet*>,2>> gates;
     for (const auto& f:cell.devices) gates[!pair_by_net && local_short(f) ? std::string{} : f.gate][f.pmos].push_back(&f);
     std::mt19937 rng(1);
     std::set<std::vector<int>> seen;
     std::vector<std::pair<std::pair<int,int>,Placement>> candidates;
-    for (int sample=0;sample<1024;++sample) {
+    for (int sample=0;sample<1024 && Config::Clock::now()<deadline;++sample) {
         std::vector<Pair> pairs;
         for (auto& [name,rows]:gates) {
             for (auto& row:rows) std::shuffle(row.begin(),row.end(),rng);

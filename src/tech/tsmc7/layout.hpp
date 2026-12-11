@@ -27,6 +27,15 @@ void draw_od(Writer& g,const std::map<int,std::string>& n,const std::map<int,std
     }
 }
 
+template<class Writer>
+void draw_rail_gate_straps(Writer& g,const Placement& p) {
+    for (const auto* row : {&p.n,&p.p}) {
+        bool high=row==&p.p;
+        for (int gate:RailGateRuns(*row).straps)
+            g.box(84,2,x(gate-1),high ? 374 : 62,x(gate+1),high ? 418 : 106);
+    }
+}
+
 template<class Writer> void routing_owner(Writer&,const std::string&) {}
 
 template<class Writer>
@@ -58,11 +67,7 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
     for (int layer:{23,26}) g.box(layer,0,0,0,w,height/2);
     for (int layer:{24,25}) g.box(layer,0,0,height/2,w,height);
     draw_od(g,n,upper);
-    for (const auto* row : {&p.n,&p.p}) {
-        bool high=row==&p.p;
-        for (int gate:RailGateRuns(*row).straps)
-            g.box(84,2,x(gate-1),high ? 374 : 62,x(gate+1),high ? 418 : 106);
-    }
+    draw_rail_gate_straps(g,p);
     if (p.bridge_source_n>=0) {
         for (bool high:{false,true}) {
             int a=x(high ? p.bridge_source_p : p.bridge_source_n),b=x(p.md_bridge);

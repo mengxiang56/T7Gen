@@ -24,8 +24,9 @@ bool search_channel(const Cell& cell,const Config& cfg,Placement& result,std::ve
     const auto start=Clock::now();
     // Leave time for the existing router if the channel model finds nothing.
     // Once connected, use the remaining budget to try narrower placements.
-    auto end=start+std::chrono::seconds(initial_seconds);
-    const auto refinement_end=start+std::chrono::seconds(refine_seconds);
+    const auto first=cfg.seconds ? start+(cfg.deadline-start)/2 : cfg.deadline;
+    auto end=std::min(first,start+std::chrono::seconds(initial_seconds));
+    const auto refinement_end=std::min(cfg.deadline,start+std::chrono::seconds(refine_seconds));
     const auto bases=dual_trails(cell);
     if (bases.empty()) return false;
     int best=std::numeric_limits<int>::max();

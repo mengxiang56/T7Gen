@@ -1,9 +1,11 @@
 #include "search_log.hpp"
 #include "model_pool.hpp"
 #include "tech/tsmc7/block_order.hpp"
+#include "tech/tsmc7/islands.hpp"
 #include "tech/tsmc7/paired_rows.hpp"
 #include "placement/placement_internal.hpp"
 #include "placement/single_block.hpp"
+#include "placement/producer_schedule.hpp"
 #include "placement/h240_blocks.hpp"
 #include "placement/sa_global.hpp"
 #include "placement/row_trails.hpp"
@@ -62,55 +64,22 @@ std::vector<std::vector<size_t>> single_row_components(const Cell& cell) {
 }
 
 // Place one electrical block in local coordinates, retaining its index for feedback.
-std::vector<Placement> partial_placement(const Cell& cell, const std::vector<size_t>& group,const Config& config,const PlacementFeedback* feedback,size_t index) {
+std::vector<Placement> partial_placement(const Cell& cell, const std::vector<size_t>& group,const Config& config,const PlacementFeedback* feedback,size_t index,Placement* compact_order) {
     Cell part{cell.name, cell.pins, {}};
     for (auto i : group) {
         const auto& fet = cell.devices[i];
         part.devices.push_back(fet);
     }
-    return placement::local_candidates(part,cell,config,feedback,index);
+    return placement::local_candidates(part,cell,config,feedback,index,compact_order);
 }
 
 using BlockOrder=std::vector<std::vector<size_t>>;
-struct LayoutCohort {
-    std::vector<std::vector<Placement>> assignments;
-    std::vector<Placement> trails;
-    std::optional<Placement> accepted;
-    bool first_wave=true;
-
-    bool flush(const PlacementFeedback& feedback) {
-        if (first_wave && !trails.empty()) {
-            first_wave=false;
-            int width=std::numeric_limits<int>::max();
-            for (const auto& group:assignments) for (const auto& p:group)
-                width=std::min(width,p.width);
-            // In the first width cohort, interleave at most three ranked
-            // device-level seeds with competitive whole-block packings.
-            size_t count=0;
-            while (count<trails.size() && count<3 && trails[count].width<=width) ++count;
-            if (count) {
-                auto end=trails.begin()+count;
-                assignments.emplace_back(std::make_move_iterator(trails.begin()),std::make_move_iterator(end));
-                trails.erase(trails.begin(),end);
-            }
-        }
-        accepted=placement::route_width_cohort(assignments,feedback);
-        return accepted.has_value();
-    }
-
-    std::optional<Placement> try_remaining_trails(const PlacementFeedback& feedback) {
-        if (trails.empty()) return {};
-        std::vector<std::vector<Placement>> remaining;
-        remaining.push_back(std::move(trails));
-        return placement::route_width_cohort(remaining,feedback);
-    }
-};
-
 struct OrderSearch {
     // Patterns stored in the canonical horizontal orientation for this row assignment.
     std::map<BlockOrder,std::vector<std::vector<bool>>> flips;
     std::set<placement::PackingKey> submitted;
     std::set<placement::PackingKey> compact_submitted;
+    unsigned visits=0;
     bool exhausted=false;
 };
 
@@ -359,12 +328,12 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
                 if (cancelled(feedback)) return;
                 auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(
                     feedback->deadline-std::chrono::steady_clock::now()).count();
-                if (ms<=0) throw std::runtime_error("row-assignment search deadline expired");
+                if (ms<=0) return;
                 if (feedback->deadline!=std::chrono::steady_clock::time_point::max())
                     feasible.set("timeout",static_cast<unsigned>(ms));
                 auto status=feasible.check();
                 if (status==z3::unsat) {exhausted=true;break;}
-                if (status!=z3::sat) throw std::runtime_error("row-assignment solver unknown/timeout");
+                if (status!=z3::sat) throw placement::PoolExhausted("row-assignment solver unknown/timeout");
                 auto model=feasible.get_model();
                 std::vector<int> assignment;
                 std::array<std::vector<int>,2> members;
@@ -550,7 +519,7 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
                            int nrows,const PlacementFeedback* feedback,const Config& config,
                            unsigned order_limit,OrderSearch& search) {
     if (cancelled(feedback)) return std::nullopt;
-    if (!feedback && config.rows==1 && !config.fixed_width_nm) {
+    if ((!feedback || !feedback->try_route) && config.rows==1 && !config.fixed_width_nm) {
         auto clustered=blocks;
         // Keep each subset DP bounded for large single-row fused netlists.
         while (clustered.size()>14) {
@@ -738,12 +707,8 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
 
 }
 
-Placement place(const Cell& cell, const Config& config,const PlacementFeedback* feedback,std::vector<Placement>* single_row_orders) {
-    if (config.rows < 1) throw std::runtime_error("NUM_ROWS must be positive");
-    if (cell.devices.empty()) throw std::runtime_error("cell has no active MOS devices");
-    Z3_global_param_set("opt.enable_sat","true");
-    Z3_global_param_set("timeout",feedback && config.seconds==0 ? "0" : "5000000");
-    Z3_global_param_set("model","true");
+static std::optional<Placement> rigid_orders(const Cell& cell,const Config& config,const PlacementFeedback* feedback,
+                                            std::vector<Placement>* single_row_orders,const placement::Publish& publish) {
     const bool multi_h240=config.rows>1;
     auto groups = multi_h240 ? placement::components_for_h240(cell,config.rows) : single_row_components(cell);
     std::cout << "Partitioning------ \n";
@@ -753,38 +718,37 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     }
     std::cout << "disperseTransistors to " << groups.size() << std::endl;
     if (feedback) search_log("whole_block_eligible_rows=",std::min(groups.size(),size_t(config.rows))," requested_rows=",config.rows);
-    LayoutCohort cohort;
-    if (feedback && multi_h240 && config.global_placer=="sa") {
-        cohort.trails=placement::row_trail_candidates(cell,config,feedback);
-        if (!cohort.trails.empty())
-            search_log("row-trails candidates=",cohort.trails.size()," best_cpp=",n7::width(cohort.trails.front())/n7::pitch);
-    }
-    if (feedback && groups.size()<size_t(config.rows)) {
-        if (auto accepted=cohort.try_remaining_trails(*feedback)) return *accepted;
-        throw std::runtime_error("no accepted placement for "+std::to_string(config.rows)+
-                                 " occupied rows with "+std::to_string(groups.size())+" whole blocks");
+    if (groups.size()<size_t(config.rows)) return {};
+    std::vector<std::vector<Placement>> candidates;
+    // The one-row subset DP ranks device orders before its router opens
+    // PODE breaks on the assembled order. Preserve those compact coordinates
+    // separately from physically admitted rigid profiles.
+    std::vector<Placement> order_hints;
+    const bool order_only=!multi_h240 && !config.fixed_width_nm && (!feedback || !feedback->try_route);
+    for (const auto& group : groups) {
+        if (cancelled(feedback)) return {};
+        Placement* hint=order_only ? &order_hints.emplace_back() : nullptr;
+        const size_t block=candidates.size();
+        if (feedback) search_log("local block ",block," devices=",group.size());
+        if (!multi_h240 && groups.size()==1)
+            candidates.push_back(placement::local_candidates(cell,cell,config,feedback,block,hint));
+        else candidates.push_back(partial_placement(cell,group,config,feedback,block,hint));
+        if (candidates.back().empty()) {
+            search_log("rigid branch exhausted block=",block," candidates=0");
+            return {};
+        }
+        if (hint && !hint->width) *hint=candidates.back().front();
+        search_log("local result block=",block," candidates=",candidates.back().size(),
+                   " width_columns=",candidates.back().front().width);
     }
     if (!multi_h240 && groups.size()==1) {
-        auto primary=placement::solve_single_block(cell,nullptr,feedback,true);
+        auto primary=std::move(candidates.front().front());
         if (single_row_orders && !config.fixed_width_nm &&
             primary.width>2*int(std::max(primary.n.size(),primary.p.size()))) {
             auto trails=placement::row_trail_candidates(cell,config,feedback);
             for (auto& p:trails) if (p.width<primary.width) single_row_orders->push_back(std::move(p));
         }
         return primary;
-    }
-    std::vector<std::vector<Placement>> candidates;
-    for (const auto& group : groups) {
-        if (feedback) search_log("local block ",candidates.size()," devices=",group.size());
-        try {
-            candidates.push_back(partial_placement(cell,group,config,feedback,candidates.size()));
-        } catch (const std::runtime_error&) {
-            // Failure to solve a whole block need not exclude its split trails.
-            if (feedback) if (auto accepted=cohort.try_remaining_trails(*feedback)) return *accepted;
-            throw;
-        }
-        if (multi_h240) search_log("local result block=",candidates.size()-1," candidates=",candidates.back().size(),
-                                   " width_columns=",candidates.back().front().width);
     }
     // A shorter split-gate block can require two contacts at a gate site.
     // Compare the shared-gate optimum with shorter Euler paths only when
@@ -812,6 +776,7 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
     std::vector<Placement> blocks;
     for (const auto& shapes:config.fixed_width_nm && distinct ? compact : candidates)
         blocks.push_back(shapes.front());
+    if (order_only) blocks=std::move(order_hints);
     const int usable = std::min(static_cast<int>(blocks.size()), config.rows);
     std::optional<Placement> result;
     if (feedback && config.sat_fallback && config.rows==2 && usable==2 && config.fixed_width_nm) {
@@ -824,29 +789,72 @@ Placement place(const Cell& cell, const Config& config,const PlacementFeedback* 
         if (!cancelled(feedback) && !seeds.empty() && feedback->finish_seed_batch)
             if (auto accepted=feedback->finish_seed_batch()) return *accepted;
     }
-    assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search,bool end_of_round) {
+    assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search,bool) {
         if (cancelled(feedback)) return true;
         search_log("RowAssignmentCluster : ",cell.name," : ",usable);
         for (size_t i=0;i<rows.size();++i) search_log("cluster_",i," : ",rows[i]);
         if (feedback && usable>1 && config.global_placer=="sa") {
             const unsigned orders=distinct ? quota/2 : quota;
-            cohort.assignments.push_back(placement::sa_layouts(cell,candidates,rows,config,*feedback,orders,search.submitted,distinct && orders==1));
-            if (distinct)
-                cohort.assignments.push_back(placement::sa_layouts(cell,compact,rows,config,*feedback,shape_rich ? std::max(2u,orders) : orders,search.compact_submitted));
-            // Bound placement lookahead and the amount of narrow work ahead of
-            // a wider routable candidate. Fixed-width assignments need no lookahead.
-            if (cohort.assignments.size()>=4 || end_of_round || config.fixed_width_nm)
-                return cohort.flush(*feedback);
+            const auto visit=search.visits++;
+            auto submit=[&](std::vector<Placement> batch) {
+                if (publish) publish(std::move(batch));
+                else {
+                    std::vector<std::vector<Placement>> ready;
+                    ready.push_back(std::move(batch));
+                    result=placement::route_width_cohort(ready,*feedback);
+                }
+            };
+            submit(placement::sa_layouts(cell,candidates,rows,config,*feedback,orders,search.submitted,
+                                         distinct && orders==1,visit));
+            if (distinct && !result && !cancelled(feedback))
+                submit(placement::sa_layouts(cell,compact,rows,config,*feedback,shape_rich ? std::max(2u,orders) : orders,
+                                             search.compact_submitted,false,visit));
         } else result=global_placement(cell,blocks,rows,usable,feedback,config,quota,search);
         return result.has_value();
     });
-    if (!cohort.accepted && !cohort.assignments.empty()) cohort.flush(*feedback);
-    if (cohort.accepted) return std::move(*cohort.accepted);
-    if (!result && feedback)
-        if (auto accepted=cohort.try_remaining_trails(*feedback)) return *accepted;
-    if (!result) throw std::runtime_error("all eligible row assignments and bounded block orders exhausted");
-    if (single_row_orders && !multi_h240 && !config.fixed_width_nm && groups.size()>1)
-        *single_row_orders=placement::single_row_portfolio(cell,*result,blocks);
-    return std::move(*result);
+    if (result && single_row_orders && !multi_h240 && !config.fixed_width_nm && groups.size()>1)
+        *single_row_orders=placement::single_row_portfolio(cell,*result,blocks,feedback);
+    return result;
+}
+
+Placement place(const Cell& cell,const Config& config,const PlacementFeedback* feedback,std::vector<Placement>* single_row_orders) {
+    if (config.rows<1 || cell.devices.empty()) throw std::runtime_error("placement requires devices and positive rows");
+    Z3_global_param_set("opt.enable_sat","true");
+    Z3_global_param_set("timeout",config.seconds ? "5000000" : "0");
+    Z3_global_param_set("model","true");
+
+    auto trails=[&](const PlacementFeedback& budget,const placement::Publish& publish) {
+        auto ready=placement::row_trail_candidates(cell,config,&budget);
+        if (!ready.empty()) search_log("row-trails candidates=",ready.size()," best_cpp=",n7::width(ready.front())/n7::pitch);
+        publish(std::move(ready));
+    };
+    if (config.rows>1 && feedback && config.global_placer=="sa") {
+        auto rigid=[&](const PlacementFeedback& budget,const placement::Publish& publish) {
+            auto local=budget;
+            local.try_route=[&](const Placement& p){publish({p});return false;};
+            try {
+                rigid_orders(cell,config,&local,nullptr,publish);
+            } catch (const placement::PoolExhausted& e) {
+                search_log("rigid branch exhausted ",e.what());
+            }
+        };
+        if (auto found=placement::service_producers(*feedback,{trails,rigid})) return *found;
+    } else {
+        PlacementFeedback budget{config.deadline,{}};
+        if (!feedback && config.rows==1) feedback=&budget;
+        if (auto p=rigid_orders(cell,config,feedback,single_row_orders,{})) return *p;
+        if (config.rows==1) {
+            auto orders=placement::row_trail_candidates(cell,config,feedback);
+            if (orders.empty()) orders=n7::island_orders(cell,true,feedback->deadline);
+            if (feedback->try_route) {
+                for (const auto& p:orders) if (feedback->try_route(p)) return p;
+            } else if (!orders.empty()) {
+                auto primary=orders.front();
+                if (single_row_orders) *single_row_orders=std::move(orders);
+                return primary;
+            }
+        }
+    }
+    throw std::runtime_error("all eligible placement producers exhausted");
 }
 }

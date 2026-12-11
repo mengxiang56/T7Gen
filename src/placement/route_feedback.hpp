@@ -18,6 +18,7 @@ struct ConflictSite {
 struct RouteConflict {
     size_t missing=0;
     std::vector<ConflictSite> sites;
+    size_t inherited=0;
 };
 
 // Propose same-width device arrangements around the observed conflict.

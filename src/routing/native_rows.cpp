@@ -114,6 +114,7 @@ std::vector<n7::DiffusionGroup> n7::block_contacts(const Cell& cell,const Placem
 }
 
 struct n7::RowRouteInputs {
+    int rows=0,width=0;
     size_t md_bridges=0;
     RowGeometry devices;
     std::vector<Job> jobs;
@@ -122,6 +123,17 @@ struct n7::RowRouteInputs {
 
 // Count remaining branches after FEOL sharing, with a scarcity surcharge
 // for each required group. Twelve gives exact weights for 1-4 access sites.
+std::optional<int> n7::compulsory_cut_failure(const RowRouteInputs& prepared,std::string& evidence) {
+    std::vector<CutSite> witness;
+    auto row=compulsory_cut_conflict(prepared.jobs,prepared.rows,prepared.width,witness);
+    if (row) {
+        std::ostringstream sites;
+        for (auto site:witness) sites<<" (track="<<site.track<<",col="<<site.col<<",owner="<<site.owner<<")";
+        evidence=sites.str();
+    }
+    return row;
+}
+
 int n7::contact_demand(const RowRouteInputs& prepared) {
     int demand=0;
     for (const auto& job:prepared.jobs) {
@@ -215,6 +227,8 @@ static bool mandatory_double_mp(const n7::CpoEndpoint& end,const std::vector<Job
 std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell,const Placement& p,const Config& cfg,bool& cpo_rejected) {
     cpo_rejected=false;
     auto inputs=std::make_shared<RowRouteInputs>();
+    inputs->rows=cfg.rows;
+    inputs->width=width(p);
     Cell local=cell;
     std::set<std::string> pins(cell.pins.begin(),cell.pins.end());
     std::map<std::string,std::vector<Access>> all;

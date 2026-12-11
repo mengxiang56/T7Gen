@@ -57,7 +57,7 @@ stdgen::Config load_config(const char* path) {
         throw std::runtime_error("H240 requires CPP=57 and LG=8");
     const int limit=c.max_generation_seconds;
     const auto seconds=field(root,"para","H240_SECONDS",nlohmann::json(c.max_generation_seconds));
-    const int minimum=c.rows>1 ? 0 : 1;
+    constexpr int minimum=0;
     if (!seconds.is_number_integer() || seconds<minimum || seconds>limit)
         throw std::runtime_error("H240_SECONDS outside "+std::to_string(minimum)+".."+std::to_string(limit));
     c.seconds=seconds.get<int>();
@@ -161,7 +161,9 @@ int main(int argc, char** argv) {
             (void)!write(STDERR_FILENO,message,sizeof(message)-1);
             _exit(124);
         });
-        alarm(cfg.seconds);
+        cfg.start_budget();
+        // Allow cooperative search to unwind and publish its verified result.
+        alarm(cfg.seconds ? cfg.seconds+1 : 0);
         std::cout << cfg.cdl.string() << "\noutput at " << cfg.output.string() << '\n';
         auto cells = stdgen::read_cdl(cfg.cdl);
         if (index >= cells.size())
@@ -195,7 +197,12 @@ int main(int argc, char** argv) {
                 if (!compact) continue;
                 layout=std::move(*compact);
                 std::cout<<"H240 paired diffusion: "<<stdgen::n7::width(layout)/2<<" nm\n";
-                routes=stdgen::route_h240(cell,layout,cfg,alternatives,true);
+                auto probe=cfg;
+                if (cfg.seconds) {
+                    const auto now=stdgen::Config::Clock::now();
+                    probe.deadline=now+(cfg.deadline-now)/4;
+                }
+                routes=stdgen::route_h240(cell,layout,probe,alternatives,true);
                 routed=!routes.empty();
                 if (routed) break;
             }
@@ -206,7 +213,8 @@ int main(int argc, char** argv) {
             if (routed && alternatives) alternatives->push_back({layout,routes,int(stdgen::n7::TopMetal(routes,stdgen::n7::width(layout)).bars.size())});
         }
         std::vector<stdgen::Placement> block_orders;
-        if (!routed) layout=stdgen::place(cell,cfg,nullptr,alternatives ? nullptr : &block_orders);
+        stdgen::PlacementFeedback budget{cfg.deadline,{}};
+        if (!routed) layout=stdgen::place(cell,cfg,&budget,alternatives ? nullptr : &block_orders);
         const auto x_extent = (layout.width / 2LL + 2) * cpp_nm + 128;
         if (x_extent > nm_limit)
             throw std::runtime_error("cell width exceeds 32-bit GDS database coordinates");

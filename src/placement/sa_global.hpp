@@ -23,7 +23,7 @@ std::vector<PackedCandidate> sa_candidates(const Cell&, const BlockAlternatives&
 std::vector<Placement> diffusion_phases(const Placement& packed,unsigned seed,unsigned count);
 std::vector<Placement> sa_layouts(const Cell&, const BlockAlternatives&,
         const std::vector<int>& rows, const Config&, const PlacementFeedback&,
-        unsigned order_limit, std::set<PackingKey>& submitted,bool fanout_first=false);
+        unsigned order_limit, std::set<PackingKey>& submitted,bool fanout_first=false,unsigned visit=0);
 
 std::optional<Placement> route_width_cohort(std::vector<std::vector<Placement>>& assignments,
                                             const PlacementFeedback& feedback);

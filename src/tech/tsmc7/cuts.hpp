@@ -92,7 +92,7 @@ inline bool cut_support(const RowCutVariable& a,RowCutChoice x1,const RowCutVari
 // Solve a partially occupied row with the same finite domains used for
 // streaming. Each failed branch returns the operands of its contradiction.
 inline bool realize_cut_row(const CutRow& row,int width,CutPlan* plan,std::vector<CutSite>* witness,
-                            bool include_flanks=false) {
+                            bool include_flanks=false,bool compulsory_only=false) {
     if (plan) *plan={};
     if (witness) witness->clear();
     std::vector<RowCutVariable> vars;
@@ -113,7 +113,12 @@ inline bool realize_cut_row(const CutRow& row,int width,CutPlan* plan,std::vecto
         for (int c=a+pitch/2;c<b;c+=pitch/2) {
             if (!native_cut_position(c,t,width)) continue;
             if (std::min(c,width-c)>=cm0_mask_pitch) choices.push_back({c});
-            if (m0_mask(t)==256 && cut_can_extend(row,t,c)) choices.push_back({c,true});
+            // Future owners may split a like-owner bracket. During preflight
+            // only a compulsory pad at the extension itself blocks it.
+            auto other=row.find(t==2 ? 6 : 2);
+            bool extend=compulsory_only ? other==row.end() || !other->second.count((c-pitch)/(pitch/2))
+                                        : cut_can_extend(row,t,c);
+            if (m0_mask(t)==256 && extend) choices.push_back({c,true});
         }
         std::stable_sort(choices.begin(),choices.end(),[&](auto l,auto r){
             return std::make_pair(l.extended,std::abs(2*l.center-a-b)) <

@@ -106,7 +106,7 @@ public:
     const std::atomic<bool>* cancel = nullptr;
     bool expired() const {
         return (cancel && cancel->load(std::memory_order_relaxed)) ||
-               (physical_rows && std::chrono::steady_clock::now() >= deadline);
+               (deadline!=std::chrono::steady_clock::time_point::max() && std::chrono::steady_clock::now() >= deadline);
     }
     // Grid geometry is immutable during a population search. Cache each
     // node independently so workers reading unrelated halos never serialize.
@@ -230,6 +230,8 @@ void price_access_group(const Tracks&,const Access&,std::vector<int>& costs);
 void add_corridor_prices(const Tracks::Bits& keepout,std::vector<int>& prices);
 int level(Node n);
 int distance(Node a,Node b);
+std::map<Node,size_t> compulsory_anchors(const std::vector<Job>&);
+std::optional<int> compulsory_cut_conflict(const std::vector<Job>&,int rows,int width,std::vector<n7::CutSite>&);
 void record_cut_node(CutRows& rows,Node n,int owner);
 void record_cut_route(CutRows& rows,const NetRoute& net,int owner);
 CutWitness row_witness(const n7::CutRow& row,int r,int width);
@@ -248,7 +250,8 @@ std::vector<NetRoute> run_population(Tracks grid, std::vector<Job> jobs, unsigne
                                      bool probe, bool* exhausted=nullptr, n7::RouteEffort effort=n7::RouteEffort::Screen,
                                      placement::RouteConflict* conflict=nullptr,const std::vector<NetRoute>* prior=nullptr);
 std::vector<NetRoute> search_routes(const Cell& cell, const Placement& placement, bool probe,
-                                     unsigned variant=0, const std::vector<Job>* assigned=nullptr);
+                                     unsigned variant=0, const std::vector<Job>* assigned=nullptr,
+                                     Config::Clock::time_point deadline=Config::Clock::time_point::max());
 
 n7::SatGrid sat_grid(Tracks& grid, const std::vector<Job>& jobs, const Placement& p);
 n7::SatRoute repair_window(Tracks grid,const std::vector<Job>& jobs,const Placement& p,

@@ -20,6 +20,11 @@ struct Config {
     int max_metal_layer = 2;
     static constexpr int max_generation_seconds = 3600;
     int seconds = max_generation_seconds;
+    using Clock=std::chrono::steady_clock;
+    Clock::time_point deadline=Clock::time_point::max();
+    void start_budget() {
+        deadline=seconds ? Clock::now()+std::chrono::seconds(seconds) : Clock::time_point::max();
+    }
     bool library_neighbors = false;
     int fixed_width_nm = 0;
     bool static_m0_protection = true;
@@ -108,6 +113,10 @@ struct PlacementFeedback {
     std::function<std::optional<Placement>()> finish_seed_batch{};
     std::function<std::optional<Placement>(const std::vector<Placement>&)> try_route_batch{};
     std::function<bool()> cancelled{};
+    size_t batch_workers=1;
+    // A publishing router can retain its incumbent while a competing
+    // producer receives one narrower wave. Measured in half-CPP columns.
+    std::optional<int> refinement_floor{};
     std::vector<placement::RepairCandidate> repair_candidates(const Cell&,const Config&,const Placement&,
             const placement::RouteConflict&,const std::vector<NetRoute>&,std::chrono::steady_clock::time_point) const;
 };

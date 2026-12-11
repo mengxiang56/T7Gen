@@ -19,7 +19,7 @@ const Finger gap{-1,0,0,0,false,false};
 // One vacancy between active gates cannot hold the two boundary PODEs.
 // Enumerate each polarity separately so an unpaired finger can use a gap in
 // the opposite diffusion, including at the two edges.
-std::vector<Trail> trails(const std::vector<Finger>& devices,int slots) {
+std::vector<Trail> trails(const std::vector<Finger>& devices,int slots,Config::Clock::time_point deadline) {
     std::vector<Trail> result;
     if (int(devices.size())>slots) return result;
     std::vector<bool> used(devices.size());
@@ -27,7 +27,7 @@ std::vector<Trail> trails(const std::vector<Finger>& devices,int slots) {
     int nodes=0;
     std::mt19937 rng(1);
     auto walk=[&](auto&& self,int remaining,int last,int tail)->void {
-        if (++nodes>160000 || result.size()>=2048) return;
+        if (Config::Clock::now()>=deadline || ++nodes>160000 || result.size()>=2048) return;
         int x=trail.size();
         if (x==slots) {
             result.push_back(trail);
@@ -62,6 +62,39 @@ std::vector<Trail> trails(const std::vector<Finger>& devices,int slots) {
     return result;
 }
 
+std::vector<Placement> single_row_orders(const Cell& cell,int sites,Config::Clock::time_point deadline) {
+    std::array<std::vector<Finger>,2> bands;
+    std::array<std::vector<const Fet*>,2> devices;
+    std::map<std::string,int> ids;
+    auto id=[&](const std::string& name){return ids.emplace(name,ids.size()+1).first->second;};
+    for (const auto& f:cell.devices) {
+        auto& band=bands[f.pmos];
+        band.push_back({int(band.size()),id(f.drain),id(f.gate),id(f.source),false,n7::local_short(f)});
+        devices[f.pmos].push_back(&f);
+    }
+    int slots=sites-2;
+    auto lower=trails(bands[0],slots,deadline),upper=trails(bands[1],slots,deadline);
+    std::vector<Placement> result;
+    for (const auto& n:lower) for (const auto& p:upper) {
+        if (Config::Clock::now()>=deadline) return result;
+        bool fits=true;
+        for (int x=0;x<slots && fits;++x)
+            fits=!n[x].gate || !p[x].gate || n[x].gate==p[x].gate || n[x].strapped || p[x].strapped;
+        if (!fits) continue;
+        Placement candidate{{},{},2*slots};
+        for (int r:{0,1}) for (int x=0;x<slots;++x) {
+            const auto& f=(r ? p : n)[x];
+            if (f.index>=0) (r ? candidate.p : candidate.n).push_back({*devices[r][f.index],2*x,f.flipped});
+        }
+        if (!n7::long_od_gaps(candidate) && n7::supply_gates_connected(candidate))
+            result.push_back(std::move(candidate));
+        if (result.size()==512) return result;
+    }
+    return result;
+}
+
+}
+
 // One vacant gate leaves two OD polygons overlapping on the same PODE.
 // Open a 49 nm diffusion break, preserving both rails' column ordering.
 // If the cut also splits shared diffusion in the other band, that band
@@ -85,47 +118,16 @@ void separate_pode_ends(Placement& p) {
     }
 }
 
-std::vector<Placement> single_row_orders(const Cell& cell,int sites) {
-    std::array<std::vector<Finger>,2> bands;
-    std::array<std::vector<const Fet*>,2> devices;
-    std::map<std::string,int> ids;
-    auto id=[&](const std::string& name){return ids.emplace(name,ids.size()+1).first->second;};
-    for (const auto& f:cell.devices) {
-        auto& band=bands[f.pmos];
-        band.push_back({int(band.size()),id(f.drain),id(f.gate),id(f.source),false,n7::local_short(f)});
-        devices[f.pmos].push_back(&f);
-    }
-    int slots=sites-2;
-    auto lower=trails(bands[0],slots),upper=trails(bands[1],slots);
-    std::vector<Placement> result;
-    for (const auto& n:lower) for (const auto& p:upper) {
-        bool fits=true;
-        for (int x=0;x<slots && fits;++x)
-            fits=!n[x].gate || !p[x].gate || n[x].gate==p[x].gate || n[x].strapped || p[x].strapped;
-        if (!fits) continue;
-        Placement candidate{{},{},2*slots};
-        for (int r:{0,1}) for (int x=0;x<slots;++x) {
-            const auto& f=(r ? p : n)[x];
-            if (f.index>=0) (r ? candidate.p : candidate.n).push_back({*devices[r][f.index],2*x,f.flipped});
-        }
-        if (!n7::long_od_gaps(candidate) && n7::supply_gates_connected(candidate))
-            result.push_back(std::move(candidate));
-        if (result.size()==512) return result;
-    }
-    return result;
-}
-
-}
-
-std::vector<Placement> single_row_portfolio(const Cell& cell,const Placement& packed,const std::vector<Placement>& blocks) {
+std::vector<Placement> single_row_portfolio(const Cell& cell,const Placement& packed,const std::vector<Placement>& blocks,const PlacementFeedback* feedback) {
     std::vector<Placement> bases{packed};
-    auto islands=n7::island_orders(cell,true);
+    auto deadline=feedback ? feedback->deadline : Config::Clock::time_point::max();
+    auto islands=n7::island_orders(cell,true,deadline);
     bases.insert(bases.end(),std::make_move_iterator(islands.begin()),std::make_move_iterator(islands.end()));
     const int lower=n7::diffusion_lower_bound(cell)/n7::pitch;
     // For small logic cores, also align independently broken diffusion trails.
     if (std::max(packed.n.size(),packed.p.size())<=12) {
         for (int w=lower;w<=lower+3;++w) {
-            auto trails=single_row_orders(cell,w);
+            auto trails=single_row_orders(cell,w,deadline);
             bases.insert(bases.end(),std::make_move_iterator(trails.begin()),std::make_move_iterator(trails.end()));
         }
     }
@@ -143,7 +145,7 @@ std::vector<Placement> single_row_portfolio(const Cell& cell,const Placement& pa
     std::mt19937 rng(1);
     // Bound retained finger records for large fused cells.
     int samples=std::min<size_t>(1024,20000/cell.devices.size()+1);
-    for (int sample=0;sample<samples;++sample) {
+    for (int sample=0;sample<samples && Config::Clock::now()<deadline;++sample) {
         std::shuffle(order.begin(),order.end(),rng);
         Placement placed{};
         Ends tail;
@@ -163,7 +165,7 @@ std::vector<Placement> single_row_portfolio(const Cell& cell,const Placement& pa
     // Split a shared diffusion to open two PODE sites, or grow an existing
     // break by one site. Rescore the resulting contact groups after splitting.
     const size_t seeds=bases.size();
-    for (int i=0;i<2*samples;++i) {
+    for (int i=0;i<2*samples && Config::Clock::now()<deadline;++i) {
         auto p=bases[rng()%seeds];
         for (unsigned n=1+rng()%3;n;--n) {
             int cut=2*(rng()%(p.width/2+1));
@@ -181,7 +183,7 @@ std::vector<Placement> single_row_portfolio(const Cell& cell,const Placement& pa
     }
     Config config;
     config.rows=1;
-    auto trails=row_trail_candidates(cell,config,nullptr);
+    auto trails=row_trail_candidates(cell,config,feedback);
     bases.insert(bases.end(),std::make_move_iterator(trails.begin()),std::make_move_iterator(trails.end()));
     for (auto& p:bases) separate_pode_ends(p);
     return bases;
