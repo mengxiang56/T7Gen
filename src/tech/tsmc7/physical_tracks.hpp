@@ -152,7 +152,7 @@ inline Placement row_view(const Placement& p,int r) {
     }
     out.plan_contacts=p.plan_contacts;
     out.gate_strap_access=p.plan_contacts;
-    if (p.plan_contacts && p.signal_bridge_row==r && p.fixed_cpo.empty()) select_signal_bridge(out);
+    if (p.plan_contacts && p.signal_bridge_row==r && p.fixed_cpo.empty()) select_signal_bridge(out,p.md_bridge);
     return out;
 }
 // Project only the M0 ownership and transistor landings. All metal above

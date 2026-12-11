@@ -1,3 +1,5 @@
+#include "placement/route_feedback.hpp"
+#include "routing/detail.hpp"
 #include "placement/euler_block.hpp"
 #include "placement/row_assignment.hpp"
 #include "placement/row_trails.hpp"
@@ -59,6 +61,61 @@ void rail_loads() {
 }
 Fet fet(int i,std::string drain,std::string gate,std::string source,bool p=false) {
     return {"M"+std::to_string(i),drain,gate,source,p ? "VPP" : "VBB",p,2};
+}
+// An occupied contact on the left diffusion of an isolated device forces
+// a local S/D flip. Keep the opposite band and the second terminal fixed.
+void route_feedback_loop() {
+    using namespace routing_detail;
+    auto check=[](const std::string& open,const std::string& other) {
+        Placement p{{{fet(0,open,"gate",other),2,false}},{{fet(1,"x","y","z",true),2,false}},6};
+        auto route=[&](const Placement& layout,placement::RouteConflict& conflict) {
+            const auto& d=layout.n.front();
+            int col=d.x+(d.flipped?2:0);
+            Job job{open,{{{col,4,0}},{{6,4,0}}},false,{}};
+            make_spanning_tree(job);
+            Tracks grid(8,2);
+            Tracks::mark(grid.blocked,grid.index({2,4,0}));
+            return run_population(std::move(grid),{job},1,true,nullptr,n7::RouteEffort::Explore,&conflict);
+        };
+        placement::RouteConflict conflict;
+        auto failed=route(p,conflict);
+        require(failed.size()==1 && !failed.front().connected && conflict.missing==1,"missing native witness");
+        require(conflict.sites.size()==2 && conflict.sites[0].sealed && !conflict.sites[1].sealed &&
+                conflict.sites[0].col==2 && conflict.sites[0].net==open,"incorrect contact witness");
+        auto repairs=placement::repair_placements(p,conflict,1);
+        require(repairs.size()==1 && repairs[0].width==p.width && !p.n[0].flipped &&
+                repairs[0].p[0].x==2 && !repairs[0].p[0].flipped,"repair changed its parent or unaffected band");
+        placement::RouteConflict clean;
+        require(route(repairs[0],clean).front().connected && !clean.missing && clean.sites.empty() &&
+                placement::repair_placements(repairs[0],clean,2).empty(),"repair did not close and stop");
+        return std::make_pair(repairs[0].n[0].x,repairs[0].n[0].flipped);
+    };
+    require(check("alpha","omega")==check("zzz","aaa"),"repair depends on net spelling");
+}
+void contact_feedback_candidates() {
+    Config cfg=h240();
+    cfg.negotiated_routing=false;
+    Placement p{{},{},12};
+    Cell cell{"fixture",{"g"},{}};
+    for (int r:{0,1}) for (bool high:{false,true}) for (int col=0;col<12;col+=2) {
+        std::string rail=high ? "VDD" : "VSS";
+        auto shared="junction"+std::to_string(col/4);
+        auto d=fet(int(cell.devices.size()),col%4 ? shared : rail,"g",col%4 ? rail : shared,high);
+        (high ? p.p:p.n).push_back({d,col,false,r});
+        cell.devices.push_back(std::move(d));
+    }
+    PlacementFeedback feedback{std::chrono::steady_clock::time_point::max(),{}};
+    placement::RouteConflict witness{1,{{"junction1",0,6,n7::global_track(1,4),1,true,{"g"}}}};
+    auto candidates=feedback.repair_candidates(cell,cfg,p,witness,{},feedback.deadline);
+    require(std::any_of(candidates.begin(),candidates.end(),[&](const auto& c){
+        auto row=n7::row_view(c.placement,1);
+        return c.placement.width==p.width && row.md_bridge==6 &&
+               row.bridge_source_n==6 && row.bridge_source_p==6;
+    }),"closed loop did not propose the implicated interior MD aperture");
+    require(!p.plan_contacts && p.md_bridge<0,"repair mutated the incumbent");
+    require(feedback.repair_candidates(cell,cfg,p,{}, {},feedback.deadline).empty(),"repaired a completed layout");
+    cfg.fixed_devices="locked";
+    require(feedback.repair_candidates(cell,cfg,p,witness,{},feedback.deadline).empty(),"moved a locked placement");
 }
 void partitions() {
     Cell c{"roles",{},{fet(0,"X","A","VSS"),fet(1,"VSS","A","X"),fet(2,"X","B","VDD",true),
@@ -750,6 +807,19 @@ void mutable_trails() {
     require(rejoined && distinct.size()>1,"no alternative cross-stage trail joins");
     PlacementFeedback accept{std::chrono::steady_clock::now()+std::chrono::seconds(5),
                              [](const Placement&){return true;}};
+    // Pass an observed gate landing on an actual device-level candidate back
+    // through the same physical screening interface used by block placements.
+    bool repaired_trail=false;
+    for (const auto& p:pool) {
+        const auto& d=p.n.front();
+        placement::RouteConflict conflict{1,{{d.fet.gate,0,d.x+1,n7::global_track(d.row,4),1,true,{}}}};
+        auto changes=accept.repair_candidates(cell,cfg,p,conflict,{},accept.deadline);
+        repaired_trail=std::any_of(changes.begin(),changes.end(),[&](const auto& change) {
+            return change.inputs && change.placement.from_row_trails && change.placement.width==p.width;
+        });
+        if (repaired_trail) break;
+    }
+    require(repaired_trail,"device-trail conflict did not produce a screened repair");
     require(place(cell,cfg,&accept).width==6,"whole-block count excluded valid fixed-width placement");
     cfg.fixed_width_nm-=57;
     require(placement::row_trail_candidates(cell,cfg,nullptr).empty(),"overfilled fixed width");
@@ -980,6 +1050,8 @@ void dense_euler_contacts() {
 }
 }
 int main() {
+    route_feedback_loop();
+    contact_feedback_candidates();
     setenv("STDGEN_SEED","1",1);
     rail_loads();
     partitions();

@@ -216,6 +216,7 @@ def run_one(
     best = None
     for pat in (
         r"route-result .* jobs=(\d+) disconnected=(\d+)",
+        r"feedback-route .* jobs=(\d+) disconnected=(\d+)",
         r"deep-route .* jobs=(\d+) disconnected=(\d+)",
     ):
         for j_s, d_s in re.findall(pat, text):

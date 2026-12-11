@@ -23,9 +23,10 @@ inline std::map<int,std::string> stripe(const std::vector<Placed>& devices) {
 // Select one interior continuous MD through a one-site central CMD aperture.
 // A signal can approach from the same MD or from the adjacent OD end over
 // a 57 x 22 nm MP. The latter crosses a PODE only, never an active gate.
-inline void select_signal_bridge(Placement& row) {
+inline void select_signal_bridge(Placement& row,int requested=-1) {
     const auto lower=stripe(row.n), upper=stripe(row.p);
     for (int distance:{2,0}) for (int c=2;c<row.width;c+=2) {
+        if (requested>=0 && c!=requested) continue;
         for (bool top:{false,true}) {
             const auto& band=top ? upper : lower;
             const auto& opposite=top ? lower : upper;

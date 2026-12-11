@@ -131,6 +131,71 @@ int n7::contact_demand(const RowRouteInputs& prepared) {
     return demand;
 }
 
+bool routing_detail::covers_contacts(const NetRoute& route,const Job& job) {
+    if (!route.connected || (route.pin.z>=0)!=job.external) return false;
+    std::set<std::pair<int,int>> used;
+    for (auto p:route.terminals) used.emplace(p.col,p.y/18);
+    auto unmatched=used;
+    for (const auto& group:job.contacts) {
+        bool hit=false;
+        for (auto n:group) if (used.count({n.col,n.track})) {
+            hit=true;
+            unmatched.erase({n.col,n.track});
+        }
+        if (!hit) return false;
+    }
+    return unmatched.empty();
+}
+
+// A donor may have used two different contacts on one continuous PO or
+// MD as an implicit wire. Moving a device can split that conductor while
+// leaving both contact sites available. Rebuild those equivalences on the
+// destination and require every drawn branch to reach the same component.
+bool routing_detail::connected_on_placement(const NetRoute& route,const Job& job) {
+    if (!covers_contacts(route,job) || route.edges.empty()) return false;
+    std::map<Node,size_t> nodes;
+    std::vector<size_t> parent;
+    auto index=[&](Point p){
+        auto [it,fresh]=nodes.emplace(Node{p.col,p.y/18,p.z},parent.size());
+        if (fresh) parent.push_back(it->second);
+        return it->second;
+    };
+    auto root=[&](size_t i){
+        while (parent[i]!=i) {parent[i]=parent[parent[i]];i=parent[i];}
+        return i;
+    };
+    for (const auto& [a,b]:route.edges) {
+        auto i=index(a),j=index(b);
+        parent[root(i)]=root(j);
+    }
+    for (const auto& group:job.contacts) {
+        std::optional<size_t> first;
+        for (auto n:group) {
+            auto it=nodes.find({n.col,n.track,0});
+            if (it==nodes.end()) continue;
+            if (!first) first=it->second;
+            else parent[root(it->second)]=root(*first);
+        }
+        if (!first) return false;
+    }
+    if (job.external && !nodes.count({route.pin.col,route.pin.y/18,route.pin.z})) return false;
+    for (size_t i=1;i<parent.size();++i) if (root(i)!=root(0)) return false;
+    return true;
+}
+
+std::pair<int,int> n7::repair_demand(const RowRouteInputs& prepared,const std::vector<NetRoute>& prior) {
+    int changed=0,branches=0;
+    for (const auto& job:prepared.jobs) {
+        auto old=std::find_if(prior.begin(),prior.end(),[&](const NetRoute& r){return r.name==job.name;});
+        if (old!=prior.end() && covers_contacts(*old,job)) continue;
+        ++changed;
+        int demand=12*(int(job.contacts.size())-1+job.external);
+        for (const auto& group:job.contacts) demand+=12/std::max(1,int(group.size()));
+        branches+=demand*(old!=prior.end() && !old->connected ? 3 : 1);
+    }
+    return {branches,changed};
+}
+
 const std::vector<Job>& routing_detail::row_jobs(const n7::RowRouteInputs& prepared) {
     return prepared.jobs;
 }
@@ -261,7 +326,7 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
     }
     return inputs;
 }
-std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared,WindowBudget* window,RouteEffort effort,const std::atomic<bool>* cancel) {
+std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared,WindowBudget* window,RouteEffort effort,const std::atomic<bool>* cancel,placement::RouteConflict* conflict,const std::vector<NetRoute>* prior) {
     auto cancelled=[&]{return cancel && cancel->load(std::memory_order_relaxed);};
     if (cancelled()) {
         if (fallback) *fallback={SatStatus::Timeout,"cancelled",{},{}};
@@ -364,8 +429,8 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
         RouteDiagnostics diagnostics;
         bool repair=cfg.sat_fallback && window && window->remaining>0;
         if (repair) grid.diagnostics=&diagnostics;
-        result=run_population(grid,jobs,seed,true,exhausted,effort);
-        const auto missing=std::count_if(result.begin(),result.end(),[](const NetRoute& n){return !n.connected;});
+        result=run_population(grid,jobs,seed,true,exhausted,effort,conflict,prior);
+        auto missing=std::count_if(result.begin(),result.end(),[](const NetRoute& n){return !n.connected;});
         if (cfg.sat_fallback) {
             int short_stems=0;
             for (const auto& route:result) for (auto b:routed_metals(route,w,h))

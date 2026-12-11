@@ -85,6 +85,7 @@ struct Placement {
     std::vector<int> gate_vd_columns{}; // square MP contacts assigned VD instead of VG
     bool narrow_m2_tracks=false;
     std::array<int,2> gap_strap{{-1,-1}}; // optional in-row MP across two facing PODEs
+    bool from_row_trails = false; // provenance for feedback telemetry
 };
 
 // Routing coordinates encode the column and track. H240 drawing uses the
@@ -100,12 +101,15 @@ struct NetRoute {
     std::vector<std::vector<Point>> paths{};  // individual A* branches, including drawn via levels
 };
 std::vector<Cell> read_cdl(const std::filesystem::path&);
+namespace placement { struct RouteConflict; struct RepairCandidate; }
 struct PlacementFeedback {
     std::chrono::steady_clock::time_point deadline;
     std::function<bool(const Placement&)> try_route;
     std::function<std::optional<Placement>()> finish_seed_batch{};
     std::function<std::optional<Placement>(const std::vector<Placement>&)> try_route_batch{};
     std::function<bool()> cancelled{};
+    std::vector<placement::RepairCandidate> repair_candidates(const Cell&,const Config&,const Placement&,
+            const placement::RouteConflict&,const std::vector<NetRoute>&,std::chrono::steady_clock::time_point) const;
 };
 Placement place(const Cell&, const Config&, const PlacementFeedback* = nullptr, std::vector<Placement>* single_row_orders=nullptr);
 struct H240Candidate {

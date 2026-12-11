@@ -287,6 +287,7 @@ std::optional<Layout> pack(const Graph& g,Trails bands,int fixed,std::mt19937& r
 Placement materialize(const Layout& layout,const Cell& cell) {
     Placement out{{},{},2*layout.width};
     out.packed_rows=layout.bands.size()>2;
+    out.from_row_trails=true;
     out.reported_width=out.width+1;
     for (size_t b=0;b<layout.bands.size();++b) {
         auto& side=b%2 ? out.p:out.n;

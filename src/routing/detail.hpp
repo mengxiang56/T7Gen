@@ -217,6 +217,8 @@ struct Congestion {
 
 Row row_columns(const std::vector<Placed>& devices);
 void make_spanning_tree(Job& job);
+bool covers_contacts(const NetRoute&,const Job&);
+bool connected_on_placement(const NetRoute&,const Job&);
 std::vector<Job> build_jobs(const Cell& cell, const Placement& p, bool build_tree=true);
 struct NetOrder {
     bool scarcity=true;
@@ -244,7 +246,8 @@ void verify_negotiated_routes(const Tracks& grid,const std::vector<NetRoute>& re
 std::vector<NetRoute> pathfinder(Tracks grid,const std::vector<Job>& jobs,unsigned seed);
 
 std::vector<NetRoute> run_population(Tracks grid, std::vector<Job> jobs, unsigned long seed,
-                                     bool probe, bool* exhausted=nullptr, n7::RouteEffort effort=n7::RouteEffort::Screen);
+                                     bool probe, bool* exhausted=nullptr, n7::RouteEffort effort=n7::RouteEffort::Screen,
+                                     placement::RouteConflict* conflict=nullptr,const std::vector<NetRoute>* prior=nullptr);
 std::vector<NetRoute> search_routes(const Cell& cell, const Placement& placement, bool probe,
                                      unsigned variant=0, const std::vector<Job>* assigned=nullptr);
 

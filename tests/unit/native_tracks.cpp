@@ -188,6 +188,23 @@ void check_corridor_search() {
     require(both.size()==2 && both[0].connected && both[1].connected &&
             both[0].terminals.front().y==8*18,"compatible replacement trees on both corridors");
     verify_negotiated_routes(population_grid,both);
+    // The imported lower tree seals the long corridor. The local repair
+    // must move its owner to the upper corridor to insert the spanning net.
+    std::vector<NetRoute> prior{*direct};
+    auto repaired=run_population(population_grid,{flexible,spanning},7,true,nullptr,RouteEffort::Local,nullptr,&prior);
+    require(repaired.size()==2 && repaired[0].connected && repaired[1].connected &&
+            repaired[0].terminals.front().y==8*18,"local forest failed to reopen an occupied corridor");
+    verify_negotiated_routes(population_grid,repaired);
+    // Two metal branches met through a shared diffusion in the old layout.
+    // All four endpoints still exist after the device move splits that group.
+    auto left=grid.physical({2,4,0}),middle=grid.physical({4,4,0});
+    auto split=grid.physical({8,4,0}),right=grid.physical({10,4,0});
+    NetRoute joined{"junction",{left,middle,split,right},{{left,middle},{split,right}},{0,0,-1},true};
+    Job shared{"junction",{{{2,4,0}},{{4,4,0},{8,4,0}},{{10,4,0}}},false,{}};
+    require(connected_on_placement(joined,shared),"lost unchanged implicit diffusion");
+    shared.contacts[1].pop_back();
+    shared.contacts.push_back({{8,4,0}});
+    require(covers_contacts(joined,shared) && !connected_on_placement(joined,shared),"stale implicit diffusion inherited");
     grid.reserve(Tracks::Bits(crossing.size()),crossing);
     require(!route_job(grid,fixed,{0}),"replay retains the actual obstacle");
 

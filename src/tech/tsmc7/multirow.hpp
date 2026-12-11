@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <optional>
 #include <memory>
+namespace stdgen::placement { struct RouteConflict; }
 namespace stdgen::n7 {
 struct Rectangle { int layer,mask,left,bottom,right,top; };
 struct Label { int layer,type,x,y; std::string name; int tile=-1; bool access=false; };
@@ -26,20 +27,22 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry&,int width,int 
 struct SatRoute;
 struct WindowBudget;
 struct RowRouteInputs;
-enum class RouteEffort { Explore, Screen, Deep };
+enum class RouteEffort { Explore, Screen, Deep, Local };
 struct RouteBudget {
     size_t population;
     int generations;
     std::chrono::seconds wall;
 };
 constexpr RouteBudget route_budget(RouteEffort effort) {
+    if (effort==RouteEffort::Local) return {8,0,std::chrono::seconds(1)};
     if (effort==RouteEffort::Explore) return {8,3,std::chrono::seconds(3)};
     return effort==RouteEffort::Deep ? RouteBudget{48,64,std::chrono::seconds(45)}
                                     : RouteBudget{16,12,std::chrono::seconds(5)};
 }
 int contact_demand(const RowRouteInputs&);
+std::pair<int,int> repair_demand(const RowRouteInputs&,const std::vector<NetRoute>&);
 std::shared_ptr<const RowRouteInputs> prepare_row_route(const Cell&,const Placement&,const Config&,bool& cpo_rejected);
-std::vector<NetRoute> route_whole(const Cell&,const Placement&,const Config&,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback=nullptr,bool* exhausted=nullptr,bool* cpo_rejected=nullptr,std::shared_ptr<const RowRouteInputs> prepared={},WindowBudget* window=nullptr,RouteEffort effort=RouteEffort::Screen,const std::atomic<bool>* cancel = nullptr);
+std::vector<NetRoute> route_whole(const Cell&,const Placement&,const Config&,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback=nullptr,bool* exhausted=nullptr,bool* cpo_rejected=nullptr,std::shared_ptr<const RowRouteInputs> prepared={},WindowBudget* window=nullptr,RouteEffort effort=RouteEffort::Screen,const std::atomic<bool>* cancel = nullptr,placement::RouteConflict* conflict=nullptr,const std::vector<NetRoute>* prior=nullptr);
 void generate_native_rows(const Cell&,const Config&);
 void write_rows(const std::filesystem::path&,const Cell&,const RowGeometry&);
 
