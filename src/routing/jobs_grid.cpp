@@ -243,7 +243,7 @@ bool Tracks::geometry_conflict(Node a,Node b,n7::NetRelation relation) const {
     if (a.z==2) {
         auto ma=box(a,3),mb=box(b,3);
         if (!variable_via0) return n7::track_conflict(ca,cb,relation,&ma,&mb);
-        for (int da:{0,-5,5}) for (int db:{0,-5,5}) {
+        for (int da:n7::via0_shifts) for (int db:n7::via0_shifts) {
             auto va=ca,vb=cb;va.left+=da;va.right+=da;vb.left+=db;vb.right+=db;
             if (!n7::track_conflict(va,vb,relation,&ma,&mb)) return false;
         }

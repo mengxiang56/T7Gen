@@ -148,7 +148,10 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
         for (int dt:{109,165}) g.box(180,dt,cx-24,120,cx+24,440);
         for (int dt:{110,166}) g.box(180,dt,cx-24,40,cx+24,360);
     }
-    auto cuts=resolved ? *resolved : plan_cuts(owners,w,p.flexible_contacts);
+    CutPlan local_cuts;
+    if (!resolved) local_cuts=native_cuts(owners,w,nullptr,&p.pin_landing);
+    const auto& cuts=resolved ? *resolved : local_cuts;
+    if (cuts.violations) throw std::logic_error("cannot draw unresolved row cuts");
     const bool aligned=p.metal_style==H240MetalStyle::TrackAligned;
     const TopMetal m2(routes,w,aligned);
     const auto& jump_tracks=m2.tracks;
@@ -178,7 +181,7 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
             }
         }
         for (auto [col,track]:vias) {
-            const int center=x(col)+((resolved || p.flexible_contacts) ? cuts.via_shift(col,track) : 0);
+            const int center=x(col)+cuts.via_shift(col,track);
             g.box(159,250,center-20,y(track)-20,center+20,y(track)+20);
         }
         for (auto [col,track] : via1) {
@@ -207,26 +210,22 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
         for (const auto& [col,ys]:vertical) {
             const int lo=*ys.begin(),hi=*ys.rbegin();
             const auto first_via=via1.lower_bound({col,0});
-            const bool has_via1=first_via!=via1.end() && first_via->first==col;
-            const int margin=lo==hi ? 100 : has_via1 ? 80 : 60;
-            int bottom=std::max(0,lo-margin),top=std::min(height,hi+margin);
-            if (p.narrow_m2_tracks || p.m2_jumps || p.metal_style!=H240MetalStyle::Compact) {
-                int via_lo=height+80,via_hi=-80;
-                for (auto it=vias.lower_bound({col,0});it!=vias.end() && it->first==col;++it) {
-                    via_lo=std::min(via_lo,y(it->second));via_hi=std::max(via_hi,y(it->second));
-                }
-                for (auto it=first_via;it!=via1.end() && it->first==col;++it) {
-                    int cy=p.narrow_m2_tracks ? y(it->second)+40 : jump_y(it->second,jump_tracks);
-                    if (p.isolated_m2_y) cy=p.isolated_m2_y;
-                    via_lo=std::min(via_lo,cy);via_hi=std::max(via_hi,cy);
-                }
-                if (p.narrow_m2_tracks)
-                    std::tie(bottom,top)=m1_interval(lo,hi,via_lo,via_hi,240);
-                else if (p.metal_style!=H240MetalStyle::Compact && net.pin.z==3 && net.pin.col==col) {
-                    auto pin=legalize_port(x(col),lo,hi,via_lo,via_hi,m2,w);
-                    bottom=pin.bottom;top=pin.top;
-                } else std::tie(bottom,top)=m1_interval(lo,hi,via_lo,via_hi);
+            int bottom,top;
+            int via_lo=height+80,via_hi=-80;
+            for (auto it=vias.lower_bound({col,0});it!=vias.end() && it->first==col;++it) {
+                via_lo=std::min(via_lo,y(it->second));via_hi=std::max(via_hi,y(it->second));
             }
+            for (auto it=first_via;it!=via1.end() && it->first==col;++it) {
+                int cy=p.narrow_m2_tracks ? y(it->second)+40 : jump_y(it->second,jump_tracks);
+                if (p.isolated_m2_y) cy=p.isolated_m2_y;
+                via_lo=std::min(via_lo,cy);via_hi=std::max(via_hi,cy);
+            }
+            if (p.narrow_m2_tracks)
+                std::tie(bottom,top)=m1_interval(lo,hi,via_lo,via_hi,240);
+            else if (p.metal_style!=H240MetalStyle::Compact && net.pin.z==3 && net.pin.col==col) {
+                auto pin=legalize_port(x(col),lo,hi,via_lo,via_hi,m2,w);
+                bottom=pin.bottom;top=pin.top;
+            } else std::tie(bottom,top)=m1_interval(lo,hi,via_lo,via_hi);
             g.box(31,m1_mask(col),x(col)-37,bottom,x(col)+37,top);
             if (net.pin.z==3 && net.pin.col==col && p.pin_landing.net!=net.name)
                 g.text(202,net.name,x(col),(top+bottom)/2,31);
@@ -237,7 +236,8 @@ void draw(Writer& g,const Placement& p,const std::vector<NetRoute>& routes,
         const auto& pin=p.pin_landing;
         const int cx=x(pin.column),low=y(pin.track),mask=m1_mask(pin.column);
         auto [bottom,top]=m1_interval(low,low,std::min(low,pin.cy),std::max(low,pin.cy));
-        g.box(159,250,cx-20,low-20,cx+20,low+20);
+        int shifted=cx+cuts.via_shift(pin.column,pin.track);
+        g.box(159,250,shifted-20,low-20,shifted+20,low+20);
         g.box(31,mask,cx-37,bottom,cx+37,top);
         for (int dt:{250,mask}) g.box(51,dt,cx-20,pin.cy-20,cx+20,pin.cy+20);
         g.box(32,pin.mask,cx-156,pin.cy-40,cx+156,pin.cy+40);

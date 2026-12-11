@@ -64,7 +64,7 @@ void single_row_contacts(const std::vector<Job>& jobs,const Placement& p,
     auto walk=[&](auto&& self,size_t depth)->bool {
         if (++nodes>200*quota || emitted>=quota) return true;
         if (depth==groups.size()) {
-            if (!n7::contacts_clear(p,partial) || n7::plan_cuts(owners,n7::width(p),true).violations)
+            if (!n7::contacts_clear(p,partial) || n7::plan_cuts(owners,n7::width(p)).violations)
                 return false;
             ++emitted;
 

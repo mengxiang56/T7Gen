@@ -277,8 +277,13 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
                 holes.push_back({x(pt.col),y(pt.y/18),16,16});
             }
         }
-        const auto cuts=solved ? solved->at(r) : native_cuts(owners,w);
-        if (cuts.violations) return reject("cuts",r);
+        std::vector<CutSite> witness;
+        const auto cuts=solved ? solved->at(r) : native_cuts(owners,w,&witness);
+        if (cuts.violations) {
+            for (auto s:witness) search_log("row-cut conflict row=",r," net=",owners.at(s.owner)->name,
+                                            " track=",s.track," col=",s.col," via=",s.via);
+            return reject("cuts",r);
+        }
         if (!contacts_clear(row,nets)) return reject("contacts_clear",r);
         if (row.plan_contacts && contact_window(owners,last_column(row),row.md_bridge).conflicts)
             return reject("contact_window",r);

@@ -21,7 +21,8 @@ inline std::vector<H240PinLanding> pin_landings(const Placement& p,const std::ve
         for (const auto& [a,b]:net.edges) for (const auto& pt:{a,b})
             if (pt.z==3) occupied.insert(pt.col);
     }
-    const auto cuts=plan_cuts(owners,w,p.flexible_contacts);
+    const auto cuts=plan_cuts(owners,w);
+    if (cuts.violations) return {};
     std::map<int,std::vector<int>> boundaries;
     for (auto cut:cuts.cuts) boundaries[cut.track].push_back(cut.center);
     for (int t:{2,4,6,8}) {
@@ -34,7 +35,7 @@ inline std::vector<H240PinLanding> pin_landings(const Placement& p,const std::ve
         if (net.pin.z!=3) continue;
         // Locate the actual interval between cuts containing an M0 point of
         // this net. A track may carry several disconnected nets.
-        std::set<std::pair<int,int>> sites;
+        std::map<std::pair<int,int>,int> sites;
         for (const auto& [a,b]:net.edges) for (const auto& pt:{a,b}) {
             if (pt.z!=1) continue;
             int t=pt.y/18;
@@ -46,17 +47,19 @@ inline std::vector<H240PinLanding> pin_landings(const Placement& p,const std::ve
                 // The new 20 nm VIA0 must clear a 24 nm M0 cut by 9 nm.
                 if (occupied.count(col) || px-lo<62 || hi-px<62) continue;
                 if (px-156<0 || px+156>w) continue;
-                sites.emplace(col,t);
+                sites.emplace(std::make_pair(col,t),pt.col);
             }
         }
-        for (auto [col,t]:sites) for (int cy:{120,200,280,360}) {
+        for (auto [site,anchor]:sites) for (int cy:{120,200,280,360}) {
+            auto [col,t]=site;
             // On the H240 grid a pair of 40 nm, opposite-mask bars needs
             // at least 35 nm of side spacing when they overlap in X.
             if (m2_track_mask(cy)==bar.mask || std::abs(bar.cy-cy)<150) continue;
             // Prefer the side reached by this M0 track. Avoid crossing the
             // cell with a new M1 wire just to reach the opposite rail.
             if ((y(t)<height/2)!=(cy<height/2)) continue;
-            options.push_back({net.name,col,t,cy,m2_track_mask(cy)});
+            H240PinLanding landing{net.name,col,t,cy,m2_track_mask(cy),anchor};
+            if (!native_cuts(owners,w,nullptr,&landing).violations) options.push_back(landing);
         }
     }
     return options;

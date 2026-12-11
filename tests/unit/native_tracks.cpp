@@ -37,7 +37,7 @@ void check_single_row_stems() {
     require(legal.has_value(),"failed to separate diagonal VIA0s on continuous M0");
     std::vector<Rectangle> cuts;
     for (auto b:legal->boxes) if (b.layer==159) cuts.push_back(b);
-    require(cuts.size()==2 && !track_conflict(cuts[0],cuts[1],NetRelation::Different),
+    require(cuts.size()==2 && native_metal_edges_ok(*legal,width(p),1),
             "single-row output retained a VIA0 halo conflict");
     std::string reason;
     require(pin_windows(*legal,cell,width(p),1,reason),"single-row output lacks two port entries");
@@ -1267,7 +1267,7 @@ void check_native_contacts() {
     require(terminal_geometry_ok(whole,{md}),"outer MD connects to active device");
     NetRoute l{"a",{},{},{0,0,-1}},r{"b",{},{},{0,0,-1}};
     for (int t:{2,6}) for (auto item:{std::make_pair(&l,14),std::make_pair(&r,16)}) {
-        Point a{0,t*18,1,item.second},b=a;b.z=2;item.first->edges.emplace_back(a,b);
+        Point a{0,t*18,1,item.second},b=a;b.z=t==2 ? 2 : 1;item.first->edges.emplace_back(a,b);
     }
     auto plan=native_cuts({&l,&r},2280);
     require(!plan.violations && plan.cuts.size()==2 && plan.cuts[0].center==plan.cuts[1].center,
@@ -1311,12 +1311,14 @@ void check_native_boundaries() {
         require(!legal(via),"via on outer track");
     }
     RowGeometry short_pair;
-    for (int bottom:{40,480}) {
-        short_pair.box(31,256,77,bottom,151,bottom+200);
+    for (int bottom:{40,520}) {
+        short_pair.box(31,256,77,bottom,151,bottom+240);
         short_pair.box(159,250,99,bottom+60,139,bottom+100);
-        short_pair.box(51,250,94,bottom+100,134,bottom+140);
+        short_pair.box(51,250,94,bottom+140,134,bottom+180);
     }
-    require(legal(short_pair),"100 nm M1, biased VIA0 and centered VIA1, 120 nm end gap");
+    require(legal(short_pair),"120 nm M1, biased VIA0 and centered VIA1, 120 nm end gap");
+    RowGeometry tiny; tiny.box(31,256,77,40,151,240);
+    require(!legal(tiny),"37 by 100 nm fails M1.A.1");
     auto insufficient=short_pair;
     --insufficient.boxes[0].top;
     --insufficient.boxes[0].bottom;
@@ -1351,6 +1353,15 @@ void check_native_boundaries() {
     require(legal(internal),"120 nm internal M1 end gap");
     --internal.boxes.back().bottom; --internal.boxes.back().top;
     require(!legal(internal),"119.5 nm internal M1 end gap");
+    RowGeometry across;
+    for (int row:{0,1}) for (int center:{342,513}) {
+        int a=row_coordinate(row,40),b=row_coordinate(row,360);
+        across.box(180,110,center-24,a,center+24,b);
+        across.box(180,166,center-24,a,center+24,b);
+    }
+    require(legal(across),"mirrored pairs of printed long B cuts");
+    across.boxes.front().top-=160;
+    require(!legal(across),"85.5 nm pitch lost its physical companion track");
     auto cuts = [](std::vector<int> tracks) {
         NetRoute a{"A",{},{},{0,0,-1}},b{"B",{},{},{0,0,-1}};
         // Three forced cuts at successive 85.5 nm pitches.
@@ -1360,7 +1371,9 @@ void check_native_boundaries() {
         return native_cuts({&a,&b},2280);
     };
     require(!cuts({2,6}).violations,"paired long B cuts at 85.5 nm");
-    require(cuts({2}).violations && cuts({4,8}).violations,"85.5 nm forbidden for short B and long A");
+    auto extended=cuts({2});
+    require(!extended.violations && extended.cuts.size()==6,"three realized long B cuts across free companion track");
+    require(cuts({4,8}).violations,"85.5 nm forbidden for long A");
 }
 void check_cut_spacing() {
     const Rectangle a{159,250,0,0,40,40},v{159,250,0,80,40,120};
@@ -1371,6 +1384,40 @@ void check_cut_spacing() {
     for (const auto* bad:{&wide,&offset,&short_projection})
         require(track_conflict(a,v,R::Same,bad,&m1),"invalid VIA0 narrow M1 exception");
     require(track_conflict(a,v,R::Different,&m1,&m1),"foreign vertical VIA0");
+    auto corners=[&](int dx,int dy,R rel) {
+        Rectangle b{159,250,40+dx,40+dy,80+dx,80+dy};
+        Rectangle pad{31,256,b.left-17,b.bottom-60,b.right+17,b.top+60};
+        return track_conflict(a,b,rel,&m1,&pad);
+    };
+    for (int dx:{64,69,74,79}) {
+        require(!corners(dx,40,R::Different),"printed foundry diagonal");
+        require(corners(dx,39,R::Different),"horizontal PRL strictly above -20 nm");
+    }
+    require(!corners(52,40,R::Different) && corners(51,40,R::Different),"vertical PRL at -26 nm");
+    require(corners(52,38,R::Same),"same-net horizontal directional spacing");
+    require(corners(52,36,R::Same),"square VIA0 base radial minimum");
+    require(corners(64,40,R::Unknown),"unknown owner retains conservative halo");
+    std::vector<Via0Interval> cluster{{793,793,120},{793,793,280},{917,917,120}};
+    require(via0_pattern_conflict(cluster).empty(),"peelable three-via triangle");
+    cluster.push_back({917,917,280});
+    require(via0_pattern_conflict(cluster).size()==4,"crossed four-via T0 core");
+    std::vector<Via0Interval> wheel{{109,119,200},{223,233,120},{223,233,200},
+                                    {223,233,360},{337,347,280}};
+    require(via0_pattern_conflict(wheel).empty(),"calibrated native odd wheel with free offsets");
+    wheel.insert(wheel.end(),cluster.begin(),cluster.end());
+    require(via0_pattern_conflict(wheel).size()==4,"one legal wheel cannot excuse a separate crossed core");
+    for (auto [dx,dy,limit]:{std::tuple{112,0,3},std::tuple{0,112,4},std::tuple{0,120,9}}) {
+        std::vector<Via0Interval> chain;
+        for (int k=0;k<limit;++k) chain.push_back({k*dx,k*dx,k*dy});
+        require(via0_pattern_conflict(chain).empty(),"group limit inclusive");
+        chain.push_back({limit*dx,limit*dx,limit*dy});
+        require(via0_pattern_conflict(chain).size()==chain.size(),"overfull PRL group");
+    }
+    CutRow row;
+    for (int t:{2,6}) for (int c:{4,6}) add_site(row,{c,t,c,true});
+    CutPlan rejected;
+    require(!realize_cut_row(row,2280,&rejected,nullptr) && cut_conflict(row,2280).size()==4,
+            "all four VIA0 owners/coordinates survive T0 attribution");
     for (int layer:{159,51}) {
         Rectangle l{layer,255,0,0,40,40},r{layer,256,114,0,154,40};
         require(!track_conflict(l,r,R::Same) && track_conflict(l,r,R::Different),"37 nm owner split");

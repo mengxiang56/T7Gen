@@ -119,39 +119,52 @@ struct Bar {
     std::set<int> stems;
     z3::expr track,left,right;
 };
-bool square_neighbors(const XY& a,const XY& b) {
-    int dx=std::max(0,std::abs(a.first-b.first)-40),dy=std::max(0,std::abs(a.second-b.second)-40);
-    return (std::min(dx,dy)<100 && std::max(dx,dy)<178) ||
-           (std::min(dx,dy)>=100 && int64_t(dx)*dx+int64_t(dy)*dy<174*174);
-}
-// The square VIA0 decomposition rule first peels cuts with at most two
-// neighbors. Eliminate dense four-cut cliques, then the remaining 3-core.
-std::vector<std::set<int>> dense_clusters(const std::map<XY,int>& contacts) {
-    std::vector<XY> pts;
+std::vector<int> cluster_owners(const std::map<XY,int>& contacts) {
+    std::vector<Via0Interval> vias;
     std::vector<int> owners;
-    for (auto [p,n]:contacts) {pts.push_back(p);owners.push_back(n);}
-    std::vector<std::set<int>> adj(pts.size());
-    for (size_t i=0;i<pts.size();++i) for (size_t j=0;j<i;++j)
-        if (square_neighbors(pts[i],pts[j])) {adj[i].insert(j);adj[j].insert(i);}
-    std::set<std::set<int>> out;
-    for (size_t i=0;i<pts.size();++i) for (int j:adj[i]) if (j<int(i))
-        for (int k:adj[j]) if (k<j && adj[i].count(k))
-            for (int q:adj[k]) if (q<k && adj[i].count(q) && adj[j].count(q))
-                out.insert({owners[i],owners[j],owners[k],owners[q]});
-    if (!out.empty()) return {out.begin(),out.end()};
-    bool changed=true;
-    while (changed) {
-        changed=false;
-        for (size_t i=0;i<adj.size();++i) if (!adj[i].empty() && adj[i].size()<=2) {
-            for (int j:adj[i]) adj[j].erase(i);
-            adj[i].clear();changed=true;
-        }
+    for (auto [point,owner]:contacts) {
+        vias.push_back({point.first,point.first,point.second});
+        owners.push_back(owner);
     }
-    std::set<int> rest;
-    for (size_t i=0;i<adj.size();++i) if (!adj[i].empty()) rest.insert(owners[i]);
-    if (!rest.empty()) out.insert(rest);
-    return {out.begin(),out.end()};
+    std::vector<int> conflict;
+    for (int i:via0_pattern_conflict(vias)) conflict.push_back(owners[i]);
+    return conflict;
 }
+
+// Reconstruct each printed cut from its local track intersections. A short
+// pitch on mask B is legal only for two physically long cuts, including
+// the boundary grating cuts. Mirrored rows have the same local domains.
+bool printed_cm0_ok(const RowGeometry& g,int width,int rows) {
+    using Key=std::pair<int,int>; // row, CM0 mask
+    std::map<Key,std::map<int,bool>> lengths;
+    for (auto cut:g.boxes) {
+        if (cut.layer!=180 || (cut.mask!=109 && cut.mask!=110)) continue;
+        int row=cut.bottom/height;
+        int center=cx(cut);
+        if (row<0 || row>=rows || cut.bottom<0 || cut.top>(row+1)*height ||
+            cut.right-cut.left!=48 || center<0 || center>width || center%(pitch/2)) return false;
+        int first=height,last=0;
+        for (int t:{2,4,6,8}) if (m0_mask(t)-146==cut.mask) {
+            int axis=y(global_track(row,t));
+            if (cut.bottom<axis && axis<cut.top) {
+                first=std::min(first,axis-row*height-80);
+                last=std::max(last,axis-row*height+80);
+            }
+        }
+        if (cut.bottom!=row*height+first || cut.top!=row*height+last) return false;
+        bool long_b=cut.mask==110 && last-first==320;
+        auto& axis=lengths[{row,cut.mask}];
+        if (!axis.emplace(center,long_b).second) return false;
+        if (center>0 && center<width && !cm0_pair_ok(std::min(center,width-center),long_b)) return false;
+    }
+    for (const auto& [key,axis]:lengths)
+        for (auto it=axis.begin();it!=axis.end();++it) {
+            auto next=std::next(it);
+            if (next!=axis.end() && !cm0_pair_ok(next->first-it->first,it->second && next->second)) return false;
+        }
+    return true;
+}
+
 }
 
 // Compute windows on the printed pin stripe, including the cut and the
@@ -179,6 +192,7 @@ std::vector<int> access_sites(const RowGeometry& g,Box b,int w,int h) {
 
 bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
     const int h=height*rows;
+    if (!printed_cm0_ok(g,w,rows)) return false;
     std::vector<Box> stripes;
     for (const auto& b:g.boxes) {
         if ((b.layer==31 || b.layer==32) &&
@@ -197,18 +211,41 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
         else merged.push_back(b);
     }
     for (auto a:merged) {
-        if (a.top-a.bottom<200 || !legal_m1_length(a.top-a.bottom)) return false;
+        if (a.top-a.bottom<240 || !legal_m1_length(a.top-a.bottom)) return false;
         for (auto b:merged) {
             if (a.left==b.left && a.top<b.bottom && b.bottom-a.top<240) return false;
         }
     }
+    std::vector<std::pair<Box,const Box*>> via_pads;
+    std::vector<Via0Interval> holes;
     for (auto cut:g.boxes) if ((cut.layer==159 || cut.layer==51) && cut.mask==250) {
-        if (std::none_of(merged.begin(),merged.end(),[&](Box b){
+        auto pad=std::find_if(merged.begin(),merged.end(),[&](Box b){
             const int side=cut.layer==159 ? 12:17; // 37 nm stripe, 20 nm square, up to 2.5 nm VIA0 bias
             return cut.right-cut.left==40 && cut.top-cut.bottom==40 && b.right-b.left==74 &&
                    b.left+side<=cut.left && cut.right+side<=b.right && b.bottom+60<=cut.bottom && cut.top+60<=b.top;
-        })) return false;
+        });
+        if (pad==merged.end()) return false;
         if (cut.layer==159) {
+            for (auto [other,cover]:via_pads) {
+                if (!track_conflict(cut,other,NetRelation::Different,&*pad,cover)) continue;
+                if (track_conflict(cut,other,NetRelation::Same,&*pad,cover)) return false;
+                if (&*pad!=cover) {
+                    // On the H240 lattice the remaining same-net exception
+                    // is a facing pair on the same M0 track. At <42 nm edge
+                    // spacing a 24 nm CM0 cannot fit with two 9 nm clearances.
+                    // Check continuity on the actual grating, even on M3+ trees.
+                    int axis=cy(cut),lo=std::min(cut.left,other.left),hi=std::max(cut.right,other.right);
+                    int mask=m0_mask(local_track((axis-40)/40));
+                    if (axis!=cy(other) || std::none_of(g.boxes.begin(),g.boxes.end(),[&](Box metal) {
+                        return metal.layer==180 && metal.mask==mask && metal.left<=lo && hi<=metal.right &&
+                               metal.bottom<axis && axis<metal.top;
+                    })) return false;
+                    for (auto c:g.boxes) if (c.layer==180 && c.mask==mask-146 && c.left<hi && c.right>lo &&
+                        c.bottom<axis && axis<c.top) return false;
+                }
+            }
+            via_pads.emplace_back(cut,&*pad);
+            holes.push_back({cx(cut),cx(cut),cy(cut)});
             int delta=std::abs(cx(cut)-pitch*((cx(cut)+pitch/2)/pitch));
             if (delta!=0 && delta!=5) return false;
             for (auto c:g.boxes) if (c.layer==180 && (c.mask==109 || c.mask==110) &&
@@ -218,7 +255,7 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows) {
             }
         }
     }
-    return true;
+    return via0_pattern_conflict(holes).empty();
 }
 RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
     RowGeometry g=original;
@@ -247,23 +284,25 @@ RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
         for (const auto& l:g.labels) if (l.layer==202 && l.type==31 && covers(stem,l.x,l.y)) {
             pin=true;required_lo=std::min(required_lo,l.y);required_hi=std::max(required_hi,l.y);
         }
+        bool has_cut=false;
         for (const auto& via:g.boxes) if ((via.layer==159 || via.layer==51) && via.mask==250 && covers(stem,cx(via),cy(via))) {
+            has_cut=true;
             required_lo=std::min(required_lo,cy(via)-80);required_hi=std::max(required_hi,cy(via)+80);
         }
         if (required_lo>required_hi || required_lo<0 || required_hi>h) continue; // exterior PG
         int length=stem.top-stem.bottom;
-        if (!pin && stem.bottom>=0 && stem.top<=h && stem.bottom<=required_lo && stem.top>=required_hi &&
-            length>=200 && legal_m1_length(length)) continue;
+        if (!pin && (!has_cut || (stem.bottom%80==60 && stem.top%80==20)) && stem.bottom>=0 && stem.top<=h && stem.bottom<=required_lo && stem.top>=required_hi &&
+            length>=240 && legal_m1_length(length)) continue;
         // Base-library 37 nm M1 stripes terminate at 30+40k nm below
         // and 10+40k nm above. Prefer these fill-compatible ends when
         // they enclose the routed vias and still offer two pin landings.
         auto best=std::make_pair(3,std::numeric_limits<int>::max());
         Box replacement=stem;
-        for (int lo=0;lo<=required_lo;lo+=20) for (int hi=std::max(lo+200,((required_hi+19)/20)*20);hi<=h;hi+=20) {
+        for (int lo=0;lo<=required_lo;lo+=20) for (int hi=std::max(lo+240,((required_hi+19)/20)*20);hi<=h;hi+=20) {
             if (!legal_m1_length(hi-lo)) continue;
             Box option{31,stem.mask,stem.left,lo,stem.right,hi};
             int off_grid=int(lo%80!=60)+int(hi%80!=20);
-            auto cost=std::make_pair(recessed ? off_grid : 0,std::abs(stem.bottom-lo)+std::abs(stem.top-hi));
+            auto cost=std::make_pair(recessed || has_cut ? off_grid : 0,std::abs(stem.bottom-lo)+std::abs(stem.top-hi));
             if (cost>=best || (pin && access_sites(g,option,w,h).size()<2)) continue;
             if (std::any_of(stems.begin(),stems.end(),[&](const Box& s){return &s!=&stem && track_conflict(option,s);})) continue;
             best=cost;replacement=option;
@@ -388,16 +427,16 @@ std::optional<RowGeometry> legalize_single_row_stems(const RowGeometry& original
             }
             std::map<int,int> end;
             std::vector<const NetRoute*> patterns;
-            for (const auto& [seg,net]:owners) {
+            for (auto& [seg,net]:owners) {
+                net.name=std::to_string(wires.root(seg));
                 int& last=end[cy(wires.boxes[seg])];
                 if (limits[seg].first<last+pitch) return false;
                 last=limits[seg].second;
                 patterns.push_back(&net);
             }
-            cuts=plan_cuts(patterns,w,true);
+            cuts=native_cuts(patterns,w);
             if (cuts.violations) return false;
             draw_internal_cuts(g,cuts);
-            std::map<XY,int> vias;
             std::vector<std::pair<Box,size_t>> printed;
             for (size_t j=0;j<depth;++j) {
                 const auto& o=*selected[j];
@@ -410,12 +449,11 @@ std::optional<RowGeometry> legalize_single_row_stems(const RowGeometry& original
                         if (track_conflict(cut,v,relation,&o.stripe,&selected[k]->stripe)) return false;
                     }
                     printed.emplace_back(cut,j);
-                    g.boxes.push_back(cut);vias[{cx(cut),cy(cut)}]=order[j];
+                    g.boxes.push_back(cut);
                 }
                 auto port=wires.pins.find(wires.root(order[j]));
                 if (port!=wires.pins.end()) g.text(202,port->second,cx(o.stripe),height/2,31);
             }
-            if (!dense_clusters(vias).empty()) return false;
             // Trim M1 to the shortest legal interval enclosing its actual
             // cuts. Port stems additionally retain the two landing windows.
             for (auto& stem:g.boxes) if (stem.layer==31) {
@@ -460,7 +498,14 @@ std::optional<RowGeometry> legalize_single_row_stems(const RowGeometry& original
                 if (track_conflict(candidate.stripe,previous.stripe)) {legal=false;break;}
                 auto relation=wires.root(id)==wires.root(order[j]) ? NetRelation::Same:NetRelation::Different;
                 for (auto a:candidate.cuts) for (auto b:previous.cuts)
-                    if (track_conflict(a,b,relation,&candidate.stripe,&previous.stripe)) legal=false;
+                    if (std::none_of(via0_shifts.begin(),via0_shifts.end(),[&](int da){
+                        auto va=a;va.left+=da;va.right+=da;
+                        for (int db:via0_shifts) {
+                            auto vb=b;vb.left+=db;vb.right+=db;
+                            if (!track_conflict(va,vb,relation,&candidate.stripe,&previous.stripe)) return true;
+                        }
+                        return false;
+                    })) legal=false;
             }
             if (!legal) continue;
             selected.push_back(&candidate);
@@ -572,13 +617,11 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
         std::map<XY,int> vias;
         for (auto& [i,a]:stems) for (int seg:wires.lower[i])
             vias[{contact_x(seg,value(a.x)),landing_y.at({i,seg})}]=i;
-        auto clusters=dense_clusters(vias);
-        if (!clusters.empty()) {
-            for (auto& cluster:clusters) {
-                z3::expr_vector different(ctx);
-                for (int i:cluster) different.push_back(stems.at(i).x!=value(stems.at(i).x));
-                sat.add(z3::mk_or(different));
-            }
+        auto cluster=cluster_owners(vias);
+        if (!cluster.empty()) {
+            z3::expr_vector different(ctx);
+            for (int i:cluster) different.push_back(stems.at(i).x!=value(stems.at(i).x));
+            sat.add(z3::mk_or(different));
             continue;
         }
         RowGeometry g;
@@ -621,10 +664,12 @@ std::optional<RowGeometry> legalize_row_access(const RowGeometry& original,int w
         }
         std::vector<Box> cuts;
         for (const auto& box:g.boxes) {
-            if (box.layer!=159 && !(box.layer==51 && box.mask!=250)) continue;
+            if (box.layer!=51 || box.mask==250) continue;
             for (const auto& other:cuts) if (track_conflict(box,other)) return {};
             cuts.push_back(box);
         }
+        g=shape_pin_stems(g,w,rows);
+        if (!native_metal_edges_ok(g,w,rows)) return {};
         return g;
     }
 }

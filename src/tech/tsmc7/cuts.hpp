@@ -19,113 +19,10 @@ struct CutPlan {
     int violations = 0;
     std::map<std::pair<int,int>,int> via_offsets{};
     int via_shift(int column,int track) const {
-        if (!via_offsets.empty()) return via_offsets.at({column,track});
-        int offset=0;
-        for (auto cut:cuts) if (cut.track==track) {
-            int gap=x(column)-cut.center;
-            if (std::abs(gap)==pitch/2) offset+=(gap>0 ? 5 : -5);
-        }
-        return offset;
+        return via_offsets.at({column,track});
     }
 };
 
-inline CutPlan plan_cuts(const std::vector<const NetRoute*>& routes, int width,bool stagger=false) {
-    struct Landing { const NetRoute* owner; bool via; };
-    std::map<int,std::map<int,Landing>> tracks;
-    for (auto route : routes) {
-        for (const auto& [a,b] : route->edges) {
-            for (const auto& pt : {a,b}) {
-                if (pt.z!=1 && pt.z!=2) continue;
-                auto& landing=tracks[pt.y/18][pt.col];
-                if (landing.owner && landing.owner!=route)
-                    throw std::runtime_error("H240 M0 route overlap");
-                landing.owner=route;
-                landing.via |= pt.z==2;
-            }
-        }
-    }
-    CutPlan plan;
-    for (auto route:routes) {
-        std::map<int,int> gates;
-        for (const auto& point:route->terminals) if (point.col%2)
-            if (++gates[point.col]==2) ++plan.violations;
-    }
-    const int contact_violations=plan.violations;
-    std::vector<std::vector<int>> legal_centers;
-    for (const auto& [track,owners] : tracks) {
-        auto prev=owners.begin();
-        for (auto it=std::next(prev);it!=owners.end();++it) {
-            if (prev->second.owner!=it->second.owner) {
-                const int left=x(prev->first),right=x(it->first);
-                const int middle=(left+right)/2;
-                // 24 nm cut width, 84 nm space to the other cut, and 9 nm
-                // edge-to-edge clearance to a 20 nm VIA0. Units here are 0.5 nm.
-                int best=middle,score=100;
-                std::vector<int> legal;
-                for (int center=left+pitch/2;center<right;center+=pitch/2) {
-                    int bad=(center<216 || width-center<216)
-                        + (prev->second.via && center-left+(stagger ? 5 : 0)<62)
-                        + (it->second.via && right-center+(stagger ? 5 : 0)<62);
-                    if (stagger && !bad) legal.push_back(center);
-                    for (auto cut:plan.cuts)
-                        if (m0_mask(cut.track)==m0_mask(track) && std::abs(cut.center-center)<216
-                            && !(stagger && cut.center==center && cut.track!=track))
-                            ++bad;
-                    if (std::make_pair(bad,std::abs(center-middle)) <
-                        std::make_pair(score,std::abs(best-middle))) {
-                        score=bad;
-                        best=center;
-                    }
-                }
-                if (stagger) {
-                    std::stable_sort(legal.begin(),legal.end(),[&](int a,int b){
-                        return std::abs(a-middle)<std::abs(b-middle);
-                    });
-                    legal_centers.push_back(std::move(legal));
-                }
-                plan.violations+=score;
-                plan.cuts.push_back({track,best});
-            }
-            prev=it;
-        }
-    }
-    if (stagger && plan.violations>contact_violations && std::none_of(legal_centers.begin(),legal_centers.end(),
-                                                    [](const auto& v){return v.empty();})) {
-        // Reconsider earlier cuts when a later cut of the same mask cannot fit.
-        // Two aligned cuts on alternating tracks stream as one continuous cut.
-        std::vector<size_t> order(plan.cuts.size());
-        for (size_t i=0;i<order.size();++i) order[i]=i;
-        std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){
-            return legal_centers[a].size()<legal_centers[b].size();
-        });
-        auto trial=plan.cuts;
-        // Bound the cut search for an individual GA chromosome. A failed search
-        // retains the original cut plan and its nonzero conflict score.
-        unsigned examined=0;
-        constexpr unsigned limit=16384;
-        auto assign=[&](auto&& self,size_t idx)->bool {
-            if (idx==order.size()) return true;
-            auto i=order[idx];
-            for (int center:legal_centers[i]) {
-                if (examined>=limit) return false;
-                ++examined;
-                bool fits=true;
-                for (size_t j=0;j<idx && fits;++j) {
-                    auto other=trial[order[j]];
-                    if (m0_mask(other.track)==m0_mask(trial[i].track))
-                        fits=std::abs(other.center-center)>=216 || (other.center==center && other.track!=trial[i].track);
-                }
-                if (fits) {
-                    trial[i].center=center;
-                    if (self(self,idx+1)) return true;
-                }
-            }
-            return false;
-        };
-        if (assign(assign,0)) {plan.cuts=std::move(trial);plan.violations=contact_violations;}
-    }
-    return plan;
-}
 // Coordinates are half nanometres, tracks are local to the device row.
 inline bool native_cut_position(int center,int track,int width) {
     int edge=std::min(center,width-center);
@@ -139,174 +36,246 @@ inline bool native_via_pair_ok(int col,int t,int shift,int col2,int t2,int shift
     return !track_conflict(square(x(col)+shift,t),square(x(col2)+shift2,t2),relation,&a,&b);
 }
 
-// Resolve the cut and VIA0 coordinates together on one native device row.
-// The two like-coloured signal tracks are 80 nm apart; aligned 80 nm cuts
-// form a single 160 nm rectangle (including its BCM companion in draw()).
-inline CutPlan native_cuts(const std::vector<const NetRoute*>& routes,int width) {
-    using Site=std::pair<int,int>; // column, local track
-    std::map<int,std::map<int,std::string>> owners;
-    std::map<Site,std::string> vias;
-    CutPlan plan;
-    for (const auto* net:routes) for (auto [a,b]:net->edges) for (auto p:{a,b}) {
-        if (p.z!=1 && p.z!=2) continue;
-        int t=p.y/18;
-        auto& owner=owners[t][p.col];
-        if (!owner.empty() && owner!=net->name) {plan.violations=1;return plan;}
-        owner=net->name;
-        if (p.z==2) vias[{p.col,t}]=owner;
+struct CutSite { int col,track,owner; bool via; int via_owner=-1; };
+using CutRow=std::map<int,std::map<int,CutSite>>;
+inline void add_site(CutRow& row,CutSite site) {
+    auto [it,added]=row[site.track].emplace(site.col,site);
+    if (!added) {
+        if (it->second.owner!=site.owner) throw std::logic_error("shared M0 site");
+        it->second.via|=site.via;
     }
-    struct Gap {int t;std::vector<int> choices;};
-    std::vector<Gap> gaps;
-    for (auto& [t,axis]:owners) for (auto it=std::next(axis.begin());it!=axis.end();++it) {
-        auto prev=std::prev(it);
-        if (prev->second==it->second) continue;
-        int a=x(prev->first),b=x(it->first);
-        Gap gap{t,{}};
-        for (int c=a+57;c<b;c+=57)
-            if (native_cut_position(c,t,width))
-                gap.choices.push_back(c);
-        std::stable_sort(gap.choices.begin(),gap.choices.end(),[&](int l,int r){return std::abs(2*l-a-b)<std::abs(2*r-a-b);});
-        gaps.push_back(std::move(gap));
-    }
-    std::stable_sort(gaps.begin(),gaps.end(),[](const Gap& a,const Gap& b){return a.choices.size()<b.choices.size();});
-    unsigned attempts=0;
-    // Each bit represents one actual shift. Propagate both cut clearance
-    // and via-pair supports before branching on an unrelated gap.
-    constexpr int shifts[]={0,-5,5};
-    std::vector<Site> sites;
-    for (const auto& entry:vias) sites.push_back(entry.first);
-    using Domains=std::vector<unsigned char>;
-    struct Arc {size_t a,b;std::array<unsigned char,3> support;};
-    std::vector<Arc> arcs;
-    for (size_t i=0;i<sites.size();++i) for (size_t j=0;j<i;++j) {
-        auto [a,t]=sites[i];auto [b,u]=sites[j];
-        // Beyond this box the square-to-square spacing already exceeds 50 nm.
-        if (std::abs(x(a)-x(b))>=150 || std::abs(y(t)-y(u))>=140) continue;
-        Arc ab{i,j,{}},ba{j,i,{}};
-        auto relation=vias.at(sites[i])==vias.at(sites[j]) ? NetRelation::Same:NetRelation::Different;
-        for (int k=0;k<3;++k) for (int l=0;l<3;++l)
-            if (native_via_pair_ok(a,t,shifts[k],b,u,shifts[l],relation)) {
-                ab.support[k]|=1<<l;ba.support[l]|=1<<k;
-            }
-        arcs.push_back(ab);arcs.push_back(ba);
-    }
-    auto propagate=[&](Domains& d) {
-        bool changed;
-        do {
-            changed=false;
-            for (const auto& arc:arcs) {
-                auto before=d[arc.a];
-                for (int k=0;k<3;++k)
-                    if (!(arc.support[k]&d[arc.b])) d[arc.a]&=~(1<<k);
-                if (!d[arc.a]) return false;
-                changed|=before!=d[arc.a];
-            }
-        } while (changed);
-        return true;
-    };
-    auto offsets=[&](auto&& self,const Domains& d)->bool {
-        if (++attempts>16384) return false;
-        size_t pick=sites.size();
-        for (size_t i=0;i<d.size();++i) if (d[i]&(d[i]-1)) {
-            if (pick==sites.size() || (d[pick]==7 && d[i]!=7)) pick=i;
-        }
-        if (pick==sites.size()) {
-            for (size_t i=0;i<d.size();++i)
-                plan.via_offsets[sites[i]]=shifts[d[i]==1 ? 0:d[i]==2 ? 1:2];
-            return true;
-        }
-        for (int k=0;k<3;++k) if (d[pick]&(1<<k)) {
-            Domains next=d;next[pick]=1<<k;
-            if (propagate(next) && self(self,next)) return true;
-        }
+}
+
+// A long cut is represented by its two physical track intersections. An
+// undemanded second half is safe outside occupied wires. Within a bracket
+// of like owners, preserve the existing island (including implicit spans).
+inline bool cut_can_extend(const CutRow& row,int track,int center,std::vector<CutSite>* blockers=nullptr) {
+    auto axis=row.find(track==2 ? 6 : 2);
+    if (axis==row.end()) return true;
+    int col=(center-pitch)/(pitch/2);
+    auto it=axis->second.lower_bound(col);
+    if (it!=axis->second.end() && it->first==col) {
+        if (blockers) blockers->push_back(it->second);
         return false;
-    };
-    // A short B pitch requires a matching cut on the other B track at
-    // both x coordinates. Reject impossible prefixes before consuming the
-    // native backtrack budget on gaps elsewhere in a long row.
-    auto can_merge=[&](Cut cut,size_t next) {
-        if (m0_mask(cut.track)!=256) return false;
-        int other=cut.track==2 ? 6 : 2;
-        for (auto used:plan.cuts) if (used.track==other && used.center==cut.center) return true;
-        return std::any_of(gaps.begin()+next,gaps.end(),[&](const Gap& gap) {
-            return gap.t==other && std::find(gap.choices.begin(),gap.choices.end(),cut.center)!=gap.choices.end();
+    }
+    if (it==axis->second.begin() || it==axis->second.end() ||
+        std::prev(it)->second.owner!=it->second.owner) return true;
+    if (blockers) {
+        blockers->push_back(std::prev(it)->second);
+        blockers->push_back(it->second);
+    }
+    return false;
+}
+
+struct RowCutChoice {int center; bool extended=false;};
+struct RowCutVariable {
+    CutSite left,right;
+    bool via;
+    std::vector<RowCutChoice> choices;
+};
+inline bool cut_support(const RowCutVariable& a,RowCutChoice x1,const RowCutVariable& b,RowCutChoice x2) {
+    int t=a.left.track,u=b.left.track;
+    if (!a.via && !b.via) {
+        if (m0_mask(t)!=m0_mask(u) || x1.center==x2.center) return true;
+        return cm0_pair_ok(std::abs(x1.center-x2.center),x1.extended && x2.extended);
+    }
+    if (a.via && b.via) {
+        int n=a.left.via_owner<0 ? a.left.owner : a.left.via_owner;
+        int m=b.left.via_owner<0 ? b.left.owner : b.left.via_owner;
+        return native_via_pair_ok(a.left.col,t,x1.center-x(a.left.col),b.left.col,u,
+                                  x2.center-x(b.left.col),n==m ? NetRelation::Same : NetRelation::Different);
+    }
+    return (t!=u && (m0_mask(t)!=m0_mask(u) || !(a.via ? x2 : x1).extended)) ||
+           native_cut_via_ok(x1.center,x2.center);
+}
+
+// Solve a partially occupied row with the same finite domains used for
+// streaming. Each failed branch returns the operands of its contradiction.
+inline bool realize_cut_row(const CutRow& row,int width,CutPlan* plan,std::vector<CutSite>* witness,
+                            bool include_flanks=false) {
+    if (plan) *plan={};
+    if (witness) witness->clear();
+    std::vector<RowCutVariable> vars;
+    std::vector<int> holes;
+    for (const auto& [t,axis]:row) for (auto it=axis.begin();it!=axis.end();++it) {
+        auto site=it->second;
+        if (site.via) {
+            holes.push_back(int(vars.size()));
+            vars.push_back({site,site,true,{}});
+            for (int d:via0_shifts) vars.back().choices.push_back({x(site.col)+d});
+        }
+        if (it==axis.begin()) continue;
+        auto left=std::prev(it)->second;
+        if (left.owner==site.owner) continue;
+        int a=x(left.col),b=x(site.col);
+        vars.push_back({left,site,false,{}});
+        auto& choices=vars.back().choices;
+        for (int c=a+pitch/2;c<b;c+=pitch/2) {
+            if (!native_cut_position(c,t,width)) continue;
+            if (std::min(c,width-c)>=cm0_mask_pitch) choices.push_back({c});
+            if (m0_mask(t)==256 && cut_can_extend(row,t,c)) choices.push_back({c,true});
+        }
+        std::stable_sort(choices.begin(),choices.end(),[&](auto l,auto r){
+            return std::make_pair(l.extended,std::abs(2*l.center-a-b)) <
+                   std::make_pair(r.extended,std::abs(2*r.center-a-b));
         });
-    };
-    auto compatible=[&](Cut cut,size_t next) {
-        if (std::min(cut.center,width-cut.center)<cm0_mask_pitch && !can_merge(cut,next)) return false;
-        for (Cut prior:plan.cuts) {
-            if (m0_mask(cut.track)!=m0_mask(prior.track) || cut.center==prior.center) continue;
-            int dx=std::abs(cut.center-prior.center);
-            if (dx<cm0_mask_pitch && !cm0_pair_ok(dx,can_merge(cut,next) && can_merge(prior,next))) return false;
+    }
+    std::vector<std::pair<int,int>> arcs;
+    for (int i=0;i<int(vars.size());++i) for (int j=0;j<i;++j) {
+        const auto& a=vars[i];const auto& b=vars[j];
+        if ((!a.via || !b.via) && m0_mask(a.left.track)!=m0_mask(b.left.track)) continue;
+        if (x(a.left.col)-x(b.right.col)>=cm0_mask_pitch || x(b.left.col)-x(a.right.col)>=cm0_mask_pitch) continue;
+        arcs.emplace_back(i,j);
+    }
+    std::vector<int> selection(vars.size()),conflict;
+    std::vector<bool> fixed(vars.size());
+    // A default assignment often already works. Branch only on variables in
+    // a violated constraint. A witness independent of this choice backjumps.
+    auto solve=[&](auto&& self)->bool {
+        conflict.clear();
+        for (int i=0;i<int(vars.size());++i) if (vars[i].choices.empty()) {conflict={i};break;}
+        for (auto [i,j]:arcs) {
+            if (!conflict.empty()) break;
+            if (!cut_support(vars[i],vars[i].choices[selection[i]],vars[j],vars[j].choices[selection[j]]))
+                conflict={i,j};
         }
-        return true;
-    };
-    auto place=[&](auto&& self,size_t k,const Domains& d)->bool {
-        if (++attempts>16384) return false;
-        if (k==gaps.size()) {
-            std::map<std::pair<int,int>,int> patterns;
-            for (auto c:plan.cuts) ++patterns[{m0_mask(c.track),c.center}];
-            for (auto [key,n]:patterns) {
-                auto [mask,c]=key;bool long_b=mask==256 && n==2;
-                int edge=std::min(c,width-c);
-                if (edge<228 && !(long_b && edge==171)) return false;
-                for (auto [other,count]:patterns) if (other.first==mask && other.second<c) {
-                    int gap=c-other.second;
-                    if (!cm0_pair_ok(gap,long_b && count==2)) return false;
+        if (conflict.empty() && holes.size()>=4) {
+            std::vector<Via0Interval> points;
+            for (int i:holes) {
+                int center=vars[i].choices[selection[i]].center;
+                int axis=x(vars[i].left.col);
+                points.push_back({fixed[i] ? center : axis-5,fixed[i] ? center : axis+5,y(vars[i].left.track)});
+            }
+            auto group=via0_pattern_conflict(points);
+            bool forced=!group.empty();
+            if (!forced) {
+                for (size_t k=0;k<holes.size();++k) {
+                    int i=holes[k];
+                    points[k].left=points[k].right=vars[i].choices[selection[i]].center;
                 }
+                group=via0_pattern_conflict(points);
             }
-            return offsets(offsets,d);
+            for (int k:group) conflict.push_back(holes[k]);
+            if (forced) return false;
         }
-        // Each compulsory long B has exactly one possible partner gap on
-        // the opposite track (owner intervals on a track are disjoint).
-        std::set<std::pair<int,int>> partners;
-        for (Cut a:plan.cuts) if (m0_mask(a.track)==256) {
-            bool needs=std::min(a.center,width-a.center)<cm0_mask_pitch;
-            for (Cut b:plan.cuts) if (m0_mask(b.track)==256 &&
-                std::abs(a.center-b.center)==cm0_long_b_pitch) needs=true;
-            if (needs) partners.emplace(a.track==2 ? 6:2,a.center);
+        if (conflict.empty()) return true;
+        int pick=-1;
+        for (int i:conflict) if (!fixed[i] && vars[i].choices.size()>1 &&
+            (pick<0 || vars[i].choices.size()<vars[pick].choices.size())) pick=i;
+        if (pick<0) return false;
+        fixed[pick]=true;
+        std::set<int> causes;
+        for (size_t k=0;k<vars[pick].choices.size();++k) {
+            selection[pick]=int(k);
+            if (self(self)) return true;
+            if (std::find(conflict.begin(),conflict.end(),pick)==conflict.end()) break;
+            causes.insert(conflict.begin(),conflict.end());
+            if (k+1==vars[pick].choices.size()) conflict.assign(causes.begin(),causes.end());
         }
-        struct Option {int center;Domains shifts;};
-        std::vector<Option> best;
-        size_t pick=k;
-        for (size_t g=k;g<gaps.size();++g) {
-            const auto& gap=gaps[g];
-            std::vector<Option> options;
-            int forced=-1;
-            for (auto [t,c]:partners) if (t==gap.t &&
-                std::find(gap.choices.begin(),gap.choices.end(),c)!=gap.choices.end()) {
-                if (forced!=-1 && forced!=c) return false;
-                forced=c;
-            }
-            for (int center:gap.choices) {
-                if (forced!=-1 && forced!=center) continue;
-                if (!compatible({gap.t,center},k)) continue;
-                Domains next=d;
-                bool clear=true;
-                for (size_t i=0;i<sites.size();++i) {
-                    auto [col,t]=sites[i];
-                    if (t!=gap.t) continue;
-                    for (int b=0;b<3;++b)
-                        if (!native_cut_via_ok(center,x(col)+shifts[b])) next[i]&=~(1<<b);
-                    if (!next[i]) {clear=false;break;}
-                }
-                if (clear && propagate(next)) options.push_back({center,std::move(next)});
-                if (!best.empty() && options.size()>=best.size()) break;
-            }
-            if (options.empty()) return false;
-            if (best.empty() || options.size()<best.size()) {pick=g;best=std::move(options);}
-        }
-        std::swap(gaps[k],gaps[pick]);
-        for (auto& option:best) {
-            plan.cuts.push_back({gaps[k].t,option.center});
-            if (self(self,k+1,option.shifts)) return true;
-            plan.cuts.pop_back();
-        }
-        std::swap(gaps[k],gaps[pick]);
+        fixed[pick]=false;selection[pick]=0;
         return false;
     };
-    Domains initial(sites.size(),7);
-    plan.violations=!propagate(initial) || !place(place,0,initial);
+    if (!solve(solve)) {
+        if (plan) plan->violations=1;
+        if (witness) for (int i:conflict) {
+            const auto& v=vars[i];
+            auto left=v.left,right=v.right;
+            left.via=right.via=v.via;
+            witness->push_back(left);
+            if (!v.via) {
+                witness->push_back(right);
+                if (m0_mask(left.track)==256) {
+                    if (include_flanks) {
+                        // Repair may move a flanking landing to change the
+                        // neighboring interval, even when its present x is
+                        // outside the failed gap. Keep the exact proof for
+                        // final attribution and expose these handles to rip-up.
+                        auto axis=row.find(left.track==2 ? 6 : 2);
+                        if (axis!=row.end()) {
+                            auto it=axis->second.lower_bound(left.col);
+                            if (it!=axis->second.begin()) --it;
+                            for (;it!=axis->second.end();++it) {
+                                witness->push_back(it->second);
+                                if (it->first>=right.col) break;
+                            }
+                        }
+                    } else {
+                        for (int center=x(left.col)+pitch/2;center<x(right.col);center+=pitch/2)
+                            if (native_cut_position(center,left.track,width))
+                                cut_can_extend(row,left.track,center,witness);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if (plan) {
+        std::set<std::pair<int,int>> cuts;
+        for (size_t i=0;i<vars.size();++i) {
+            auto pt=vars[i].left;
+            auto choice=vars[i].choices[selection[i]];
+            if (vars[i].via) plan->via_offsets[{pt.col,pt.track}]=choice.center-x(pt.col);
+            else {
+                cuts.emplace(pt.track,choice.center);
+                if (choice.extended) cuts.emplace(pt.track==2 ? 6 : 2,choice.center);
+            }
+        }
+        for (auto [t,c]:cuts) plan->cuts.push_back({t,c});
+    }
+    return true;
+}
+
+inline CutPlan native_cuts(const std::vector<const NetRoute*>& routes,int width,
+                           std::vector<CutSite>* witness=nullptr,const H240PinLanding* pin=nullptr) {
+    CutRow row;
+    CutPlan plan;
+    std::map<std::string,int> nets;
+    for (int i=0;i<int(routes.size());++i) {
+        const auto* net=routes[i];
+        int owner=nets.emplace(net->name,int(nets.size())).first->second;
+        auto occupy=[&](int c,int t,bool via) {
+            CutSite site{c,t,i,via,owner};
+            auto previous=row[t].find(c);
+            if (previous!=row[t].end() && previous->second.owner!=i) {
+                if (witness) *witness={previous->second,site};
+                plan.violations=1;
+                return false;
+            }
+            add_site(row,site);
+            return true;
+        };
+        for (auto [a,b]:net->edges) {
+            for (auto p:{a,b}) if ((p.z==1 || p.z==2) && !occupy(p.col,p.y/18,p.z==2)) return plan;
+            if (a.z==1 && b.z==1 && a.y==b.y)
+                for (int c=std::min(a.col,b.col)+1;c<std::max(a.col,b.col);++c)
+                    if (!occupy(c,a.y/18,false)) return plan;
+        }
+    }
+    if (pin && !pin->net.empty()) {
+        auto& axis=row[pin->track];
+        auto anchor=axis.find(pin->anchor_col);
+        if (anchor==axis.end() || routes.at(anchor->second.owner)->name!=pin->net)
+            throw std::logic_error("missing M0 anchor for additional pin landing");
+        auto site=anchor->second;
+        for (int c=std::min(pin->column,pin->anchor_col);c<=std::max(pin->column,pin->anchor_col);++c) {
+            auto occupied=axis.find(c);
+            if (occupied!=axis.end() && occupied->second.owner!=site.owner) {
+                if (witness) *witness={occupied->second,{c,pin->track,site.owner,c==pin->column,site.via_owner}};
+                plan.violations=1;return plan;
+            }
+            add_site(row,{c,pin->track,site.owner,c==pin->column,site.via_owner});
+        }
+    }
+    plan.violations=!realize_cut_row(row,width,&plan,witness);
+    return plan;
+}
+// Single-row search also counts repeated gate contacts in its score.
+inline CutPlan plan_cuts(const std::vector<const NetRoute*>& routes,int width) {
+    auto plan=native_cuts(routes,width);
+    for (const auto* route:routes) {
+        std::map<int,int> gates;
+        for (const auto& pt:route->terminals) if (pt.col%2 && ++gates[pt.col]==2) ++plan.violations;
+    }
     return plan;
 }
 

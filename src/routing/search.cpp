@@ -482,7 +482,7 @@ class Population : private SlotStats {
         if (!grid.physical_rows) {
             std::vector<const NetRoute*> owners;
             for (auto id : member.genes) if (id) owners.push_back(&entry(id).route);
-            const auto plan=n7::plan_cuts(owners,n7::x(grid.last)+n7::pitch,grid.stagger);
+            const auto plan=n7::plan_cuts(owners,n7::x(grid.last)+n7::pitch);
             cost+=1000LL*plan.violations+plan.cuts.size();
             if (grid.plan_contacts) {
                 cost+=1000LL*n7::contact_window(owners,grid.last,grid.bridge).conflicts;
@@ -1084,8 +1084,15 @@ public:
                 auto nets=n7::device_access(result,r);
                 std::vector<const NetRoute*> owners;
                 for (const auto& net:nets) owners.push_back(&net);
-                auto plan=n7::native_cuts(owners,n7::width(row));
-                if (plan.violations && grid.diagnostics) grid.diagnostics->invalid_cut_rows.insert(r);
+                std::vector<n7::CutSite> witness;
+                auto plan=n7::native_cuts(owners,n7::width(row),&witness);
+                if (plan.violations && grid.diagnostics) {
+                    grid.diagnostics->invalid_cut_rows.insert(r);
+                    for (auto site:witness) {
+                        auto& failure=grid.diagnostics->nets[owners.at(site.owner)->name];
+                        failure.include({site.col,n7::global_track(r,site.track),site.via ? 2 : 1});
+                    }
+                }
                 search_log("population-row row=",r," connected=",connected," jobs=",jobs.size(),
                            " contacts_clear=",n7::contacts_clear(row,nets)," native_cuts=",!plan.violations);
                 if (grid.failures && connected==jobs.size()) {
@@ -1123,7 +1130,6 @@ std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,
     Tracks tracks(n7::last_column(placement),1);
     tracks.m2_jumps=placement.m2_jumps;
     tracks.jump_track=placement.jump_track;
-    tracks.stagger=placement.flexible_contacts;
     tracks.bridge=placement.md_bridge;
     tracks.plan_contacts=placement.plan_contacts;
     return run_population(std::move(tracks),assigned ? *assigned : build_jobs(cell,placement),seed,probe);

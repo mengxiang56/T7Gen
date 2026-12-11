@@ -105,7 +105,7 @@ std::optional<std::vector<NetRoute>> route_trunks(const Placement& order,const J
             std::vector<const NetRoute*> owners;
             for (const auto& net:result) owners.push_back(&net);
             return contact_window(owners,last,order.md_bridge).conflicts==0 &&
-                   plan_cuts(owners,width(order),true).violations==0;
+                   plan_cuts(owners,width(order)).violations==0;
         }
         int j=sequence[depth];
         for (const auto& p:catalog[j]) {

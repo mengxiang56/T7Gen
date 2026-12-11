@@ -55,7 +55,7 @@ struct Placed {
 enum class H240MetalStyle { Compact, ExtendedPins, TrackAligned };
 struct H240PinLanding {
     std::string net;
-    int column=0,track=0,cy=0,mask=0;
+    int column=0,track=0,cy=0,mask=0,anchor_col=-1;
 };
 
 struct Placement {

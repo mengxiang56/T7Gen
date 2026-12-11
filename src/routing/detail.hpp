@@ -133,7 +133,6 @@ public:
     RouteDiagnostics* diagnostics=nullptr;
     bool m2_jumps = false;
     int jump_track=0;
-    bool stagger = false;
     bool plan_contacts=false;
     const Placement* devices_layout=nullptr;
     ContactRows contacts;

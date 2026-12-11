@@ -7,7 +7,7 @@
 
 namespace stdgen::n7 {
 // Enclose the landings on a legal M1 interval inside this row.
-inline std::pair<int,int> m1_interval(int lo,int hi,int via_lo,int via_hi,int min_length=200) {
+inline std::pair<int,int> m1_interval(int lo,int hi,int via_lo,int via_hi,int min_length=240) {
     int first=std::max(0,std::min(lo-60,via_lo-80));
     int last=std::min(height,std::max(hi+60,via_hi+80));
     auto best=std::make_tuple(height+1,height+1,0,0);

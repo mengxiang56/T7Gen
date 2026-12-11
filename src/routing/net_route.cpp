@@ -355,13 +355,19 @@ void record_cut_node(CutRows& rows,Node n,int owner) {
 }
 void record_cut_route(CutRows& rows,const NetRoute& net,int owner) {
     if (rows.empty()) return;
-    for (const auto& [a,b]:net.edges)
+    for (const auto& [a,b]:net.edges) {
         for (auto p:{a,b}) record_cut_node(rows,{p.col,p.y/18,p.z},owner);
+        if (a.z==1 && b.z==1 && a.y==b.y)
+            for (int c=std::min(a.col,b.col)+1;c<std::max(a.col,b.col);++c)
+                record_cut_node(rows,{c,a.y/18,1},owner);
+    }
 }
 CutWitness row_witness(const n7::CutRow& row,int r,int width) {
     CutWitness out;
-    for (auto site:n7::cut_conflict(row,width))
-        out.push_back({site.owner,{site.col,n7::global_track(r,site.track),site.via ? 2:1}});
+    for (auto site:n7::cut_conflict(row,width)) {
+        std::pair<int,Node> entry{site.owner,{site.col,n7::global_track(r,site.track),site.via ? 2 : 1}};
+        if (std::find(out.begin(),out.end(),entry)==out.end()) out.push_back(entry);
+    }
     return out;
 }
 // Prefer a specific movable hole to banning a whole M0 landing.

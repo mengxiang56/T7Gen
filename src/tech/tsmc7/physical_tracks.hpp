@@ -1,6 +1,7 @@
 #pragma once
 #include "tech/tsmc7/local_interconnect.hpp"
 #include "tech/tsmc7/multirow.hpp"
+#include "tech/tsmc7/via0_patterns.hpp"
 #include <cstdlib>
 namespace stdgen::n7 {
 // The graph and the writer use the same half-nanometre rectangles. Logical
@@ -114,23 +115,36 @@ inline bool track_conflict(const Rectangle& a,const Rectangle& b,
     if (a.layer==159 || (a.layer>=51 && a.layer<=54)) {
         int distance=(a.layer==51 && a.mask==b.mask) || a.layer==52 ? 188:100;
         auto square=[](const Rectangle& cut){return cut.right-cut.left==40 && cut.top-cut.bottom==40;};
-        // Only the audited H240 axis-facing square pairs have these exceptions.
+        // SVIA0 in H240. Directional rules use signed edge gaps and
+        // strict PRL windows. Require both covering stripes for the newly
+        // admitted corner case; unknown connectivity retains its old halo.
+        auto covered=[](const Rectangle& cut,const Rectangle* pad) {
+            return centered_via0(cut,pad) && pad->bottom<=cut.bottom && cut.top<=pad->top;
+        };
+        if (a.layer==159 && square(a) && square(b) && relation!=NetRelation::Unknown &&
+            (dx<0 || dy<0 || (covered(a,m1a) && covered(b,m1b)))) {
+            bool same=relation==NetRelation::Same;
+            if (dy<40 && dx>=0 && dx<(same ? 64 : 84)) return true;
+            if (!same && dx<52 && dy>=0 && dy<88) return true;
+            int radial=same && dx<0 && centered_via0(a,m1a) && centered_via0(b,m1b) ? 40 : 64;
+            int gx=std::max(0,dx),gy=std::max(0,dy);
+            return gx<radial && gy<radial && gx*gx+gy*gy<radial*radial;
+        }
+        // VIA1 axis-facing exceptions retain the existing mask restrictions.
         // Unknown ownership, corners, bars and higher cuts keep their old halo.
-        if ((a.layer==159 || (a.layer==51 && a.mask!=b.mask &&
-             (a.mask==255 || a.mask==256) && (b.mask==255 || b.mask==256))) &&
+        if ((a.layer==51 && a.mask!=b.mask &&
+             (a.mask==255 || a.mask==256) && (b.mask==255 || b.mask==256)) &&
             square(a) && square(b)) {
             if (dx>=0 && dy<0) {
                 if (relation==NetRelation::Different) distance=84;
-                if (relation==NetRelation::Same) distance=a.layer==159 ? 64 : 74;
+                if (relation==NetRelation::Same) distance=74;
             }
             if (dy>=0 && dx<0) {
                 if (relation==NetRelation::Different) distance=88;
-                if (relation==NetRelation::Same && a.layer==159)
-                    distance=centered_via0(a,m1a) && centered_via0(b,m1b) ? 40 : 64;
             }
         }
         int gx=std::max(dx,0),gy=std::max(dy,0);
-        return gx*gx+gy*gy<distance*distance;
+        return gx<distance && gy<distance && gx*gx+gy*gy<distance*distance;
     }
     if (a.layer==32 && m2_corner_conflict(dx,dy,a.mask==b.mask)) return true;
     if (a.layer==32 && a.mask==b.mask && dx<0) {

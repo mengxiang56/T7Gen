@@ -318,7 +318,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         std::pair<int,int> quality{
             static_cast<int>(trial.size()-connected.size()),
             (candidate.plan_contacts ? n7::contact_window(connected,n7::last_column(candidate),candidate.md_bridge).conflicts : 0)+
-            n7::long_od_gaps(candidate)+n7::plan_cuts(connected,n7::width(candidate),candidate.flexible_contacts).violations};
+            n7::long_od_gaps(candidate)+n7::plan_cuts(connected,n7::width(candidate)).violations};
         if (quality==std::make_pair(0,0) &&
             (!assign_contacts(candidate,trial) || !n7::printable_single_devices(candidate,trial))) ++quality.second;
         n7::AccessScore score{};

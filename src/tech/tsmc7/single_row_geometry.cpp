@@ -27,14 +27,22 @@ bool printed_single_devices_ok(RowGeometry& g,const Placement& p,const std::vect
 
 bool printable_single_devices(const Placement& p,const std::vector<NetRoute>& routes) {
     RowGeometry g;
-    draw(g,p,routes);
+    std::vector<const NetRoute*> owners;
+    for (const auto& route:routes) owners.push_back(&route);
+    auto cuts=native_cuts(owners,width(p));
+    if (cuts.violations) return {};
+    draw(g,p,routes,&cuts);
     std::string failure;
     return printed_single_devices_ok(g,p,routes,failure);
 }
 
 std::optional<RowGeometry> single_row_geometry(const Cell& cell,const Placement& p,const std::vector<NetRoute>& routes) {
     PinGeometry g;
-    draw(g,p,routes);
+    std::vector<const NetRoute*> owners;
+    for (const auto& route:routes) owners.push_back(&route);
+    auto cuts=native_cuts(owners,width(p));
+    if (cuts.violations) return {};
+    draw(g,p,routes,&cuts);
     std::string reason;
     if (!printed_single_devices_ok(g,p,routes,reason) || !terminal_geometry_ok(g,routes)) return {};
     for (const auto& e:cpo_endpoints(g,p)) if (e.violated()) return {};

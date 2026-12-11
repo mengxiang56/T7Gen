@@ -156,7 +156,7 @@ std::optional<n7::RowGeometry> route_single_row_blocks(const Cell& cell,const Co
             return single_row_trunks(p,fixed,[&](auto placed,auto nets) {
                 std::vector<const NetRoute*> owners;
                 for (const auto& n:nets) owners.push_back(&n);
-                if (n7::plan_cuts(owners,n7::width(placed),true).violations ||
+                if (n7::plan_cuts(owners,n7::width(placed)).violations ||
                     !color_contacts(placed,cfg,nets)) return false;
                 accepted=accept(placed,nets);
                 return accepted;

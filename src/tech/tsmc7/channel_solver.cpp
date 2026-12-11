@@ -315,7 +315,7 @@ std::vector<NetRoute> route_channel(Placement& p,const std::vector<ChannelNet>& 
             }
         } else if (vg_bipartite(diffusion) &&
             !contact_window(owners,last,p.md_bridge).conflicts && contacts_clear(p,routes) &&
-            !plan_cuts(owners,width(p),true).violations) {
+            !plan_cuts(owners,width(p)).violations) {
             if (!check || check(p,routes)) return routes;
         }
         if (check) for (const auto& g:groups) {

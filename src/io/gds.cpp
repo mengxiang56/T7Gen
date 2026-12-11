@@ -171,7 +171,14 @@ void validate_n7(const Cell& c) {
 void write_n7(const std::filesystem::path& path, const Cell& cell, const Placement& placement,
               const std::vector<NetRoute>& routes) {
     n7::RowGeometry geometry;
-    n7::draw(geometry,placement,routes);
+    std::vector<const NetRoute*> owners;
+    for (const auto& net:routes) owners.push_back(&net);
+    auto cuts=n7::native_cuts(owners,n7::width(placement),nullptr,&placement.pin_landing);
+    if (cuts.violations) throw std::runtime_error("infeasible VIA0/CM0 assignment");
+    n7::draw(geometry,placement,routes,&cuts);
+    geometry=n7::shape_pin_stems(geometry,n7::width(placement),1);
+    if (!n7::native_metal_edges_ok(geometry,n7::width(placement),1))
+        throw std::runtime_error("single-row VIA0/metal verification failed");
     std::string failure;
     if (!n7::printed_single_devices_ok(geometry,placement,routes,failure)) throw std::runtime_error(failure);
     n7::write_rows(path,cell,geometry);
