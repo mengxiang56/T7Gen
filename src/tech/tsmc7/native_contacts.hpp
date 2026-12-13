@@ -358,6 +358,21 @@ inline bool mp_clear(const RowGeometry& g,int cx,int cy) {
     }
     return true;
 }
+// CCI can extract a floating FILL3 as a MOS when a contacted PO
+// segment crosses either PODE end of its OD. A CPO between the MP
+// and the island disconnects them, even on a common grating axis.
+inline bool fill3_end_contact(const RowGeometry& g,const Rectangle& od) {
+    for (int axis:{od.left+8,od.right-8}) {
+        for (auto [bottom,top]:conducting_spans(g,17,axis)) {
+            if (top<=od.bottom || bottom>=od.top) continue;
+            for (const auto& mp:g.boxes)
+                if (mp.layer==84 && mp.mask==2 && mp.left<axis+8 && axis-8<mp.right &&
+                    mp.bottom<top && bottom<mp.top) return true;
+        }
+    }
+    return false;
+}
+
 // Recheck the printed, cut PO against every functional gate and selected MP.
 inline bool gate_domains_ok(const RowGeometry& g,const Placement& p,const std::vector<NetRoute>& routes) {
     std::map<std::pair<int,Span>,std::string> owners;
@@ -381,6 +396,7 @@ inline bool gate_domains_ok(const RowGeometry& g,const Placement& p,const std::v
             if (x(d.x+1)==axis && row_coordinate(d.row,d.fet.pmos?378:102)==cy)
                 functional=true;
         if (functional) continue;
+        if (fill3_end_contact(g,od)) return false;
         const auto spans=conducting_spans(g,17,axis);
         const auto po=std::find_if(spans.begin(),spans.end(),[&](Span s) {
             return s.first<=od.bottom && od.top<=s.second;

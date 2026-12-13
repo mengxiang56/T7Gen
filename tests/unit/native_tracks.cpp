@@ -715,6 +715,32 @@ void check_window_port_access() {
     std::cout<<"Frozen 100 nm port SAT, shaped ports passed, short active port "<<denied.detail<<"\n";
 }
 
+void check_fill_end_contacts() {
+    const int axis=x(3);
+    for (int side:{-1,1}) {
+        Placement p{{},{},8};
+        RowGeometry g;
+        g.box(6,0,axis-pitch-8,64,axis+pitch+8,140);
+        g.box(17,0,axis-8,0,axis+8,height);
+        const int end=axis+side*pitch;
+        // A grating across two mirrored rows with no seam cut.
+        for (int y0:{0,height}) g.box(17,0,end-8,y0,end+8,y0+height);
+        g.box(84,2,end+9,700,end+49,740);
+        require(gate_domains_ok(g,p,{}),"isolated single-sided FILL3 or off-axis MP rejected");
+        g.box(84,2,end-20,700,end+20,740);
+        require(!gate_domains_ok(g,p,{}),"contacted PODE across seam escaped FILL3 check");
+        auto active=p;
+        active.n.push_back({{"n","d","a","s","VBB",false,2},2,false});
+        require(gate_domains_ok(g,active,{}),"one-finger functional OD mistaken for fill");
+        g.box(17,11,end-57,460,end+57,500);
+        require(gate_domains_ok(g,p,{}),"cut PODE retained a remote MP");
+        g.box(84,2,end-20,320,end+20,360);
+        require(!gate_domains_ok(g,p,{}),"opposite band MP biases FILL3 edge");
+        g.box(17,11,end-57,220,end+57,260);
+        require(gate_domains_ok(g,p,{}),"local CPO did not isolate FILL3 edge");
+    }
+}
+
 void check_floating_fill_gate() {
     Placement p;
     RowGeometry g;
@@ -1578,4 +1604,4 @@ void check_negotiation() {
     require(costs.price(k,4)==24,"base times historical and present costs");
 }
 }
-int main() {check_compulsory_preflight();check_floating_fill_gate();check_in_row_bridge();check_single_row_stems();check_order_recovery();check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+int main() {check_compulsory_preflight();check_floating_fill_gate();check_fill_end_contacts();check_in_row_bridge();check_single_row_stems();check_order_recovery();check_corridor_search();check_cancellation();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
