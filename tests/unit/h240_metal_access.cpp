@@ -13,6 +13,34 @@ static void require(bool ok,const char* message) {
 }
 
 int main() {
+    RowGeometry locked;
+    locked.box(31,256,77,20,151,260);
+    locked.box(31,256,77,460,151,700);
+    locked.box(159,250,94,100,134,140);
+    locked.box(51,250,94,580,134,620);
+    locked.box(33,316,64,600,112,900);
+    auto packed=pack_column_stems(locked,2280,2);
+    require(packed && packed->boxes[0].top==240 && packed->boxes[1].bottom==480 &&
+            packed->boxes[4].bottom==600 && packed->boxes[4].top==900,
+            "column repair did not preserve frozen upper metal");
+    locked.box(51,250,94,480,134,520);
+    require(!pack_column_stems(locked,2280,2),"infeasible enclosure should reject column repair");
+    RowGeometry phase;
+    for (int z:{3,4,5}) for (int col:{2,4}) phase.boxes.push_back(footprint(col,4,z,2280,960));
+    phase.boxes.push_back({51,250,200,200,240,240});
+    align_vertical_masks(phase);
+    require(phase.boxes[0].mask==255 && phase.boxes[1].mask==256,"keep M1-only phase");
+    phase.boxes.push_back(footprint(2,4,7,2280,960));
+    const auto before=phase.boxes;
+    for (int pass=0;pass<2;++pass) {
+        align_vertical_masks(phase);
+        for (size_t i=0;i<before.size();++i) {
+            const auto& a=before[i];const auto& b=phase.boxes[i];
+            require(a.layer==b.layer && a.left==b.left && a.bottom==b.bottom &&
+                    a.top==b.top && a.right==b.right,"mask alignment changed printed geometry");
+            require(b.mask==(i<4 ? 511-a.mask:a.mask),"M1 and VIA1 must change phase together once");
+        }
+    }
     const Rectangle bar{32,255,0,0,368,40};
     for (int mask:{255,256}) {
         const int limit=mask==bar.mask ? 200:120;

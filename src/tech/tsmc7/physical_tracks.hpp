@@ -12,6 +12,22 @@ inline bool signal_track(int t) {
     int v=local_track(t);
     return v==2 || v==4 || v==6 || v==8;
 }
+// Native M3 axes are on 88 half-nm multiples, with mask 315 at x=0.
+// At a common site origin of zero, M1 mask 255 occupies odd multiples
+// of 114. The M1-only writer normally uses the other global phase.
+// Exchange the two colour names together (including coloured VIA1),
+// leaving every same/different pair and every coordinate unchanged.
+inline void align_vertical_masks(RowGeometry& g) {
+    if (std::none_of(g.boxes.begin(),g.boxes.end(),[](const Rectangle& b){return b.layer==33;})) return;
+    for (const auto& b:g.boxes) if (b.layer==31 && (b.mask==255 || b.mask==256)) {
+        const int axis=b.left+b.right;
+        if (axis%(2*pitch)) continue;
+        if (b.mask==(axis/(2*pitch)%2 ? 255:256)) return;
+        for (auto& box:g.boxes) if ((box.layer==31 || box.layer==51) && (box.mask==255 || box.mask==256))
+            box.mask=511-box.mask;
+        return;
+    }
+}
 inline bool legal_m1_length(int span) {
     // Geometry units are half nm. For a 37 nm M1 the non-minimum
     // pitch length is from the discrete list or at least 180 nm.

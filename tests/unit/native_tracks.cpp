@@ -1368,6 +1368,19 @@ void check_native_boundaries() {
     Cell pin_cell{"edge",{"A"},{}};
     std::string evidence;
     require(pin_windows(ends,pin_cell,2280,2,evidence),"two usable windows on a boundary M1 pin");
+    // An internal signal with an already on-grid but oversized M1
+    // still has room for shortening around a fixed VIA0.
+    RowGeometry long_stem;
+    long_stem.box(31,255,419,60,493,580);
+    long_stem.box(159,250,436,260,476,300);
+    auto trimmed=shape_pin_stems(long_stem,2280,2);
+    const auto& stripe=trimmed.boxes.back();
+    require(stripe.layer==31 && stripe.top-stripe.bottom==280 &&
+            stripe.top>=360 && stripe.bottom<=200,"trim M1 around a fixed via");
+    long_stem.text(202,"A",456,280,31);
+    auto preserved=shape_pin_stems(long_stem,2280,2);
+    require(preserved.boxes.back().top-preserved.boxes.back().bottom==520,
+            "preserve useful access windows when minimizing M1");
     auto standard=shape_pin_stems(ends,2280,2);
     require(std::any_of(standard.boxes.begin(),standard.boxes.end(),[](Rectangle b) {
         return b.left==114-37 && b.bottom==0 && b.top==280;

@@ -258,6 +258,27 @@ bool native_metal_edges_ok(const RowGeometry& g,int w,int rows,std::string* fail
     }
     return via0_pattern_conflict(holes).empty() || reject("via0_pattern");
 }
+// All candidate stem ends on one M1 axis see the same VIA1 and M2
+// obstacles. Query the full column once. The only remaining dependence
+// on the ends is enclosure of each access point by 80 half-nm.
+namespace {
+class StemWindows {
+    std::vector<int> sites;
+public:
+    StemWindows(bool pin,const RowGeometry& g,Box stem,int w,int h) {
+        if (!pin) return;
+        stem.bottom=0;
+        stem.top=h;
+        sites=access_sites(g,stem,w,h);
+    }
+    size_t count(const Box& b) const {
+        if (b.top-b.bottom<160) return 0;
+        const auto first=std::lower_bound(sites.begin(),sites.end(),b.bottom+80);
+        return std::upper_bound(first,sites.end(),b.top-80)-first;
+    }
+};
+}
+
 RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
     RowGeometry g=original;
     std::map<XY,std::vector<XY>> axes;
@@ -291,26 +312,99 @@ RowGeometry shape_pin_stems(const RowGeometry& original,int w,int rows) {
             required_lo=std::min(required_lo,cy(via)-80);required_hi=std::max(required_hi,cy(via)+80);
         }
         if (required_lo>required_hi || required_lo<0 || required_hi>h) continue; // exterior PG
-        int length=stem.top-stem.bottom;
-        if (!pin && (!has_cut || (stem.bottom%80==60 && stem.top%80==20)) && stem.bottom>=0 && stem.top<=h && stem.bottom<=required_lo && stem.top>=required_hi &&
-            length>=240 && legal_m1_length(length)) continue;
         // Base-library 37 nm M1 stripes terminate at 30+40k nm below
         // and 10+40k nm above. Prefer these fill-compatible ends when
         // they enclose the routed vias and still offer two pin landings.
-        auto best=std::make_pair(3,std::numeric_limits<int>::max());
+        // Compare printed lengths before displacement. Prefer preserving
+        // all existing pin windows. If that is impossible the ordinary
+        // two-window legalization is still available.
+        const StemWindows domain(pin,g,stem,w,h);
+        const size_t windows=domain.count(stem);
+        using Rank=std::tuple<bool,int,int,int>;
+        std::optional<Rank> best;
         Box replacement=stem;
         for (int lo=0;lo<=required_lo;lo+=20) for (int hi=std::max(lo+240,((required_hi+19)/20)*20);hi<=h;hi+=20) {
             if (!legal_m1_length(hi-lo)) continue;
             Box option{31,stem.mask,stem.left,lo,stem.right,hi};
             int off_grid=int(lo%80!=60)+int(hi%80!=20);
-            auto cost=std::make_pair(recessed || has_cut ? off_grid : 0,std::abs(stem.bottom-lo)+std::abs(stem.top-hi));
-            if (cost>=best || (pin && access_sites(g,option,w,h).size()<2)) continue;
+            // A label alone does not define the full reach of a pin.
+            // Without a routed cut keep the original displacement preference.
+            Rank cost{false,recessed || has_cut ? off_grid : 0,has_cut ? hi-lo : 0,
+                      std::abs(stem.bottom-lo)+std::abs(stem.top-hi)};
+            if (best && cost>=*best) continue;
+            if (pin) {
+                const size_t available=domain.count(option);
+                if (available<2) continue;
+                std::get<0>(cost)=available<windows;
+                if (best && cost>=*best) continue;
+            }
             if (std::any_of(stems.begin(),stems.end(),[&](const Box& s){return &s!=&stem && track_conflict(option,s);})) continue;
             best=cost;replacement=option;
         }
         stem=replacement;
     }
     g.boxes.insert(g.boxes.end(),stems.begin(),stems.end());
+    return g;
+}
+
+// Retry an entire column at once. The first pass may have left a pair
+// of short pads which each prevent the other from growing. Freeze every
+// cut and label and all upper metals, including trees above M2. For a
+// fixed order the earliest feasible top leaves maximum space for the
+// suffix. Adjacent axes are a pitch apart and checked again on output.
+std::optional<RowGeometry> pack_column_stems(const RowGeometry& shaped,int w,int rows) {
+    auto g=shaped;
+    std::map<int,std::vector<Box*>> columns;
+    for (auto& b:g.boxes) if (b.layer==31) columns[cx(b)].push_back(&b);
+    const int h=height*rows;
+    bool changed=false;
+    for (auto& [axis,col]:columns) {
+        std::sort(col.begin(),col.end(),[](auto a,auto b){return a->bottom<b->bottom;});
+        bool legal=true;
+        int floor=0;
+        for (auto stem:col) {
+            int length=stem->top-stem->bottom;
+            legal &= stem->bottom>=floor && length>=240 && legal_m1_length(length);
+            floor=stem->top+240;
+        }
+        if (legal) continue;
+        floor=0;
+        for (auto stem:col) {
+            int low=h,high=0;
+            bool pin=false;
+            for (const auto& v:shaped.boxes) if ((v.layer==159 || v.layer==51) &&
+                    v.mask==250 && covers(*stem,cx(v),cy(v))) {
+                low=std::min(low,cy(v)-80);
+                high=std::max(high,cy(v)+80);
+            }
+            for (const auto& l:shaped.labels) if (l.layer==202 && l.type==31 && covers(*stem,l.x,l.y)) {
+                pin=true;
+                low=std::min(low,l.y-1);
+                high=std::max(high,l.y+1);
+            }
+            if (high<low) {
+                if (stem->bottom<floor) return {};
+                floor=stem->top+240;
+                continue;
+            }
+            const StemWindows domain(pin,shaped,*stem,w,h);
+            bool placed=false;
+            for (int hi=std::max(floor+240,((high+19)/20)*20);hi<=h && !placed;hi+=20) {
+                for (int lo=std::min(hi-240,low/20*20);lo>=floor && low>=0;lo-=20) {
+                    if (!legal_m1_length(hi-lo)) continue;
+                    Box option=*stem;
+                    option.bottom=lo;option.top=hi;
+                    if (pin && domain.count(option)<2) continue;
+                    *stem=option;
+                    floor=hi+240;
+                    changed=placed=true;
+                    break;
+                }
+            }
+            if (!placed) return {};
+        }
+    }
+    if (!changed) return {};
     return g;
 }
 

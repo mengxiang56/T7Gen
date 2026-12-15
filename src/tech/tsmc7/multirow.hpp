@@ -22,6 +22,7 @@ struct RowGeometry {
 inline void routing_owner(RowGeometry& g,const std::string& n) {g.owner=n;}
 bool native_metal_edges_ok(const RowGeometry&,int width,int rows,std::string* failure=nullptr);
 RowGeometry shape_pin_stems(const RowGeometry&,int width,int rows);
+std::optional<RowGeometry> pack_column_stems(const RowGeometry&,int width,int rows);
 bool pin_windows(const RowGeometry&,const Cell&,int width,int rows,std::string& failure);
 std::optional<RowGeometry> legalize_row_access(const RowGeometry&,int width,int rows,std::chrono::steady_clock::time_point deadline,unsigned seed,std::string* failure=nullptr);
 struct SatRoute;

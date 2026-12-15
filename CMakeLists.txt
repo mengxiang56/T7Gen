@@ -81,6 +81,7 @@ endforeach()
 foreach(target h240-native-tracks-check h240-block-contacts-check)
   target_link_libraries(${target} PRIVATE mgen-routing)
 endforeach()
+target_link_libraries(h240-metal-access-check PRIVATE mgen-routing)
 target_link_libraries(h240-native-tracks-check PRIVATE ${Z3_LIBRARY})
 target_link_libraries(h240-block-contacts-check PRIVATE ${Z3_LIBRARY})
 
