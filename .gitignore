@@ -41,3 +41,6 @@ cmake-build-*/
 !/archive/results/tsmc7-native-multirow/*/evidence-tools/*.cpp
 !/archive/results/tsmc7-native-multirow/*/run-support/observer.cpp
 !/archive/results/tsmc7-native-multirow/*/run-support/time-limit.diff
+
+# Shared local research ledger and generated physical evidence
+/research_data/

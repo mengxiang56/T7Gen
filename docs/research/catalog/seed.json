@@ -1,0 +1,211 @@
+[
+  {
+    "id": "R00",
+    "kind": "task",
+    "state": "done",
+    "title": "建立持久化研发记忆",
+    "note": "已建立记忆系统并完成独立交接。此为迁移快照，实时状态须恢复本地台账。",
+    "owner": "memory-bootstrap",
+    "evidence": "docs/research/handoffs/2026-12-13.md"
+  },
+  {
+    "id": "R01",
+    "kind": "task",
+    "state": "planned",
+    "title": "恢复 18 CPP 紧凑子块与共同宽度",
+    "note": "优先补回试验标识和可复现实物，分离遍历顺序、目标宽度与子块排序的效应。"
+  },
+  {
+    "id": "R02",
+    "kind": "task",
+    "state": "planned",
+    "title": "增量物理兼容性",
+    "note": "区分确定的双 MP 冲突和依赖上下文的候选，测合法候选保留率，禁止放宽规则。"
+  },
+  {
+    "id": "R03",
+    "kind": "task",
+    "state": "planned",
+    "title": "跨分区真实资源分配",
+    "note": "用已有路树占用、端口可达性和多网竞争评估组合，反馈到布局及重新分区。"
+  },
+  {
+    "id": "R04",
+    "kind": "task",
+    "state": "planned",
+    "title": "验证候选排序和错误剪枝",
+    "note": "固定候选池分层等预算试布，含深搜并列打破与 P03 历史结果复核。"
+  },
+  {
+    "id": "R05",
+    "kind": "task",
+    "state": "planned",
+    "title": "失败候选快照与回放",
+    "note": "本轮仅交付接口设计。后续独立实现并验证几何、路树和冲突回放，再推进复现实验。"
+  },
+  {
+    "id": "R06",
+    "kind": "task",
+    "state": "blocked",
+    "title": "192 管面积突破",
+    "note": "依赖 R01–R05。M2 八行不超过 18 CPP 且有效，保留跨行及百管以内对照。"
+  },
+  {
+    "id": "R07",
+    "kind": "task",
+    "state": "paused",
+    "title": "384 与 768 管分层生成",
+    "note": "待 192 管与小单元验证、解除分区上限后重启，不提前宣称通过。"
+  },
+  {
+    "id": "R08",
+    "kind": "task",
+    "state": "planned",
+    "title": "物理验收与库级质量",
+    "note": "跟踪引脚接入、寄生与时序，按指定输入独立记录 MDRC 五类证据。尚未授权运行。"
+  },
+  {
+    "id": "H-lastnet",
+    "kind": "experiment",
+    "state": "inconclusive",
+    "title": "Gemini 四组末网鉴别",
+    "note": "冻结布局、接点局部移动和随机对照未闭合六个近解，长预算部分改善。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-seam",
+    "kind": "experiment",
+    "state": "inconclusive",
+    "title": "按双侧源漏断口压紧",
+    "note": "四颗回归，原始记录独立于正式 MDRC。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-fedp-static-rescan",
+    "kind": "experiment",
+    "state": "superseded",
+    "title": "MAC 等价结构筛选",
+    "note": "逻辑等价替换已退出本阶段固定网表口径。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-fedp-large-fixed",
+    "kind": "experiment",
+    "state": "validated",
+    "title": "同源固定融合筛选",
+    "note": "192、384、768 管同一批叶实例，原库面积已量化，布通另判。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-h240-small-1212",
+    "kind": "experiment",
+    "state": "inconclusive",
+    "title": "百管以内基线",
+    "note": "27 份网表 28 配置，严格零浮空与电气回读分列。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-fusion-192",
+    "kind": "experiment",
+    "state": "inconclusive",
+    "title": "192 管通用双行分区",
+    "note": "240 秒六次电气通过，面积和浮空未达目标。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-review-next",
+    "kind": "experiment",
+    "state": "inconclusive",
+    "title": "排序修复与通用布线复核",
+    "note": "区分 18 CPP 候选和最终图，见历史报告。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-parallel-review",
+    "kind": "experiment",
+    "state": "inconclusive",
+    "title": "三个对话的交叉审查",
+    "note": "另有零浮空但面积更大的样本，比较前核对 CDL。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-compact-review",
+    "kind": "experiment",
+    "state": "promising",
+    "title": "紧凑行设计与双 MP",
+    "note": "18 CPP 三次 4/54 来自同一次失败，保留为 R01 线索。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-unified",
+    "kind": "experiment",
+    "state": "inconclusive",
+    "title": "统一调度与 P03",
+    "note": "旧 2×28、9478、50 过孔已复核。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-wire-quality",
+    "kind": "experiment",
+    "state": "promising",
+    "title": "保护与走线成本",
+    "note": "protect 与 hold 的低出图率不足以判死，重验全局竞争。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-best-layout",
+    "kind": "experiment",
+    "state": "inconclusive",
+    "title": "跨种子最优与窄组合",
+    "note": "19 CPP 预筛改善未兑现为更窄成品。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-reuse",
+    "kind": "experiment",
+    "state": "promising",
+    "title": "复用及接缝探索",
+    "note": "需区分完整树继承与物理可布性。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-recombine",
+    "kind": "experiment",
+    "state": "promising",
+    "title": "同宽重排、缩线和跨候选继承",
+    "note": "192 管八行 20 CPP 代价 29676。借树与换块仍待独立归因。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-global-flow",
+    "kind": "experiment",
+    "state": "promising",
+    "title": "共同宽度生成及全局反馈",
+    "note": "together 种子 6 有 36/256 过预检，最佳剩 5 网。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-capacity",
+    "kind": "experiment",
+    "state": "promising",
+    "title": "全局粗容量与接点变换",
+    "note": "deepaccess 种子 8 的 224/256 通过后只提交 2 个，仍缺 7 网。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-coopt",
+    "kind": "experiment",
+    "state": "inconclusive",
+    "title": "分区、资源与压紧三轮消融",
+    "note": "107、72、76 对。仅保留零继承候选平移，其余按变体分别评价。",
+    "evidence": "docs/research/HISTORY.md"
+  },
+  {
+    "id": "H-retrospective",
+    "kind": "experiment",
+    "state": "inconclusive",
+    "title": "跨版本复盘",
+    "note": "纠正 P03、192 管近解和窄宽度淘汰率，记录 R01–R05。",
+    "evidence": "docs/research/HISTORY.md"
+  }
+]
