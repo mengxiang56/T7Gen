@@ -15,12 +15,16 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .sweep_records import run_generator
+else:
+    from sweep_records import run_generator
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -187,7 +191,6 @@ def run_one(
             "H240_SAT_SECONDS": args.sat_seconds,
         },
     }
-    (run_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
     env = os.environ.copy()
     env["STDGEN_SEED"] = str(args.seed)
@@ -196,37 +199,12 @@ def run_one(
     env["STDGEN_ASYNC_SAT_WORKERS"] = str(args.async_sat_workers if args.sat_fallback else 0)
 
     log_path = run_dir / "run.log"
-    t0 = time.monotonic()
-    with log_path.open("w") as lf:
-        proc = subprocess.run(
-            ["stdbuf", "-oL", "-eL", str(mgen), "config.json", "0"],
-            cwd=run_dir,
-            env=env,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-        )
-    wall_s = round(time.monotonic() - t0, 2)
-
-    gds_files = sorted(gds_dir.glob("*.gds2"))
-    primary = next((g for g in gds_files if g.name.count(".") == 1), gds_files[0] if gds_files else None)
-    gds_info = inspect_gds(primary) if primary else None
-
+    record = run_generator(mgen, run_dir, cfg, env, log_path.name)
+    primary = gds_dir / (cell_name + ".gds2")
+    gds_info = inspect_gds(primary) if primary.is_file() else None
+    info = record["log"]
     text = log_path.read_text(errors="replace")
-    trials = len(re.findall(r"native-layout trial=", text))
-    best = None
-    for pat in (
-        r"route-result .* jobs=(\d+) disconnected=(\d+)",
-        r"feedback-route .* jobs=(\d+) disconnected=(\d+)",
-        r"deep-route .* jobs=(\d+) disconnected=(\d+)",
-    ):
-        for j_s, d_s in re.findall(pat, text):
-            j, d = int(j_s), int(d_s)
-            if j == 0:
-                continue
-            cand = (d, -(j - d), j)
-            if best is None or cand < best:
-                best = cand
-    err_lines = [l for l in text.splitlines() if l.startswith("MGen:") or "terminate called" in l]
+    err_lines = [line for line in text.splitlines() if "MGen:" in line or "terminate called" in line]
 
     area_ratio = round(gds_info["width_cpp"] / float(orig_cpp), 3) if gds_info else None
     return {
@@ -235,15 +213,15 @@ def run_one(
         "fets": fets,
         "orig_rows": orig_rows,
         "orig_cpp": orig_cpp,
-        "rc": proc.returncode,
+        **record,
+        "rc": record["returncode"],
         "status": "GDS" if gds_info else "NO_GDS",
-        "wall_s": wall_s,
-        "trials": trials,
-        "best_disc": 0 if gds_info else (best[0] if best else None),
-        "best_conn": f"{best[2]-best[0]}/{best[2]}" if best else ("1R-OK" if gds_info and orig_rows == 1 else "-"),
+        "trials": info["trials"],
+        "best_disc": info["best_missing"],
+        "best_conn": info["best_connected"],
         "area_ratio": area_ratio,
         "gds": gds_info,
-        "gds_path": str(primary) if primary else None,
+        "gds_path": str(primary) if gds_info else None,
         "log_path": str(log_path),
         "note": err_lines[-1] if err_lines and not gds_info else "",
     }

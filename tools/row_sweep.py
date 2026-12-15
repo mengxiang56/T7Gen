@@ -10,11 +10,14 @@ import os
 from pathlib import Path
 import re
 import struct
-import subprocess
-import time
 import tempfile
 
 import klayout.db as db
+
+if __package__:
+    from .sweep_records import run_generator, sha256
+else:
+    from sweep_records import run_generator, sha256
 
 
 def fingerprint(path):
@@ -65,27 +68,20 @@ def run_count(rows, config, args, root, name):
     layouts.mkdir()
     config = copy.deepcopy(config)
     config['paths']['outputPath'] = './gds/'
-    config['para'].update(NUM_ROWS=rows, H240_ROUTE_ALTERNATIVES=1, H240_KEEP_WIDTH_STEPS=1)
+    config['para']['NUM_ROWS'] = rows
+    if args.mode == 'enumerate':
+        config['para'].update(H240_ROUTE_ALTERNATIVES=1, H240_KEEP_WIDTH_STEPS=1)
     config['para']['H240_SECONDS']=args.seconds
     if rows>1:
         if args.max_metal_layer is not None:
             config['para']['max_metal_layer']=args.max_metal_layer
-    (directory / 'config.json').write_text(json.dumps(config, indent=2)+'\n')
-    # Multirow MGen enforces the main and SAT clocks and an outer watchdog.
-    # An additional main-only timeout here would kill the fallback.
-    timeout = None if args.seconds == 0 or (rows > 1 and config['para'].get('H240_SAT_FALLBACK')) else args.seconds
-    start = time.monotonic()
-    with (directory / 'generation.log').open('w') as log:
-        try:
-            proc = subprocess.run([args.generator, 'config.json', str(args.index)], cwd=directory,
-                                  env={**os.environ, 'STDGEN_SEED': str(args.seed)},
-                                  stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
-            status = 'finished' if proc.returncode == 0 else ('timeout' if proc.returncode == 124 else 'failed')
-            rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            status, rc = 'timeout', None
-    result = dict(rows=rows, status=status, returncode=rc, seconds=round(time.monotonic()-start, 3),
-                  candidates=[])
+    env = {**os.environ, 'STDGEN_SEED': str(args.seed)}
+    record = run_generator(args.generator, directory, config, env, 'generation.log', args.index)
+    status = {0: 'finished', 124: 'timeout'}.get(record['returncode'], 'failed')
+    fixed = config['para'].get('H240_FIXED_WIDTH_NM')
+    result = dict(rows=rows, status=status, seconds=record['wall_s'], candidates=[],
+                  mode=args.mode, fixed_width_nm=fixed, fixed_width_enforced=rows > 1 and fixed is not None,
+                  **record)
     stats = {}
     manifest = layouts / (name+'.candidates')
     if rows > 1 and manifest.exists():
@@ -107,9 +103,13 @@ def run_count(rows, config, args, root, name):
                 raise ValueError(f'candidate width does not match {gds}')
         result['candidates'].append(dict(file=str(gds.relative_to(root)), primary=gds.name==name+'.gds2',
                                          width_nm=w, height_nm=h, area_nm2=w*h, geometry=fingerprint(gds),
+                                         width_match=w == fixed if fixed is not None else None,
                                          lvs='unverified', fully_occupied=fully_occupied(details, rows), **details))
-    if status == 'finished' and not any(c['primary'] for c in result['candidates']):
+    primary = next((c for c in result['candidates'] if c['primary']), None)
+    if status == 'finished' and primary is None:
         result['status'] = 'missing_primary'
+    elif status == 'finished' and primary['width_match'] is False:
+        result['status'] = 'width_mismatch'
     (directory / 'result.json').write_text(json.dumps(result, indent=2)+'\n')
     return result
 
@@ -134,7 +134,9 @@ def save_index(root,index):
         for label, eligible in (
             ('generated', row['candidates']),
             ('LVS_correct', [c for c in row['candidates'] if c['lvs']=='correct'])):
-            eligible=[c for c in eligible if c['fully_occupied']]
+            # A generated but off-target GDS stays in the inventory. Do not
+            # promote it as a successful fixed-width result.
+            eligible=[c for c in eligible if c['fully_occupied'] and c.get('width_match') is not False]
             if eligible:
                 chosen=min(eligible, key=lambda c:(c['width_nm'], not c['primary'], c['file']))
                 picks.writerow([row['rows'],label,chosen['width_nm'],chosen['height_nm'],
@@ -158,19 +160,23 @@ def main():
     p.add_argument('output', type=Path, help='new archive directory')
     p.add_argument('--generator', type=Path, default=Path(__file__).resolve().parents[1]/'bin/MGen')
     p.add_argument('--rows', default='1,2,3,4')
-    p.add_argument('--seconds', type=int, default=3600, help='main search budget per row count, 0 for untimed multirow search')
+    p.add_argument('--mode', choices=('configured', 'enumerate'), default='configured',
+                   help='keep configured search paths (default) or force alternatives and width steps')
+    p.add_argument('--seconds', type=int, help='override H240_SECONDS (default from config or 3600), 0 for untimed multirow search')
     p.add_argument('--max-metal-layer',type=int,choices=range(2,6),help='multi-row internal metal ceiling (default M2)')
-    p.add_argument('--seed', type=int, default=1)
+    p.add_argument('--seed', type=int, default=os.getenv('STDGEN_SEED', '1'))
     args = p.parse_args()
     counts = sorted(set(int(v) for v in args.rows.split(',')))
     if not counts or min(counts)<1 or args.index<0:
         p.error('positive row counts and nonnegative cell index required')
+    config = json.loads(args.config.read_text())
+    if args.seconds is None:
+        args.seconds = config['para'].get('H240_SECONDS', 3600)
     if 1 in counts and not 1 <= args.seconds <= 3600:
         p.error('runs including one row require --seconds in 1..3600')
     if not 0 <= args.seconds <= 3600:
         p.error('multirow runs require --seconds in 0..3600')
     args.generator = args.generator.resolve(strict=True)
-    config = json.loads(args.config.read_text())
     if config.get('technology', 'tsmc7-h240-p57-svt') != 'tsmc7-h240-p57-svt':
         p.error('expected an H240 technology configuration')
     base = args.config.resolve().parent
@@ -190,14 +196,15 @@ def main():
     # Use the supplied library and cell index for each row count.
     (root/'source.cdl').write_bytes(source.read_bytes())
     config['paths']['cdlPath'] = '../source.cdl'
+    generator_sha256 = sha256(args.generator)
     with ThreadPoolExecutor(max_workers=min(4,len(counts))) as pool:
         results = list(pool.map(lambda rows: run_count(rows,config,args,root,name),counts))
     index = dict(cell=name, cell_index=args.index, source=str(source),
-                 source_sha256=hashlib.sha256((root/'source.cdl').read_bytes()).hexdigest(), generator_sha256=hashlib.sha256(args.generator.read_bytes()).hexdigest(),
+                 source_sha256=sha256(root/'source.cdl'), generator_sha256=generator_sha256, mode=args.mode,
                  seed=args.seed, seconds_per_count=args.seconds, runs=results)
     save_index(root,index)
     print(root/'candidates.tsv')
-    return int(not any(r['candidates'] for r in results))
+    return int(not any(c['width_match'] is not False for r in results for c in r['candidates']))
 
 
 if __name__ == '__main__':

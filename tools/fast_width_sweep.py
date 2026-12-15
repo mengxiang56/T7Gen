@@ -14,11 +14,15 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .sweep_records import parse_log, run_generator
+else:
+    from sweep_records import parse_log, run_generator
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -29,7 +33,7 @@ DEFAULT_CMPE42D4 = (
     / "archive/results/tsmc7-native-multirow/final/CMPE42D4-M2/single.cdl"
 )
 
-# Half-CPP step is 57 nm per CPP in TSMC 7nm H240 (P57).
+# One CPP is 57 nm in TSMC 7nm H240 (P57).
 CPP_NM = 57
 
 
@@ -149,6 +153,8 @@ def inspect_gds(gds_path: Path) -> dict[str, Any]:
 
     m1_segs, m1_nm = layer_stats(31, (255, 256), False)
     m2_segs, m2_nm = layer_stats(32, (255, 256), True)
+    m3_segs, m3_nm = layer_stats(33, (315, 316), False)
+    m4_segs, m4_nm = layer_stats(34, (330,), True)
     return {
         "gds": str(gds_path),
         "width_nm": round(w_nm, 1),
@@ -159,55 +165,10 @@ def inspect_gds(gds_path: Path) -> dict[str, Any]:
         "m1_nm": m1_nm,
         "m2_segs": m2_segs,
         "m2_nm": m2_nm,
-    }
-
-
-def parse_log(log_path: Path) -> dict[str, Any]:
-    text = log_path.read_text(errors="replace")
-    trials = len(re.findall(r"native-layout trial=", text))
-    routes = re.findall(
-        r"route-result trial=(\d+) variant=(\d+) seconds=([0-9.]+) jobs=(\d+) disconnected=(\d+)",
-        text,
-    )
-    deep_routes = re.findall(
-        r"deep-route trial=(\d+) variant=(\d+) prior_missing=(\d+) seconds=([0-9.]+) jobs=(\d+) disconnected=(\d+)",
-        text,
-    )
-    best_disc = None
-    best_conn = 0
-    best_jobs = 0
-    full_hits = 0
-    for _, _, _, jobs_s, disc_s in routes:
-        jobs_i, disc_i = int(jobs_s), int(disc_s)
-        if disc_i == 0 and jobs_i > 0:
-            full_hits += 1
-        if best_disc is None or (disc_i, -(jobs_i - disc_i)) < (best_disc, -best_conn):
-            best_disc = disc_i
-            best_conn = jobs_i - disc_i
-            best_jobs = jobs_i
-    for _, _, _, _, jobs_s, disc_s in deep_routes:
-        jobs_i, disc_i = int(jobs_s), int(disc_s)
-        if disc_i == 0 and jobs_i > 0:
-            full_hits += 1
-        if best_disc is None or (disc_i, -(jobs_i - disc_i)) < (best_disc, -best_conn):
-            best_disc = disc_i
-            best_conn = jobs_i - disc_i
-            best_jobs = jobs_i
-
-    sat_statuses = [int(x) for x in re.findall(r"(?:async-)?sat-result status=(\d+)", text)]
-    access_rej = len(re.findall(r"access rejected", text))
-    draw_rej = len(re.findall(r"draw_devices .*failed=", text))
-    return {
-        "trials": trials,
-        "best_connected": f"{best_conn}/{best_jobs}" if best_jobs else "-",
-        "best_missing": best_disc,
-        "full_hits": full_hits,
-        "access_rejects": access_rej,
-        "draw_rejects": draw_rej,
-        "sat_runs": len(sat_statuses),
-        "sat_solved": sum(1 for s in sat_statuses if s == 0),
-        "sat_unsat": sum(1 for s in sat_statuses if s == 1),
-        "sat_timeout": sum(1 for s in sat_statuses if s == 2),
+        "m3_segs": m3_segs,
+        "m3_nm": m3_nm,
+        "m4_segs": m4_segs,
+        "m4_nm": m4_nm,
     }
 
 
@@ -236,40 +197,27 @@ def run_one(
             "CPP": CPP_NM,
             "LG": 8,
             "NPPN": 1,
-            "max_metal_layer": 2,
+            "max_metal_layer": args.max_metal_layer,
             "H240_SECONDS": args.seconds,
             "H240_GLOBAL_PLACER": "sa",
-            "H240_SAT_FALLBACK": True,
+            "H240_SAT_FALLBACK": args.sat_fallback,
             "H240_SAT_TOP_K": args.sat_top_k,
             "H240_SAT_SECONDS": args.sat_seconds,
             "H240_FIXED_WIDTH_NM": width_nm,
         },
     }
-    (run_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
-
-    cmd = ["stdbuf", "-oL", "-eL", str(mgen), "config.json", "0"]
     env = os.environ.copy()
     env["STDGEN_SEED"] = str(args.seed)
     env["STDGEN_LAYOUT_WORKERS"] = str(args.layout_workers)
     env["STDGEN_ROUTE_THREADS"] = str(args.route_threads)
-    env["STDGEN_ASYNC_SAT_WORKERS"] = str(args.async_sat_workers)
+    env["STDGEN_ASYNC_SAT_WORKERS"] = str(args.async_sat_workers if args.sat_fallback else 0)
 
-    t0 = time.monotonic()
-    with log_path.open("w") as lf:
-        proc = subprocess.run(
-            cmd,
-            cwd=run_dir,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            env=env,
-            timeout=args.seconds + args.sat_seconds * max(args.sat_top_k, 2) + 120,
-        )
-    wall_s = round(time.monotonic() - t0, 1)
-
-    gds_files = sorted(gds_dir.glob("*.gds2"))
-    primary = next((g for g in gds_files if g.name.count(".") == 1), gds_files[0] if gds_files else None)
-    gds_info = inspect_gds(primary) if primary else None
-    log_info = parse_log(log_path)
+    record = run_generator(mgen, run_dir, cfg, env, log_path.name)
+    cell = re.search(r"^\s*\.subckt\s+(\S+)", (run_dir / "cell.cdl").read_text(), re.M | re.I)
+    primary = gds_dir / (cell[1] + ".gds2") if cell and Path(cell[1]).name == cell[1] else None
+    gds_info = inspect_gds(primary) if primary and primary.is_file() else None
+    width_match = gds_info["width_nm"] == width_nm if gds_info else None
+    status = "GDS" if width_match else "WRONG_WIDTH" if gds_info else "NO_GDS"
     area_ratio = (
         round(gds_info["area_um2"] / case["ref_area_um2"], 3)
         if gds_info and case.get("ref_area_um2")
@@ -280,12 +228,11 @@ def run_one(
         "width_cpp": width_cpp,
         "width_nm": width_nm,
         "ref_cpp": case["ref_cpp"],
-        "returncode": proc.returncode,
-        "status": "GDS" if gds_info else "NO_GDS",
-        "wall_s": wall_s,
+        **record,
+        "status": status,
+        "width_match": width_match,
         "area_ratio": area_ratio,
         "gds": gds_info,
-        "log": log_info,
         "log_path": str(log_path),
     }
 
@@ -296,6 +243,10 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=Path("/tmp/mgen-fast-sweep"))
     parser.add_argument("--rows", type=int, default=2)
     parser.add_argument("--seconds", type=int, default=300, help="Main budget per (target, width)")
+    parser.add_argument("--max-metal-layer", type=int, choices=(2, 3, 4), default=2)
+    parser.add_argument("--sat-fallback", action=argparse.BooleanOptionalAction, help="default on for M2 only")
+    parser.add_argument("--cdl", type=Path, help="Screen the first cell of this CDL instead of the built-in suite")
+    parser.add_argument("--widths-cpp", type=int, nargs="+", help="Requested printed widths in CPP")
     parser.add_argument("--sat-seconds", type=int, default=90, help="Per-attempt SAT wall limit")
     parser.add_argument("--sat-top-k", type=int, default=6)
     parser.add_argument("--max-procs", type=int, default=24, help="Max concurrent MGen processes")
@@ -316,7 +267,23 @@ def main() -> int:
         return 2
 
     args.out.mkdir(parents=True, exist_ok=True)
-    cases = default_cases(args.out)
+    if args.rows < 2:
+        parser.error("H240_FIXED_WIDTH_NM is only enforced for multirow. Use row_sweep.py for one row.")
+    if args.sat_fallback is None:
+        args.sat_fallback = args.max_metal_layer == 2
+    if args.sat_fallback and args.max_metal_layer != 2:
+        parser.error("SAT fallback requires M2")
+    if not args.sat_fallback:
+        args.async_sat_workers = 0
+    if bool(args.cdl) != bool(args.widths_cpp):
+        parser.error("--cdl and --widths-cpp must be used together")
+    if args.cdl:
+        if not args.cdl.is_file() or min(args.widths_cpp) < 2 or args.targets:
+            parser.error("--cdl needs a readable file and widths >= 2 CPP, without --targets")
+        cases = [dict(id=args.cdl.stem, cdl=args.cdl, ref_cpp=None, ref_area_um2=None,
+                      widths_cpp=sorted(set(args.widths_cpp)))]
+    else:
+        cases = default_cases(args.out)
     wanted = {t.strip() for t in args.targets.split(",") if t.strip()}
     if wanted:
         cases = [c for c in cases if c["id"] in wanted]
@@ -382,8 +349,9 @@ def main() -> int:
         ratio_s = f"{r['area_ratio']:.2f}x" if r["area_ratio"] is not None else "-"
         m1_s = f"{r['gds']['m1_nm']:.0f}" if r["gds"] else "-"
         m2_s = f"{r['gds']['m2_nm']:.0f}" if r["gds"] else "-"
+        ref = f"{r['ref_cpp']:.1f}" if r["ref_cpp"] is not None else "-"
         print(
-            f"{r['case']:14s} {r['width_cpp']:4d}PP {r['ref_cpp']:5.1f} {r['status']:>6s} "
+            f"{r['case']:14s} {r['width_cpp']:4d}PP {ref:>5s} {r['status']:>6s} "
             f"{r['wall_s']:5.1f}s {r['log']['trials']:6d} {r['log']['best_connected']:>7s} "
             f"{r['log']['full_hits']:4d} {r['log']['sat_solved']}/{r['log']['sat_runs']:<3d} "
             f"{ratio_s:>6s} {m1_s:>7s} {m2_s:>7s}"

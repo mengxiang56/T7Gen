@@ -41,7 +41,7 @@ def isolated_body_port_model(gds):
     return 'body'
 
 
-def logical_interface(lib, name, cdl, pins=None):
+def logical_interface(lib, name, cdl, pins=None, powered_verilog=None):
     # CDL is authoritative for terminal membership; powered Verilog supplies direction.
     if pins is None:
         spice = cdl or next(lib.glob('**/spice/*/*.spi'))
@@ -52,13 +52,26 @@ def logical_interface(lib, name, cdl, pins=None):
         pins = sub[1].split()
     elif not isinstance(pins, list) or not all(isinstance(pin, str) for pin in pins):
         raise ValueError('expected a list of CDL port names')
-    verilog = next(lib.glob('**/verilog/*/*_pwr.v')).read_text()
-    module = re.search(r'^module\s+' + re.escape(name) + r'\s*\(.*?\);(.*?)^endmodule', verilog, re.M | re.S)
-    if not module:
+    # A fused cell has its own interface outside the reference library.
+    # Keep the same port-set validation for both sources.
+    source = powered_verilog if powered_verilog is not None else next(lib.glob('**/verilog/*/*_pwr.v'))
+    verilog = source.read_text()
+    if powered_verilog is not None:
+        verilog = re.sub(r'//[^\n]*|/\*.*?\*/', ' ', verilog, flags=re.S)
+    modules = re.findall(r'^[ \t]*module\s+' + re.escape(name) + r'\s*\((.*?)\)\s*;(.*?)^[ \t]*endmodule\b',
+                         verilog, re.M | re.S)
+    if not modules:
         raise ValueError(f'{name}: missing powered Verilog interface')
+    if len(modules) != 1:
+        raise ValueError(f'{name}: ambiguous powered Verilog interface')
+    header, body = modules[0]
+    if powered_verilog is not None and sorted(p.strip() for p in header.split(',')) != sorted(pins):
+        raise ValueError(f'{name}: CDL and Verilog module header differ')
     directions = {}
-    for direction, names in re.findall(r'^\s*(input|output|inout)\s+([^;]+);', module[1], re.M):
+    for direction, names in re.findall(r'\b(input|output|inout)\s+([^;]+);', body):
         for pin in names.split(','):
+            if pin.strip() in directions:
+                raise ValueError(f'{name}: duplicate Verilog port {pin.strip()}')
             directions[pin.strip()] = direction.upper()
     if set(pins) != directions.keys() or len(set(pins)) != len(pins):
         raise ValueError(f'{name}: CDL and Verilog terminal sets differ')
@@ -110,7 +123,7 @@ def edge_types(layout, cell, bounds):
     return hints
 
 
-def prepare(kit, target, output, m2_spacing='default', cdl=None, pins=None):
+def prepare(kit, target, output, m2_spacing='default', cdl=None, pins=None, powered_verilog=None):
     lib=kit/'standard_cells'/LIB
     leaves=db.Layout()
     leaves.read(str(target))
@@ -121,7 +134,7 @@ def prepare(kit, target, output, m2_spacing='default', cdl=None, pins=None):
     sites,remainder=divmod(bounds.width(),114)
     rows, residual = divmod(bounds.height(), 480)
     if remainder or residual or rows < 1 or bounds.left or bounds.bottom: raise ValueError('unexpected H240 footprint')
-    directions=logical_interface(lib,name,cdl,pins)
+    directions=logical_interface(lib,name,cdl,pins,powered_verilog)
     # The fixture's H240 M2 track pattern is MASK 2 at 20 + 80k nm
     # and MASK 1 at 60 + 80k nm. An integral row translation preserves it.
     # Test both transformations against actual merged metal, including OBS.
@@ -274,6 +287,8 @@ if __name__=='__main__':
     interface=parser.add_mutually_exclusive_group()
     interface.add_argument('--cdl',type=Path)
     interface.add_argument('--ports-json',type=json.loads,help='ordered port names from the selected CDL record')
+    parser.add_argument('--powered-verilog',type=Path,
+                        help='powered module with separate input, output and inout declarations for a custom cell')
     parser.add_argument('--abstract-only',action='store_true', help=argparse.SUPPRESS)
     args=parser.parse_args()
-    prepare(args.kit,args.target,args.output,args.m2_spacing,args.cdl,args.ports_json)
+    prepare(args.kit,args.target,args.output,args.m2_spacing,args.cdl,args.ports_json,args.powered_verilog)
