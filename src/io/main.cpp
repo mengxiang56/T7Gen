@@ -1,4 +1,6 @@
 #include "core.hpp"
+#include "io/candidate_snapshot.hpp"
+#include "placement/row_trails.hpp"
 #include "tech/tsmc7/grid.hpp"
 #include "tech/tsmc7/paired_diffusion.hpp"
 #include "tech/tsmc7/islands.hpp"
@@ -20,6 +22,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <set>
 #include <cstdint>
 #include <stdexcept>
@@ -36,6 +39,32 @@ T field(const nlohmann::json& root, const char* group, const char* key, T fallba
     return parent->value(key, fallback);
 }
 
+// Only device ownership comes from the sidecar. All nets and terminal
+// roles, including signals internalized by fusion, come from the CDL.
+void read_instances(stdgen::Cell& cell,const std::string& path) {
+    std::ifstream stream(path);
+    if (!stream) throw std::runtime_error("cannot open fusion map: "+path);
+    nlohmann::json map;
+    stream >> map;
+    if (map.at("cell")!=cell.name || !map.at("instances").is_array())
+        throw std::runtime_error("fusion map does not describe the selected cell");
+    std::map<std::string,size_t> unused;
+    for (size_t i=0;i<cell.devices.size();++i) unused.emplace(cell.devices[i].name,i);
+    for (const auto& instance:map.at("instances")) {
+        const auto& devices=instance.at("devices");
+        if (!devices.is_array() || devices.empty()) throw std::runtime_error("empty or invalid fusion instance");
+        auto& group=cell.instances.emplace_back();
+        for (const auto& item:devices) {
+            const auto& name=item.get_ref<const std::string&>();
+            auto it=unused.find(name);
+            if (it==unused.end()) throw std::runtime_error("unknown or duplicate fusion device: "+name);
+            group.push_back(it->second);
+            unused.erase(it);
+        }
+    }
+    if (!unused.empty()) throw std::runtime_error("unassigned fusion device: "+unused.begin()->first);
+}
+
 stdgen::Config load_config(const char* path) {
     std::ifstream input(path);
     if (!input) throw std::runtime_error(std::string("cannot open JSON configuration: ") + path);
@@ -50,6 +79,10 @@ stdgen::Config load_config(const char* path) {
     c.output = field(root, "paths", "outputPath", std::string{});
     c.rows = integer("NUM_ROWS");
     if (c.rows < 1) throw std::runtime_error("NUM_ROWS must be positive");
+    const auto tap_rows=field(root,"para","H240_GATE_TAP_ROWS",nlohmann::json(0));
+    if (!tap_rows.is_number_integer() || tap_rows<0 || tap_rows>c.rows)
+        throw std::runtime_error("H240_GATE_TAP_ROWS must be an integer from 0 to NUM_ROWS");
+    c.gate_tap_rows=tap_rows.get<int>();
     if (std::int64_t(c.rows)*(stdgen::n7::height/2) > nm_limit)
         throw std::runtime_error("cell height exceeds 32-bit GDS database coordinates");
     const auto cpp=integer("CPP"), lg=integer("LG");
@@ -62,6 +95,14 @@ stdgen::Config load_config(const char* path) {
         throw std::runtime_error("H240_SECONDS outside "+std::to_string(minimum)+".."+std::to_string(limit));
     c.seconds=seconds.get<int>();
     c.h240_lef_kit=field(root,"paths","h240LefKit",std::string{});
+    c.h240_powered_verilog=field(root,"paths","h240PoweredVerilog",std::string{});
+    c.fusion_map=field(root,"paths","h240FusionMap",std::string{});
+    if (!c.h240_powered_verilog.empty()) {
+        if (c.h240_lef_kit.empty())
+            throw std::runtime_error("paths.h240PoweredVerilog requires paths.h240LefKit");
+        if (!std::filesystem::is_regular_file(c.h240_powered_verilog))
+            throw std::runtime_error("missing powered Verilog interface: "+c.h240_powered_verilog);
+    }
     if (c.rows>1) {
         c.global_placer=field(root,"para","H240_GLOBAL_PLACER",c.global_placer);
         if (c.global_placer!="sa" && c.global_placer!="z3")
@@ -115,7 +156,11 @@ void export_macro(const stdgen::Cell& cell,const stdgen::Config& cfg) {
     auto pid=fork();
     if (pid<0) throw std::runtime_error("cannot launch LEF exporter");
     if (!pid) {
-        execlp("python3","python3","-B",script.c_str(),cfg.h240_lef_kit.c_str(),gds.c_str(),dir.c_str(),"--abstract-only","--ports-json",ports.c_str(),static_cast<char*>(nullptr));
+        const auto& interface=cfg.h240_powered_verilog;
+        execlp("python3","python3","-B",script.c_str(),cfg.h240_lef_kit.c_str(),
+               gds.c_str(),dir.c_str(),"--abstract-only","--ports-json",ports.c_str(),
+               interface.empty()?nullptr:"--powered-verilog",interface.c_str(),
+               static_cast<char*>(nullptr));
         _exit(127);
     }
     int status=0;
@@ -168,11 +213,27 @@ int main(int argc, char** argv) {
         auto cells = stdgen::read_cdl(cfg.cdl);
         if (index >= cells.size())
             throw std::runtime_error("cell index outside input netlist");
-        const auto& cell = cells[index];
+        auto& cell = cells[index];
         if (cell.name.empty() || std::filesystem::path(cell.name).filename() != cell.name)
             throw std::runtime_error("invalid cell name for GDS file");
         std::cout << cell.name << '\n';
         stdgen::validate_n7(cell);
+        if (!cfg.fusion_map.empty()) read_instances(cell,cfg.fusion_map);
+        std::optional<stdgen::CandidateSnapshots> snapshots;
+        const auto* capture=std::getenv("MGEN_SNAPSHOT_DIR");
+        const auto* replay=std::getenv("MGEN_RECHECK");
+        if ((capture && *capture) || (replay && *replay)) {
+            snapshots.emplace(cfg,argv[1],index);
+            cfg.snapshots=&*snapshots;
+            if (replay && *replay) {
+                snapshots->recheck(cell,cfg,replay);
+                return 0;
+            }
+        }
+        // outputPath may include a filename prefix. Create only the parent
+        // of the actual file, before spending the search budget.
+        const auto parent=std::filesystem::path(cfg.output.string()+cell.name+".gds2").parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent);
         if (cfg.rows>1) {
             // Allow all independent SAT attempts in the outer watchdog.
             if (cfg.sat_fallback && cfg.seconds)
@@ -186,10 +247,26 @@ int main(int argc, char** argv) {
         auto* alternatives=cfg.emit_route_alternatives ? &candidates : nullptr;
         stdgen::Placement layout{{},{},0};
         bool routed=false;
+        std::optional<stdgen::n7::RowGeometry> single_geometry;
+        // Probe continuous, aligned stacks before an expensive whole-block
+        // solve. Only an electrically routed, physically checked order wins.
+        if (!alternatives && !cfg.fixed_width_nm && cell.devices.size()>24) {
+            auto probe=cfg;
+            const auto now=stdgen::Config::Clock::now();
+            probe.deadline=now+std::chrono::seconds(15);
+            if (cfg.seconds) probe.deadline=std::min(probe.deadline,now+(cfg.deadline-now)/8);
+            auto stacks=stdgen::placement::stack_trail_candidates(cell,probe,{probe.deadline,{}});
+            if (!stacks.empty()) {
+                layout=stacks.front();
+                std::cout<<"H240 stack trails: "<<stacks.size()<<" orders\n";
+                single_geometry=stdgen::route_single_row_blocks(cell,probe,stacks,layout,routes);
+                routed=bool(single_geometry);
+            }
+        }
         std::vector<std::string> width_steps;
         // Small H240 cells keep the established small-order search. For larger
         // problems only commit to the fast placement if it also routes at bound.
-        if (cell.devices.size()>24) {
+        if (!routed && cell.devices.size()>24) {
             if ((cell.devices.size()/2ULL+2)*cpp_nm+128 > nm_limit)
                 throw std::runtime_error("cell width exceeds 32-bit GDS database coordinates");
             for (bool rail_start:{false,true}) {
@@ -218,15 +295,11 @@ int main(int argc, char** argv) {
         const auto x_extent = (layout.width / 2LL + 2) * cpp_nm + 128;
         if (x_extent > nm_limit)
             throw std::runtime_error("cell width exceeds 32-bit GDS database coordinates");
-        std::optional<stdgen::n7::RowGeometry> single_geometry;
         if (!block_orders.empty())
             single_geometry=stdgen::route_single_row_blocks(cell,cfg,block_orders,layout,routes);
         if (!routed && !single_geometry) {
-            routes=stdgen::route_h240(cell,layout,cfg,alternatives);
-            if (!block_orders.empty()) {
-                single_geometry=stdgen::n7::single_row_geometry(cell,layout,routes);
-                if (!single_geometry) throw std::runtime_error("single-row route failed physical access checks");
-            }
+            auto* verified=block_orders.empty() ? nullptr : &single_geometry.emplace();
+            routes=stdgen::route_h240(cell,layout,cfg,alternatives,false,verified);
         }
         for (const auto* devices : {&layout.n, &layout.p}) {
             std::set<std::pair<int,int>> occupied;
@@ -250,6 +323,8 @@ int main(int argc, char** argv) {
         if (failed) std::cout << "############Failed!\n";
         // outputPath is a literal filename prefix, including any trailing slash.
         const auto output = cfg.output.string() + cell.name + ".gds2";
+        if (cfg.snapshots)
+            cfg.snapshots->observe(cell,cfg,layout,"single",0,0,0,routes,nullptr);
         if (failed) return 255;
         if (single_geometry) stdgen::n7::write_rows(output,cell,*single_geometry);
         else stdgen::write_n7(output,cell,layout,routes);

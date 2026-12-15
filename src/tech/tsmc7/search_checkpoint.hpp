@@ -87,7 +87,17 @@ public:
         if (file.empty() || !std::filesystem::exists(file)) return false;
         auto rec=Json::parse(contents(file));
         if (!rec.at("exhausted").get<bool>() || rec.at("disconnected").get<int>()<=0) return false;
-        for (auto& n:rec.at("nets")) {
+        nets=decode_routes(rec.at("nets"));
+        const auto missing=std::count_if(nets.begin(),nets.end(),[](const auto& net){return !net.connected;});
+        if (!missing || missing!=rec.at("disconnected").get<int>())
+            throw std::runtime_error("inconsistent checkpoint connectivity "+file.string());
+        exhausted=true;
+        return true;
+    }
+    static std::vector<NetRoute> decode_routes(const Json& records) {
+        if (!records.is_array()) throw std::runtime_error("expected route array");
+        std::vector<NetRoute> nets;
+        for (const auto& n:records) {
             NetRoute net{n.at("name"),{},{},point(n.at("pin")),n.at("connected")};
             for (const auto& pt:n.at("terminals")) net.terminals.push_back(point(pt));
             for (const auto& edge:n.at("edges")) net.edges.emplace_back(point(edge.at(0)),point(edge.at(1)));
@@ -97,18 +107,10 @@ public:
             }
             nets.push_back(std::move(net));
         }
-        const auto missing=std::count_if(nets.begin(),nets.end(),[](const auto& net){return !net.connected;});
-        if (!missing || missing!=rec.at("disconnected").get<int>())
-            throw std::runtime_error("inconsistent checkpoint connectivity "+file.string());
-        exhausted=true;
-        return true;
+        return nets;
     }
-    static void save(const Path& file,unsigned trial,unsigned variant,int width_nm,
-                     const std::vector<NetRoute>& nets,bool exhausted) {
-        if (file.empty()) return;
-        Json rec={{"trial",trial},{"variant",variant},{"width_nm",width_nm},{"exhausted",exhausted},
-                  {"nets",Json::array()}};
-        int missing=0;
+    static Json encode_routes(const std::vector<NetRoute>& nets) {
+        auto records=Json::array();
         for (auto& net:nets) {
             Json n={{"name",net.name},{"connected",net.connected},{"pin",point(net.pin)},
                     {"terminals",Json::array()},{"edges",Json::array()},{"paths",Json::array()}};
@@ -119,10 +121,16 @@ public:
                 for (auto pt:branch) path.push_back(point(pt));
                 n["paths"].push_back(std::move(path));
             }
-            missing+=!net.connected;
-            rec["nets"].push_back(std::move(n));
+            records.push_back(std::move(n));
         }
-        rec["disconnected"]=missing;
+        return records;
+    }
+    static void save(const Path& file,unsigned trial,unsigned variant,int width_nm,
+                     const std::vector<NetRoute>& nets,bool exhausted) {
+        if (file.empty()) return;
+        Json rec={{"trial",trial},{"variant",variant},{"width_nm",width_nm},{"exhausted",exhausted},
+                  {"nets",encode_routes(nets)}};
+        rec["disconnected"]=std::count_if(nets.begin(),nets.end(),[](const auto& net){return !net.connected;});
         publish(file,rec.dump());
     }
     static Path sat_file(const Path& dir,const Placement& p) {

@@ -1,5 +1,6 @@
 #include "search_log.hpp"
 #include "placement/sa_global.hpp"
+#include "tech/tsmc7/diffusion_seams.hpp"
 #include "tech/tsmc7/native_contacts.hpp"
 #include <cmath>
 #include <cstdlib>
@@ -187,9 +188,9 @@ PackedRow pack(const Circuit& circuit,const Row& row) {
 struct Score {
     int bridges=0, width=0, violations=0, breaks=0, splits=0, common=0, crossing=0, peak=0, run=0;
     int branches=0;
-    long long hpwl=0, fanout_cost=0;
+    long long hpwl=0, fanout_cost=0, edge_cost=0;
     long long cost(bool fanout) const {
-        return 800LL*violations+12LL*width+8LL*breaks+12LL*splits+36LL*branches+
+        return edge_cost+800LL*violations+12LL*width+8LL*breaks+12LL*splits+36LL*branches+
                16LL*crossing+24LL*std::max(0,peak-4)+8LL*run+3LL*(hpwl+(fanout ? fanout_cost:0));
     }
 };
@@ -437,7 +438,7 @@ bool move_between(Row& wider,Row& narrower,std::mt19937& rng) {
 
 std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternatives& alternatives,
         const std::vector<int>& rows,const Config& cfg,const PlacementFeedback& feedback,
-        unsigned seed,unsigned quota,const std::set<PackingKey>& submitted,bool fanout,bool first_stripe) {
+        unsigned seed,unsigned quota,const std::set<PackingKey>& submitted,bool fanout,bool first_stripe,bool fixed_pair,bool repacking) {
     auto expired=[&]{return (feedback.cancelled && feedback.cancelled()) || Clock::now()>=feedback.deadline;};
     if (expired()) return {};
     const Circuit circuit(alternatives);
@@ -475,7 +476,35 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
     const size_t work_per_move=cell.devices.size()+circuit.signal.size()*cfg.rows;
     const int steps=std::min(std::clamp(int(rows.size())*300,2400,8000),
                              int(std::max<size_t>(64,4000000/std::max<size_t>(1,work_per_move))));
-    for (int restart=0;restart<4;++restart) {
+    // A diffusion assignment already accounts for N/P load and crossing
+    // nets. Keep its components on their selected rows during this anneal.
+    auto assess=[&](const std::vector<PackedRow>& packed,int width) {
+        auto score=evaluate(circuit,packed,width,first_stripe);
+        if (repacking) {
+            // While packing left to right, avoid starting a shared PO run
+            // immediately after two different occupied gates. Both owners
+            // may need MP on the cut endpoint. This is only a soft cost:
+            // the opposite side, PODE and legal landings are checked later.
+            for (size_t r=1;r<packed.size();++r) {
+                const auto& a=packed[r-1];
+                const auto& b=packed[r];
+                int side=r%2;
+                bool different=false;
+                for (size_t x=0;x<std::min(a.gates[side].size(),b.gates[side].size());++x) {
+                    auto gate=[&](const PackedRow& row) {
+                        int near=row.gates[side][x];
+                        return near ? near:row.gates[1-side][x];
+                    };
+                    int u=gate(a),v=gate(b);
+                    if (different && u && u==v) score.edge_cost+=132;
+                    different=u && v && u!=v;
+                }
+            }
+        }
+        if (fixed_pair) score.edge_cost=36LL*score.width+24LL*score.breaks;
+        return score;
+    };
+    for (int restart=0;restart<(fixed_pair ? 2:4);++restart) {
         auto state=initial;
         std::vector<PackedRow> packed;
         for (auto& r:state) {
@@ -484,14 +513,14 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
         }
         if (restart && pool.empty()) {
             if (auto width=align_row_edges(circuit,state,packed,fixed,rng,feedback,first_stripe))
-                collect(state,packed,evaluate(circuit,packed,*width,first_stripe));
+                collect(state,packed,assess(packed,*width));
         }
-        auto current=evaluate(circuit,packed,fixed,first_stripe);
+        auto current=assess(packed,fixed);
         collect(state,packed,current);
         for (int i=0;i<steps;++i) {
             if (!(i%32) && expired()) return {};
             size_t r=rng()%state.size();
-            const unsigned kind=rng()%(state.size()>1 ? 6 : 5);
+            const unsigned kind=rng()%(!fixed_pair && state.size()>1 ? 6 : 5);
             size_t other=r;
             auto proposal=state[r];
             Row second;
@@ -510,7 +539,7 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
             }
             auto changed=pack(circuit,proposal);
             std::swap(changed,packed[r]); std::swap(proposal,state[r]);
-            auto score=evaluate(circuit,packed,fixed,first_stripe);
+            auto score=assess(packed,fixed);
             collect(state,packed,score);
             const double t=std::exp(-5.0*i/steps)*500;
             const auto delta=score.cost(fanout)-current.cost(fanout);
@@ -529,23 +558,30 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
     // A single automatic-width fanout representative may trade area for
     // easier contacts. Rank that trade using the actual merged jobs. At a
     // fixed footprint the annealer already ranks by branch span and crossings.
-    const bool rank_contacts=fanout && quota==1 && !cfg.fixed_width_nm;
+    const bool fanout_contacts=!fixed_pair && fanout && quota==1 && !cfg.fixed_width_nm;
     for (auto& entry:pool) {
         if (expired()) return {};
         auto& c=entry.second;
         if (first_stripe && printed_islands(c.layout,cfg.rows,true)<0) continue;
+        // Rank fixed pairs using the same contact plan as tile_pool. It
+        // never installs the optional bridge explored by the fanout search.
+        if (fixed_pair) c.layout.plan_contacts=c.layout.extend_pode=true;
         auto contour=c.layout;
-        if (rank_contacts) {
+        if (fanout_contacts) {
             contour.plan_contacts=true;
             contour.extend_pode=!cfg.sat_fallback;
         }
         auto inputs=n7::prepare_row_route(cell,contour,cfg,c.double_mp);
-        for (int r=0;!inputs && rank_contacts && !first_stripe && !cfg.sat_fallback && r<cfg.rows;++r) {
+        for (int r=0;!inputs && fanout_contacts && !first_stripe && !cfg.sat_fallback && r<cfg.rows;++r) {
             contour.signal_bridge_row=r;
             inputs=n7::prepare_row_route(cell,contour,cfg,c.double_mp);
         }
+        if (fixed_pair && inputs) {
+            std::string reason;
+            if (n7::compulsory_cut_failure(*inputs,reason)) inputs.reset();
+        }
         c.route_inputs=bool(inputs);
-        if (inputs && rank_contacts) c.contact_demand=n7::contact_demand(*inputs);
+        if (inputs && (fixed_pair || fanout_contacts)) c.contact_demand=n7::contact_demand(*inputs);
         result.push_back(std::move(c));
     }
     std::stable_sort(result.begin(),result.end(),[](const auto& a,const auto& b) {
@@ -650,10 +686,16 @@ std::vector<Placement> sa_layouts(const Cell& cell,const BlockAlternatives& alte
     layouts.reserve(pool.size());
     for (auto& c:pool) layouts.push_back(std::move(c.layout));
     if (multirow_population) {
+        std::vector<Placement> contractions;
         for (size_t i=0;i<pool.size();++i) {
             auto phases=diffusion_phases(layouts[i],search_seed+pool.size()+i,3);
-            for (auto& p:phases) layouts.push_back(std::move(p));
+            for (auto& p:phases) {
+                auto compact=n7::compact_diffusion_seams(p,cfg.rows,cfg.fixed_width_nm!=0);
+                layouts.push_back(std::move(p));
+                contractions.insert(contractions.end(),std::make_move_iterator(compact.begin()),std::make_move_iterator(compact.end()));
+            }
         }
+        layouts.insert(layouts.end(),std::make_move_iterator(contractions.begin()),std::make_move_iterator(contractions.end()));
     }
     for (size_t i=0;i<pool.size();++i) {
         const auto& c=pool[i];

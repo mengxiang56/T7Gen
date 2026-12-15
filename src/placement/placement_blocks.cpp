@@ -1,3 +1,4 @@
+#include "placement/row_compaction.hpp"
 #include "search_log.hpp"
 #include "model_pool.hpp"
 #include "tech/tsmc7/block_order.hpp"
@@ -6,6 +7,7 @@
 #include "placement/placement_internal.hpp"
 #include "placement/single_block.hpp"
 #include "placement/producer_schedule.hpp"
+#include "placement/partition_tiles.hpp"
 #include "placement/h240_blocks.hpp"
 #include "placement/sa_global.hpp"
 #include "placement/row_trails.hpp"
@@ -86,7 +88,7 @@ struct OrderSearch {
 // Visit row assignments in ranked batches. The visitor receives one row per block,
 // its order quota and retry state, and returns true when a placement is accepted.
 void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& groups,
-                 const std::vector<Placement>& blocks, int nrows, int fixed_width_nm,
+                 const std::vector<Placement>& blocks, int nrows, const Config& config,
                  const PlacementFeedback* feedback,
                  const std::function<bool(const std::vector<int>&,unsigned,OrderSearch&,bool)>& visit) {
     if (cancelled(feedback)) return;
@@ -107,6 +109,18 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
         return;
     }
     const bool enumerate=feedback!=nullptr;
+    const int fixed_width_nm=config.fixed_width_nm;
+    const bool band_packing=enumerate && fixed_width_nm && config.global_placer=="sa";
+    if (band_packing) {
+        // Across all rows every diffusion trail needs two PODE sites.
+        // A row boundary consumes the same two sites as an internal
+        // break. This lower bound survives all SA row migrations.
+        const int minimum=n7::diffusion_lower_bound(cell)/n7::pitch;
+        if (minimum>nrows*(fixed_width_nm/57)) {
+            search_log("no feasible whole-block row assignment diffusion_min_row_cpp=",minimum);
+            return;
+        }
+    }
     z3::context c;
     z3::optimize opt(c);
     auto row_var = [&](const std::string& name) {
@@ -190,13 +204,21 @@ void assign_rows(const Cell& cell, const std::vector<std::vector<size_t>>& group
     if (enumerate) {
         terminal_cost=placement::crossing_terminals(cell,group_of,row,nrows);
         opt.minimize(terminal_cost);
-        // Blocks on the same row may share an endpoint but cannot overlap.
+        // Keep the sum of block widths as a packing estimate. SA can
+        // interleave the two bands of different blocks, so only the
+        // occupied gate count per polarity is a necessary capacity bound.
+        // The rigid Z3 packer still requires disjoint block interiors.
         for (int r=0;r<nrows;++r) {
             auto extent=zero;
             for (size_t b=0;b<blocks.size();++b)
                 extent=extent+z3::ite(row[b]==r,c.int_val(blocks[b].width),zero);
             opt.add(2*peak>=extent);
-            if (fixed_width_nm) opt.add(extent<=2*(fixed_width_nm/57-2));
+            if (fixed_width_nm) {
+                const int sites=fixed_width_nm/57-2;
+                if (band_packing) {
+                    for (int p:{0,1}) opt.add(loads[p][r]<=sites);
+                } else opt.add(extent<=2*sites);
+            }
         }
     }
     auto vertical=c.int_const("vertical_wl");
@@ -517,7 +539,7 @@ void constrain_h240_od_edges(z3::optimize& opt,const std::vector<Placement>& blo
 std::optional<Placement> global_placement(const Cell& cell, const std::vector<Placement>& blocks,
                            const std::vector<int>& rows,
                            int nrows,const PlacementFeedback* feedback,const Config& config,
-                           unsigned order_limit,OrderSearch& search) {
+                           unsigned order_limit,OrderSearch& search,Placement* stitched) {
     if (cancelled(feedback)) return std::nullopt;
     if ((!feedback || !feedback->try_route) && config.rows==1 && !config.fixed_width_nm) {
         auto clustered=blocks;
@@ -530,7 +552,7 @@ std::optional<Placement> global_placement(const Cell& cell, const std::vector<Pl
             }
             clustered=std::move(next);
         }
-        auto result=n7::order_blocks(clustered);
+        auto result=n7::order_blocks(clustered,stitched);
         search_log("H240 subset placement: ",blocks.size()," blocks, ",n7::width(result)/2," nm");
         return result;
     }
@@ -789,7 +811,8 @@ static std::optional<Placement> rigid_orders(const Cell& cell,const Config& conf
         if (!cancelled(feedback) && !seeds.empty() && feedback->finish_seed_batch)
             if (auto accepted=feedback->finish_seed_batch()) return *accepted;
     }
-    assign_rows(cell,groups,blocks,usable,config.fixed_width_nm,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search,bool) {
+    Placement stitched{};
+    assign_rows(cell,groups,blocks,usable,config,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search,bool) {
         if (cancelled(feedback)) return true;
         search_log("RowAssignmentCluster : ",cell.name," : ",usable);
         for (size_t i=0;i<rows.size();++i) search_log("cluster_",i," : ",rows[i]);
@@ -809,11 +832,16 @@ static std::optional<Placement> rigid_orders(const Cell& cell,const Config& conf
             if (distinct && !result && !cancelled(feedback))
                 submit(placement::sa_layouts(cell,compact,rows,config,*feedback,shape_rich ? std::max(2u,orders) : orders,
                                              search.compact_submitted,false,visit));
-        } else result=global_placement(cell,blocks,rows,usable,feedback,config,quota,search);
+        } else result=global_placement(cell,blocks,rows,usable,feedback,config,quota,search,single_row_orders ? &stitched : nullptr);
         return result.has_value();
     });
-    if (result && single_row_orders && !multi_h240 && !config.fixed_width_nm && groups.size()>1)
+    if (result && single_row_orders && !multi_h240 && !config.fixed_width_nm && groups.size()>1) {
         *single_row_orders=placement::single_row_portfolio(cell,*result,blocks,feedback);
+        if (stitched.width) {
+            placement::separate_pode_ends(stitched);
+            single_row_orders->push_back(std::move(stitched));
+        }
+    }
     return result;
 }
 
@@ -824,7 +852,31 @@ Placement place(const Cell& cell,const Config& config,const PlacementFeedback* f
     Z3_global_param_set("model","true");
 
     auto trails=[&](const PlacementFeedback& budget,const placement::Publish& publish) {
+        auto stacks=placement::stack_trail_candidates(cell,config,budget);
+        const bool has_stack=!stacks.empty();
+        if (has_stack) {
+            search_log("stack-trails candidates=",stacks.size()," best_cpp=",n7::width(stacks.front())/n7::pitch);
+            publish(std::move(stacks));
+        }
         auto ready=placement::row_trail_candidates(cell,config,&budget);
+        const size_t lanes=2*size_t(config.rows);
+        const int dense=2*int((cell.devices.size()+lanes-1)/lanes);
+        if (!has_stack && config.rows>=2 && !config.fixed_width_nm && !config.sat_fallback &&
+            !config.negotiated_routing && (ready.empty() || ready.front().width>dense)) {
+            unsigned seed=1;
+            if (const char* value=std::getenv("STDGEN_SEED")) seed=std::stoul(value);
+            auto dual=placement::paired_trail_candidates(cell,config,budget,seed);
+            if (!dual.empty()) {
+                search_log("paired-trails candidates=",dual.size()," best_cpp=",n7::width(dual.front())/n7::pitch);
+                if (dual.front().route_seeds) {
+                    std::vector<Placement> witness;
+                    witness.push_back(std::move(dual.front()));
+                    publish(std::move(witness));
+                    dual.erase(dual.begin());
+                }
+                ready.insert(ready.begin(),std::make_move_iterator(dual.begin()),std::make_move_iterator(dual.end()));
+            }
+        }
         if (!ready.empty()) search_log("row-trails candidates=",ready.size()," best_cpp=",n7::width(ready.front())/n7::pitch);
         publish(std::move(ready));
     };
@@ -838,7 +890,15 @@ Placement place(const Cell& cell,const Config& config,const PlacementFeedback* f
                 search_log("rigid branch exhausted ",e.what());
             }
         };
-        if (auto found=placement::service_producers(*feedback,{trails,rigid})) return *found;
+        auto tiles=[&](const PlacementFeedback& budget,const placement::Publish& publish) {
+            placement::partition_tiles(cell,config,budget,publish);
+        };
+        placement::Contract contract;
+        if (feedback->refinement_floor && !config.fixed_width_nm && !config.negotiated_routing)
+            contract=[&](const Placement& parent,int width,size_t limit,Config::Clock::time_point until) {
+                return placement::refinement_batch(cell,config,parent,width,limit,until);
+            };
+        if (auto found=placement::service_producers(*feedback,{tiles,trails,rigid},contract)) return *found;
     } else {
         PlacementFeedback budget{config.deadline,{}};
         if (!feedback && config.rows==1) feedback=&budget;

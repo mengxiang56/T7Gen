@@ -1,8 +1,16 @@
+#include "placement/paired_model.hpp"
+#include "placement/layout_key.hpp"
+#include "placement/tile_frontier.hpp"
+#include "placement/row_compaction.hpp"
 #include "placement/route_feedback.hpp"
+#include "placement/routed_refinement.hpp"
 #include "routing/detail.hpp"
+#include "routing/single_row_contacts.hpp"
+#include "tech/tsmc7/channel.hpp"
 #include "placement/euler_block.hpp"
 #include "placement/row_assignment.hpp"
 #include "placement/row_trails.hpp"
+#include "placement/paired_model.hpp"
 #include "placement/trail_cones.hpp"
 #include "placement/h240_blocks.hpp"
 #include "placement/single_block.hpp"
@@ -10,10 +18,14 @@
 #include "tech/tsmc7/native_contacts.hpp"
 #include "tech/tsmc7/block_contacts.hpp"
 #include "tech/tsmc7/od_budget.hpp"
+#include "tech/tsmc7/diffusion_seams.hpp"
 #include <cstdlib>
 #include <future>
 #include <thread>
 #include "placement/producer_schedule.hpp"
+#include "placement/partition_tiles.hpp"
+#include "placement/cone_tiles.hpp"
+#include "placement/area_seeds.hpp"
 #include <iostream>
 
 using namespace stdgen;
@@ -25,6 +37,165 @@ Config h240(int rows=2) {
     Config cfg{};
     cfg.rows=rows;
     return cfg;
+}
+void area_seeds() {
+    Cell cell{"rows",{"z","in"},{}};
+    for (int i=0;i<4;++i) for (bool p:{false,true})
+        cell.devices.push_back({std::to_string(cell.devices.size()),"net"+std::to_string(i),
+            i<2 ? "entryA":"entryB",p ? "VDD":"VSS",p ? "VPP":"VBB",p,2});
+    placement::DeviceGroups groups{{0},{1},{2},{3},{4},{5},{6},{7}};
+    PlacementFeedback budget{Config::Clock::now()+std::chrono::seconds(1),{}};
+    auto seeds=placement::diffusion_assignments(cell,groups,budget);
+    require(seeds.size()==7,"enumerate nonempty two-row partitions modulo reflection");
+    require(seeds.front()==std::vector<int>({1,1,1,1,0,0,0,0}),"prefer near-equal diffusion costs and fewer cuts");
+    for (const auto& seed:seeds) for (size_t i=0;i<groups.size();i+=2)
+        require(seed[i]==seed[i+1],"split a non-rail diffusion across the seed rows");
+    budget.cancelled=[]{return true;};
+    require(placement::diffusion_assignments(cell,groups,budget).empty(),"area seed ignored cancellation");
+}
+
+void fusion_partition() {
+    Cell cell{"anonymous",{"common"},{}};
+    for (int i=0;i<8;++i) {
+        auto& group=cell.instances.emplace_back();
+        std::string local="local"+std::to_string(i);
+        for (int j=0;j<8;++j) for (bool p:{false,true}) {
+            group.push_back(cell.devices.size());
+            cell.devices.push_back({"d"+std::to_string(cell.devices.size()),local,
+                j ? "common":"link"+std::to_string(i/2),p ? "VDD":"VSS",p ? "VPP":"VBB",p,2});
+        }
+    }
+    PlacementFeedback budget{Config::Clock::now()+std::chrono::seconds(2),{}};
+    auto leaves=placement::fusion_tiles(cell,2,11,budget);
+    require(leaves.size()==4,"expected two columns of two-row leaves");
+    std::set<std::string> seen;
+    for (const auto& part:leaves) {
+        require(part.pins==std::vector<std::string>{"common"},"lost control or exposed local nets");
+        for (const auto& d:part.devices)
+            require(seen.insert(d.name).second,"duplicated a device across fusion partitions");
+    }
+    require(seen.size()==cell.devices.size(),"missing source devices");
+    Cell uneven{"other",{"control"},{}};
+    for (int pairs:{28,12,10}) {
+        auto& instance=uneven.instances.emplace_back();
+        for (int i=0;i<pairs;++i) {
+            auto output="x"+std::to_string(uneven.devices.size());
+            for (bool p:{false,true}) {
+                instance.push_back(uneven.devices.size());
+                uneven.devices.push_back({"t"+std::to_string(uneven.devices.size()),output,"control",
+                                          p ? "VDD":"VSS",p ? "VPP":"VBB",p,2});
+            }
+        }
+    }
+    auto balanced=placement::fusion_tiles(uneven,3,17,budget);
+    require(balanced.size()==3,"three bands for uneven source groups");
+    seen.clear();
+    for (const auto& leaf:balanced) {
+        require(leaf.devices.size()<56,"oversized source instance never reopened");
+        std::map<std::string,int> outputs;
+        for (const auto& dev:leaf.devices) {
+            ++outputs[dev.drain];
+            require(seen.insert(dev.name).second,"duplicate redistributed device");
+        }
+        for (const auto& entry:outputs) require(entry.second==2,"broke source/drain connectivity group");
+    }
+    require(seen.size()==uneven.devices.size(),"incomplete redistribution");
+    budget.cancelled=[] {return true;};
+    require(placement::fusion_tiles(cell,2,11,budget).empty(),"fusion partition ignored cancellation");
+}
+
+void cone_reuse() {
+    Cell cell{"anonymous",{"shared","a","b"},{}};
+    for (std::string out:{"a","b"}) for (int i=0;i<6;++i) for (bool type:{false,true})
+        cell.devices.push_back({"m"+std::to_string(cell.devices.size()),out,i%2 ? "shared":"g"+out,
+                                type ? "VDD":"VSS",type ? "VPP":"VBB",type,2});
+    PlacementFeedback budget{Config::Clock::now()+std::chrono::seconds(2),{}};
+    auto tiles=placement::cone_tiles(cell,2,7,budget);
+    require(tiles.size()==2 && tiles[0].pins.size()==2,"separate cones on single shared pin");
+    Placement leaf{{{tiles[0].devices[0],0,false,0}},{},2};
+    auto trees=std::make_shared<std::vector<NetRoute>>();
+    trees->push_back({tiles[0].devices[0].drain,{},{},{0,0,-1},false});
+    leaf.route_seeds=trees;
+    auto copy=placement::clone_tile(tiles[0],leaf,tiles[1]);
+    require(copy && copy->n[0].fet.name==tiles[1].devices[0].name &&
+            copy->route_seeds->front().name==tiles[1].devices[0].drain &&
+            trees->front().name==tiles[0].devices[0].drain,"renamed cone and independent donor tree");
+    auto incompatible=tiles[1];
+    incompatible.devices.back().gate="independent";
+    require(!placement::clone_tile(tiles[0],leaf,incompatible),"reject split gate mapping");
+    incompatible=tiles[1];
+    ++incompatible.devices.back().fins;
+    require(!placement::clone_tile(tiles[0],leaf,incompatible),"cannot reuse different fingers");
+    budget.cancelled=[] {return true;};
+    require(placement::cone_tiles(cell,2,7,budget).empty(),"cancelled cone ordering published a tile");
+}
+
+void tile_partition() {
+    Placement banks{{},{},4};
+    for (int row:{0,1}) for (int col:{0,2}) {
+        Fet f{"finger","out","in","VSS","VBB",false,2};
+        if (col) std::swap(f.source,f.drain);
+        banks.n.push_back({f,col,false,row});
+    }
+    require(placement::distributed_parallel_banks(banks),"parallel fingers ignore diffusion direction");
+    banks.n.back().fet.gate="other";
+    require(!placement::distributed_parallel_banks(banks),"independent gate must stay movable");
+    // Two independent chains with a shared input. No cell or device names
+    // carry placement information. Only actual ports and cut nets may escape.
+    Cell cell{"anonymous",{"entry","exitA","exitB"},{}};
+    for (std::string tag:{"A","B"}) {
+        std::string input="entry";
+        for (int i=0;i<5;++i) {
+            auto out=i==4 ? "exit"+tag:tag+std::to_string(i);
+            for (bool p:{false,true})
+                cell.devices.push_back({std::to_string(cell.devices.size()),out,input,
+                    p ? "VDD":"VSS",p ? "VPP":"VBB",p,2});
+            input=out;
+        }
+    }
+    PlacementFeedback budget{Config::Clock::now()+std::chrono::seconds(5),{}};
+    auto groups=placement::split_tile_cells(cell,2,1,budget);
+    require(groups.size()==2,"missing independent row pairs");
+    const auto bands=placement::split_tile_cells(cell,2,1,budget,true);
+    require(bands.size()==2 && bands[0].devices.size()==10 && bands[1].devices.size()==10,
+            "balanced hierarchical split lost a diffusion chain");
+    std::set<std::string> devices;
+    for (const auto& group:groups) {
+        require(group.devices.size()==10,"chain split across row pairs");
+        require(group.pins.size()==2 && std::count(group.pins.begin(),group.pins.end(),"entry"),
+                "wrong boundary ports on a row pair");
+        std::map<std::string,int> diffusion;
+        for (const auto& d:group.devices) {
+            require(devices.insert(d.name).second,"duplicated transistor");
+            ++diffusion[d.drain];
+        }
+        for (const auto& entry:diffusion) require(entry.second==2,"split a diffusion component");
+    }
+    require(devices.size()==cell.devices.size(),"lost transistor");
+    Placement parent{{},{},4};
+    for (int r:{0,1}) {
+        parent.n.push_back({cell.devices[2*r],2*r,false,r});
+        parent.p.push_back({cell.devices[2*r+1],2*r,false,r});
+    }
+    NetRoute top{"top",{{56,252,0,2}},{},{0,0,-1}};
+    NetRoute crossing{"both",{{56,252,0,2},{0,36,0,0}},{},{0,0,-1}};
+    parent.route_seeds=std::make_shared<const std::vector<NetRoute>>(std::vector<NetRoute>{top,crossing});
+    auto inset=placement::inset_tiles(parent,2,2,2,budget.deadline);
+    require(inset.size()==1 && inset[0].width==2 && inset[0].n[1].x==0 &&
+            inset[0].route_seeds->size()==1 && inset[0].route_seeds->front().terminals.front().col==0,
+            "an inset must drop non-rigid trees and translate intact donors");
+    require(parent.width==4 && parent.n[1].x==2 && parent.route_seeds->size()==2,
+            "refinement damaged the original solution");
+    require(placement::inset_tiles(parent,2,2,2,Config::Clock::now()).empty(),"refinement missed its deadline");
+    placement::RouteConflict sealed{1,{{"open",0,2,2,1,true,{"other"}},{"open",0,2,4,1,true,{"other"}}}};
+    auto better=sealed;
+    for (auto& s:better.sites) s.sealed=false;
+    require(placement::fewer_sealed_groups(sealed,better) && !placement::fewer_sealed_groups(better,sealed),
+            "side step did not distinguish sealed groups");
+    for (auto& s:better.sites) s.net="different";
+    require(!placement::fewer_sealed_groups(sealed,better),"side step changed the missing network");
+    budget.cancelled=[] {return true;};
+    require(placement::split_tile_cells(cell,2,1,budget).empty(),"tile search ignored cancellation");
 }
 void rail_loads() {
     const auto path=std::filesystem::path(__FILE__).parent_path()/"data/rail_diffusions.cdl";
@@ -64,6 +235,328 @@ void rail_loads() {
 }
 Fet fet(int i,std::string drain,std::string gate,std::string source,bool p=false) {
     return {"M"+std::to_string(i),drain,gate,source,p ? "VPP" : "VBB",p,2};
+}
+void regroup_checks() {
+    using namespace placement;
+    Config cfg=h240();
+    cfg.negotiated_routing=false;
+    const auto end=Config::Clock::now()+std::chrono::seconds(5);
+    // Row 0 has three paired gates, row 1 has one. Only a cross-row
+    // move can fit two sites per row. Preserve the shared signal b.
+    Placement parent{{},{},6};
+    Cell cell{"rows",{"a","b","c","u","v","w","z"},{}};
+    for (bool p:{false,true}) {
+        const std::string rail=p ? "VDD":"VSS";
+        auto add=[&](int r,int x,std::string d,std::string g,std::string source) {
+            auto f=fet(int(cell.devices.size()),d,g,source,p);
+            cell.devices.push_back(f);
+            (p ? parent.p:parent.n).push_back({f,x,false,r});
+        };
+        add(0,0,"a","u",rail);
+        add(0,2,rail,"v","b");
+        add(0,4,"b","w",rail);
+        add(1,0,"c","z",rail);
+    }
+    parent.route_seeds=std::make_shared<std::vector<NetRoute>>();
+    auto original=layout_key(parent);
+    require(compact_rows(parent,2,4,4,end).empty(),"row overflow must block fixed-row contraction");
+    auto proposals=refinement_batch(cell,cfg,parent,4,4,end);
+    require(!proposals.empty(),"supply seam not available for cross-row packing");
+    for (const auto& p:proposals) {
+        std::map<std::string,int> assigned;
+        std::set<std::string> names;
+        for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band) {
+            require(names.insert(d.fet.name).second,"duplicated device in regroup");
+            require(assigned.emplace(d.fet.gate,d.row).first->second==d.row,"paired gate split");
+        }
+        require(names.size()==cell.devices.size() && p.width==4 && p.route_seeds==parent.route_seeds,
+                "changed device set, target width or donor");
+        require(assigned.at("v")==assigned.at("w") && assigned.at("u")==assigned.at("z") &&
+                assigned.at("u")!=assigned.at("v"),"signal diffusion split or row overloaded");
+        bool rejected=false;
+        auto input=n7::prepare_row_route(cell,p,cfg,rejected);
+        require(input && !rejected && n7::routing_pressure(*input)>=0,"invalid destination contacts");
+    }
+    // Identical devices and port count, different overlap of two gate nets.
+    // Adjacent paired gates have shorter compulsory spans than distant ones.
+    auto pressure=[](const std::array<std::string,4>& gates) {
+        Placement model{{},{},8};
+        Cell cell{"span",{"a","b"},{}};
+        for (int r=0;r<2;++r) for (bool p:{false,true}) for (int x=0;x<4;++x) {
+            auto signal="q"+std::to_string(r)+"_"+std::to_string(x/2);
+            std::string rail=p ? "VDD":"VSS";
+            auto f=fet(int(cell.devices.size()),x%2 ? signal:rail,
+                       r ? "k"+std::to_string(x):gates[x],x%2 ? rail:signal,p);
+            cell.devices.push_back(f);
+            (p ? model.p:model.n).push_back({f,2*x,false,r});
+        }
+        bool rejected=false;
+        auto inputs=n7::prepare_row_route(cell,model,h240(),rejected);
+        require(bool(inputs),"unavailable synthetic cut pressure input");
+        return n7::routing_pressure(*inputs);
+    };
+    require(pressure({"a","a","b","b"})<pressure({"a","b","a","b"}),
+            "overlapping compulsory spans not penalized");
+    require(layout_key(parent)==original && !cfg.fixed_width_nm,"modified incumbent or caller config");
+    cfg.fixed_width_nm=228;
+    require(refinement_batch(cell,cfg,parent,4,4,end).empty(),"regrouped fixed placement");
+}
+void exchange_checks() {
+    using namespace placement;
+    const auto end=Config::Clock::now()+std::chrono::seconds(2);
+    Placement parent{{},{},8};
+    std::map<std::string,int> origin;
+    for (int row=0;row<3;++row) for (int i=0;i<4-row;++i) {
+        auto gate="i"+std::to_string(origin.size());
+        origin.emplace(gate,row);
+        for (bool p:{false,true}) {
+            const std::string rail=p ? "VDD":"VSS";
+            auto device=fet(int(parent.n.size()+parent.p.size()),rail,gate,rail,p);
+            (p ? parent.p:parent.n).push_back({device,2*i,false,row});
+        }
+    }
+    const auto initial=layout_key(parent);
+    auto proposals=exchange_rows(parent,3,6,96,end);
+    bool direct=false,cycle=false;
+    for (auto& p:proposals) {
+        std::map<std::string,std::pair<int,int>> gates;
+        std::set<std::string> names;
+        std::set<std::pair<int,int>> moves;
+        for (auto* band:{&p.n,&p.p}) for (auto& d:*band) {
+            require(names.insert(d.fet.name).second,"exchange copied a finger");
+            auto site=std::make_pair(d.row,d.x);
+            require(gates.emplace(d.fet.gate,site).first->second==site,"gate pair separated");
+            if (origin.at(d.fet.gate)!=d.row) moves.emplace(origin.at(d.fet.gate),d.row);
+        }
+        require(names.size()==18 && p.width==6,"invalid exchange cover");
+        direct|=moves.size()==1;
+        cycle|=moves.size()>=2 && moves.count({0,1}) && moves.count({1,2});
+    }
+    require(direct && cycle,"missing one-way transfer or three-row chain");
+    require(layout_key(parent)==initial && exchange_rows(parent,3,4,32,end).empty(),"invalid contraction");
+    // Two disjoint chains have exchanged their middle edges. An
+    // in-place swap only returns those edges at the wrong end. Jointly
+    // choosing their positions and direction can remove all four gaps.
+    Placement broken{{},{},14};
+    Cell mixed{"mixed",{},{}};
+    mixed.instances.resize(2);
+    for (int r=0;r<2;++r) for (int i=0;i<3;++i) for (bool high:{false,true}) {
+        int group=i==2 ? 1-r:r;
+        int step=i==0 ? 0:i==1 ? 2:1;
+        auto terminal=[&](int end){return "n"+std::to_string(group)+"_"+std::to_string(end);};
+        auto f=fet(int(mixed.devices.size()),terminal(step),"k"+std::to_string(r*3+i),terminal(step+1),high);
+        mixed.instances[group].push_back(mixed.devices.size());
+        mixed.devices.push_back(f);
+        (high ? broken.p:broken.n).push_back({f,6*i,false,r});
+    }
+    require(exchange_rows(broken,2,6,24,end).empty(),"contiguous substitution unexpectedly closed two chains");
+    auto chains=rethread_rows(mixed,broken,2,6,24,end);
+    require(!chains.empty(),"failed to reinsert two interior edges");
+    for (const auto& chain:chains) for (const auto* side:{&chain.n,&chain.p}) {
+        require(side->size()==6,"dropped a chain endpoint");
+        for (size_t i=1;i<side->size();++i) {
+            const auto& a=side->at(i-1);
+            const auto& b=side->at(i);
+            if (a.row==b.row)
+                require((a.flipped ? a.fet.drain:a.fet.source)==(b.flipped ? b.fet.source:b.fet.drain),
+                        "joint reconstruction left a broken diffusion");
+        }
+    }
+    Cell cell{"transaction",{},{}};
+    cell.instances.resize(3);
+    for (const auto* side:{&parent.n,&parent.p}) for (const auto& d:*side) {
+        cell.instances.at(d.row).push_back(cell.devices.size());
+        cell.devices.push_back(d.fet);
+    }
+    auto rebuilt=rethread_rows(cell,parent,3,6,16,end);
+    require(!rebuilt.empty(),"joint assignment lost all balanced covers");
+    for (const auto& p:rebuilt) {
+        std::set<std::string> names;
+        std::map<std::string,std::pair<int,int>> owners;
+        int moved=0;
+        for (const auto* side:{&p.n,&p.p}) for (const auto& d:*side) {
+            auto at=std::make_pair(d.row,d.x);
+            require(owners.emplace(d.fet.gate,at).first->second==at,"split paired gate");
+            require(names.insert(d.fet.name).second && d.x>=0 && d.x+2<=6,"invalid joint cover");
+            moved+=d.row!=origin.at(d.fet.gate);
+        }
+        require(names.size()==18 && moved>0 && p.width==6,"incomplete transaction");
+    }
+    require(rethread_rows(cell,parent,3,4,16,end).empty() &&
+            rethread_rows(cell,parent,3,6,16,Config::Clock::now()).empty() &&
+            layout_key(parent)==initial,"overflow, deadline or parent mutation");
+    require(exchange_rows(parent,3,6,32,Config::Clock::now()).empty(),"expired exchange");
+    parent.fixed_cpo.push_back({0,0,0,0});
+    require(exchange_rows(parent,3,6,32,end).empty() && rethread_rows(cell,parent,3,6,16,end).empty(),"fixed cuts moved");
+}
+
+void contraction_checks() {
+    using namespace placement;
+    using Clock=Config::Clock;
+    const auto end=Clock::now()+std::chrono::seconds(2);
+    Placement parent{{},{},10};
+    // A-B, C-D, C-B cannot fit in three sites in this order, even
+    // after independent S/D reversal. Relocate the C-B edge to join.
+    for (int r:{0,1}) for (bool p:{false,true}) {
+        auto& band=p ? parent.p:parent.n;
+        int k=6*r+3*int(p);
+        band.push_back({fet(k,"a","i","b",p),0,false,r});
+        band.push_back({fet(k+1,"c","j","d",p),6,true,r});
+        band.push_back({fet(k+2,"c","k","b",p),8,false,r});
+    }
+    auto original=layout_key(parent);
+    auto half=parent;
+    ++half.width;
+    require(layout_key(half)!=original,"half-pitch contours merged before placement");
+    half=parent;
+    half.extra_routing_site=true;
+    require(layout_key(half)!=original,"routing site missing from placement key");
+    auto result=compact_rows(parent,2,6,4,end);
+    require(!result.empty(),"a short segment relocation must recover a diffusion join");
+    for (const auto& p:result) {
+        std::set<std::string> ids;
+        require(p.width==6 && p.packed_rows,"wrong contracted contour");
+        for (auto* band:{&p.n,&p.p}) {
+            require(band->size()==6,"lost fingers during compaction");
+            for (size_t i=0;i<band->size();++i) {
+                const auto& d=(*band)[i];
+                require(d.row==int(i/3) && d.x==int(i%3)*2,"wrong row or column");
+                require(ids.insert(d.fet.name).second,"duplicate device");
+                if (i%3) {
+                    const auto& a=band->at(i-1);
+                    require((a.flipped ? a.fet.drain:a.fet.source)==(d.flipped ? d.fet.source:d.fet.drain),
+                            "joined unlike diffusions");
+                }
+            }
+        }
+    }
+    require(layout_key(parent)==original && compact_rows(parent,2,4,1,end).empty(),"invalid site capacity");
+    require(!compact_rows(parent,2,10,4,end).empty() && compact_rows(parent,2,12,4,end).empty(),
+            "must allow a peer but never an expansion");
+    require(compact_rows(parent,2,6,1,Clock::now()).empty(),"expired refinement");
+    std::reverse(parent.p.begin(),parent.p.end());
+    require(layout_key(parent)==original,"enumeration affected the geometry key");
+    parent.n.front().flipped=true;
+    require(layout_key(parent)!=original,"different source/drain orientation merged");
+    parent.fixed_cpo.push_back({0,0,1,1});
+    require(compact_rows(parent,2,6,2,end).empty(),"fixed cuts must block refinement");
+    require(RoutedCost{20,90,4}<RoutedCost{21,10,2} && RoutedCost{20,90,4}<RoutedCost{20,91,2} &&
+            RoutedCost{20,90,4}<RoutedCost{20,90,5},"routed score must prefer area, span, via count");
+
+    // The same producer can refine the incumbent. A failed one-site
+    // reduction must not preclude the two-site alternative.
+    PlacementFeedback feedback{end,{}};
+    feedback.refinement_floor=4;
+    std::vector<int> attempts;
+    feedback.try_route_batch=[&](const std::vector<Placement>& batch) -> std::optional<Placement> {
+        require(batch.size()==1,"mixed widths in contraction wave");
+        const auto& p=batch.front();
+        attempts.push_back(p.width);
+        if (p.width==8 || p.width==4) return {};
+        return p;
+    };
+    auto one=[&](const PlacementFeedback&,const Publish& send){send({Placement{{},{},10}});};
+    auto edit=[](const Placement& prior,int w,size_t,Clock::time_point) {
+        require(w<prior.width,"non-decreasing contraction");
+        return std::vector<Placement>{Placement{{},{},w}};
+    };
+    auto best=service_producers(feedback,{one},edit);
+    require(best && best->width==6 && attempts==std::vector<int>({10,8,6,4}),
+            "failed contraction replaced the verified incumbent or skipped a gap");
+
+    // The useful layout is behind a full queue of worse widths, then
+    // more than six unsuccessful waves. The producer blocks at capacity one.
+    auto late=[](const PlacementFeedback&,const Publish& send) {
+        send({Placement{{},{},10}});
+        for (int i=0;i<3;++i) send({Placement{{},{},12}});
+        for (int i=0;i<8;++i) send({Placement{{},{},8}});
+        send({Placement{{},{},6}});
+    };
+    attempts.clear();
+    best=service_producers(feedback,{late});
+    require(best && best->width==6 && attempts.size()==10 &&
+            std::count(attempts.begin(),attempts.end(),8)==8,"late improvement hidden by stale waves");
+
+    Placement shared{{},{},8};
+    for (int row:{0,1,2}) shared.n.push_back({fet(row,"z","g","VSS"),0,false,row});
+    auto counts=signal_counts(shared);
+    require(counts.signals==2 && counts.crossings==2,"shared signals counted per row or rail");
+
+    // The second layout at the floor competes only when the router
+    // requests it. The callback returns the verified winner, never a trial.
+    auto tied=[](const PlacementFeedback&,const Publish& send) {
+        Placement first{{},{},4},second=first;
+        second.plan_contacts=true;
+        first.plan_contacts=false;
+        send({first,second,Placement{{},{},6}});
+    };
+    feedback.compare_wiring=[] {return true;};
+    feedback.try_route_batch=[&](const std::vector<Placement>& batch) -> std::optional<Placement> {
+        attempts.push_back(batch.front().width);
+        return batch.front();
+    };
+    attempts.clear();
+    best=service_producers(feedback,{tied},edit);
+    require(best && best->plan_contacts && attempts==std::vector<int>({4,4}),"lost peer or admitted wider candidate");
+    auto seeded=[](const PlacementFeedback&,const Publish& send) {
+        Placement p{{},{},8};
+        p.route_seeds=std::make_shared<std::vector<NetRoute>>();
+        send({p});
+    };
+    auto peer=[](const Placement& p,int w,size_t,Clock::time_point) {
+        auto q=p;
+        q.plan_contacts=true;
+        if (w<p.width) q.width=w;
+        return std::vector<Placement>{q};
+    };
+    attempts.clear();
+    feedback.try_route_batch=[&](const std::vector<Placement>& batch) -> std::optional<Placement> {
+        attempts.push_back(batch.front().width);
+        if (batch.front().width<8) return {};
+        return batch.front();
+    };
+    best=service_producers(feedback,{seeded},peer);
+    require(best && best->plan_contacts && attempts==std::vector<int>({8,6,4,8}),
+            "peer must follow both shrink attempts exactly once");
+    feedback.try_route_batch=[&](const std::vector<Placement>& batch) -> std::optional<Placement> {
+        attempts.push_back(batch.front().width);
+        return batch.front();
+    };
+    feedback.compare_wiring=[] {return false;};
+    attempts.clear();
+    best=service_producers(feedback,{tied},edit);
+    require(best && !best->plan_contacts && attempts.size()==1,"unnecessary wire refinement");
+}
+
+void diffusion_seams() {
+    Placement prefix{};
+    Placement low{{{fet(0,"A","gate","N"),0,false}},{},2};
+    Placement high{{},{{fet(1,"VDD","gate","P",true),0,false}},2};
+    n7::append_block(prefix,low,false);
+    n7::append_block(prefix,high,false);
+    require(prefix.width==4,"one-sided blocks acquired a collective diffusion break");
+    // There is already one vacancy on N. One more is required even though
+    // the immediately preceding block had no N device.
+    n7::append_block(prefix,low,true);
+    require(prefix.n.back().flipped && prefix.n.back().x==6,"recessed N face lost its PODE clearance");
+
+    Placement two{{{fet(2,"A","g","N"),0,false},{fet(3,"B","h","N"),6,false}},
+                  {{fet(4,"VDD","g","P",true),0,false},{fet(5,"P","h","VDD",true),6,false}},8};
+    require(n7::compact_diffusion_seams(two,1,false).empty(),"merged mismatched N diffusion");
+    two.n.back().flipped=true;
+    auto options=n7::compact_diffusion_seams(two,1,false);
+    require(options.size()==1 && options.front().width==4 && options.front().n.back().x==2 &&
+            two.width==8 && two.n.back().x==6,"failed to retain both post-flip contours");
+    for (int x:{0,2,4}) {
+        two.n.push_back({fet(6+x,"VSS","G","VSS"),x,false,1});
+        two.p.push_back({fet(7+x,"VDD","G","VDD",true),x,false,1});
+    }
+    auto multi=n7::compact_diffusion_seams(two,2,false);
+    require(multi.size()==1 && multi[0].width==6 && multi[0].p.back().x==4 &&
+            multi[0].compaction.row==0 && multi[0].compaction.removed==4,
+            "compaction truncated the other row or lost its original coordinates");
+    require(n7::compact_diffusion_seams(two,2,true).empty(),
+            "fixed-width compaction ignored the right OD setback");
 }
 // An occupied contact on the left diffusion of an isolated device forces
 // a local S/D flip. Keep the opposite band and the second terminal fixed.
@@ -309,6 +802,23 @@ void euler_supply_faces() {
     for (int x:{0,best.width})
         require(n.at(x)=="VSS" && p.at(x)=="VDD","closed Euler circuit lost a supply face");
     for (int x:{1,3}) require(n.at(x)==p.at(x),"split gate outranked a shared gate at equal width");
+
+    // A fully shared six-site sub-block supplies a compact order without
+    // an additional optimization of the already tight width.
+    Cell stage{"stage",{"G"},{}};
+    for (int i=0;i<6;++i) for (bool high:{false,true})
+        stage.devices.push_back(fet(2*i+high,"mid","G",high ? "VDD":"VSS",high));
+    Cell chain=stage;
+    chain.devices.push_back(fet(12,"Q","mid","VSS"));
+    chain.devices.push_back(fet(13,"Q","mid","VDD",true));
+    Placement compact{};
+    PlacementFeedback budget{end,{}};
+    auto choices=placement::local_candidates(stage,chain,h240(1),&budget,0,&compact);
+    require(!choices.empty() && compact.width==12 && compact.n.size()==6 && compact.p.size()==6,
+            "lost a minimum-width paired Euler order");
+    for (int i=0;i<6;++i)
+        require(compact.n[i].x==2*i && compact.p[i].x==2*i &&
+                compact.n[i].fet.gate==compact.p[i].fet.gate,"broken gate pairs in compact order");
 }
 void euler() {
     // Four odd vertices on the X star, a separate F-H component and three
@@ -763,6 +1273,301 @@ void sa_row_migration() {
     }
 }
 
+void repeated_series_trails() {
+    Cell cell{"renamed",{"u","v","w","q"},{}};
+    for (int i=0;i<4;++i) {
+        auto a="a"+std::to_string(i),b="b"+std::to_string(i);
+        cell.devices.push_back(fet(6*i,"q","u",a));
+        cell.devices.push_back(fet(6*i+1,b,"v",a));
+        cell.devices.push_back(fet(6*i+2,b,"w","VSS"));
+        for (int j=0;j<3;++j) cell.devices.push_back(fet(6*i+3+j,"VDD",cell.pins[j],"q",true));
+        if (i%2) for (size_t k=cell.devices.size()-6;k<cell.devices.size();++k)
+            std::swap(cell.devices[k].source,cell.devices[k].drain);
+    }
+    std::reverse(cell.devices.begin(),cell.devices.end());
+    auto cfg=h240(2);
+    PlacementFeedback budget{Config::Clock::time_point::max(),{}};
+    auto orders=placement::stack_trail_candidates(cell,cfg,budget);
+    require(!orders.empty(),"lost equivalent series chains with reversed terminals");
+    for (const auto& p:orders) {
+        require(p.width==12 && p.packed_rows,"incorrect compact stack extent");
+        std::set<std::string> seen;
+        for (int r=0;r<2;++r) {
+            auto row=n7::row_view(p,r);
+            auto n=n7::stripe(row.n),upper=n7::stripe(row.p);
+            require(n.size()==13 && upper.size()==13,"stack diffusion discontinuity");
+            for (int x=1;x<12;x+=2) require(n.at(x)==upper.at(x),"stack gate mismatch");
+            for (auto side:{&row.n,&row.p}) for (const auto& d:*side)
+                require(seen.insert(d.fet.name).second,"reused a physical series device");
+        }
+        require(seen.size()==cell.devices.size(),"omitted a series device");
+    }
+    cfg.fixed_width_nm=7*57;
+    require(placement::stack_trail_candidates(cell,cfg,budget).empty(),"stack escaped fixed width");
+    cfg.fixed_width_nm=0;
+    cell.pins.push_back("a0");
+    require(placement::stack_trail_candidates(cell,cfg,budget).empty(),"absorbed a tapped external diffusion");
+    cell.pins.pop_back();
+    budget.cancelled=[] {return true;};
+    require(placement::stack_trail_candidates(cell,cfg,budget).empty(),"uncancellable stack walk");
+}
+
+void paired_diffusion_walks() {
+    Cell cell{"paired",{"A","B","Z"},{}};
+    for (bool high:{false,true}) {
+        auto rail=high ? "VDD":"VSS";
+        for (int i=0;i<5;++i) {
+            auto device=fet(int(cell.devices.size()),i<3 ? "x":"Z",i<3 ? "A":"B",rail,high);
+            if ((i%2)==high) std::swap(device.drain,device.source);
+            cell.devices.push_back(std::move(device));
+        }
+    }
+    auto cfg=h240(2);
+    PlacementFeedback budget{Config::Clock::time_point::max(),{}};
+    auto pool=placement::paired_trail_candidates(cell,cfg,budget,7);
+    require(!pool.empty(),"missing odd paired cover");
+    for (const auto& p:pool) {
+        require(p.width==6 && p.packed_rows && p.from_row_trails,"paired walk missed capacity bound");
+        std::set<std::string> devices;
+        for (int r:{0,1}) {
+            auto row=n7::row_view(p,r);
+            auto n=n7::stripe(row.n),upper=n7::stripe(row.p);
+            require(n.size()==upper.size() && n.size()==2*row.n.size()+1,"unpaired site or diffusion break");
+            for (size_t x=1;x<n.size();x+=2)
+                require(n.at(x)==upper.at(x),"separated matching gates");
+            for (auto side:{&row.n,&row.p}) for (const auto& d:*side)
+                require(devices.insert(d.fet.name).second,"duplicated physical finger");
+        }
+        require(devices.size()==cell.devices.size(),"dropped physical finger");
+    }
+    cfg.fixed_width_nm=5*57;
+    require(placement::paired_trail_candidates(cell,cfg,budget,7).empty(),"ignored fixed width");
+    cfg.fixed_width_nm=0;
+    budget.cancelled=[] {return true;};
+    require(placement::paired_trail_candidates(cell,cfg,budget,7).empty(),"ignored cancellation");
+}
+
+void paired_leaf_walks() {
+    using namespace placement::paired;
+    Cell cell{"leaf",{},{}};
+    // Each half contains a series-parallel dual. No common continuous
+    // gate order starts at the rail pair, but a signal start can visit
+    // all four sites without a break.
+    for (int i:{0,1}) {
+        auto name=[i](const char* prefix){return prefix+std::to_string(i);};
+        auto put=[&](std::string a,const char* gate,std::string b,bool high) {
+            cell.devices.push_back(fet(int(cell.devices.size()),a,name(gate),b,high));
+        };
+        put(name("x"),"a","VSS",false);
+        put(name("z"),"b",name("x"),false);
+        put(name("z"),"c",name("y"),false);
+        put(name("y"),"d","VSS",false);
+        put(name("z"),"a",name("u"),true);
+        put(name("z"),"b",name("u"),true);
+        put(name("u"),"c","VDD",true);
+        put(name("u"),"d","VDD",true);
+    }
+    Dual graph(cell);
+    auto groups=components(graph);
+    PlacementFeedback budget{Config::Clock::time_point::max(),{}};
+    auto bank=segment_bank(graph,groups,2,false,32,3,budget,true);
+    require(!bank.empty() && bank.begin()->first==4,"lost the signal-start leaf cover");
+    for (const auto& entry:bank.begin()->second) {
+        std::set<const Fet*> seen;
+        for (const auto& row:entry.second) for (const auto& column:row) {
+            require(column.devices[0].gate==column.devices[1].gate,"changed paired gate");
+            for (const auto& edge:column.devices) seen.insert(edge.fet);
+        }
+        require(seen.size()==cell.devices.size(),"lost a leaf transistor");
+        require(!measure(graph,entry.second,8).breaks,"split a continuous leaf path");
+    }
+
+    // The two functions are initially unrelated. Sharing a driven net
+    // makes them candidates for a joint walk even after device shuffle.
+    std::map<std::string,size_t> owner;
+    for (size_t i=0;i<cell.devices.size();++i) owner[cell.devices[i].name]=i/8;
+    require(segment_bank(graph,groups,2,false,32,3,budget,true,&owner).empty(),
+            "mixed unrelated functions");
+    for (auto& d:cell.devices) if (d.gate=="a1") d.gate="z0";
+    std::reverse(cell.devices.begin(),cell.devices.end());
+    Dual linked(cell);
+    auto together=segment_bank(linked,components(linked),2,false,32,3,budget,true,&owner);
+    require(!together.empty(),"lost connected functions during mixing");
+    for (auto& entry:together.begin()->second) {
+        std::set<std::string> seen;
+        for (auto& row:entry.second) for (auto& c:row) {
+            require(c.devices[0].gate==c.devices[1].gate,"separated equal gates in joint walk");
+            for (auto& edge:c.devices)
+                require(seen.insert(edge.fet->name).second,"duplicated a gate after mixing");
+        }
+        require(seen.size()==cell.devices.size(),"lost a gate after mixing");
+    }
+}
+
+void paired_rail_stops() {
+    Cell cell{"rail_stops",{"A","B"},{}};
+    for (int i=0;i<6;++i) cell.pins.push_back("z"+std::to_string(i));
+    for (bool high:{false,true}) {
+        auto rail=high ? "VDD":"VSS";
+        for (int i=0;i<6;++i)
+            cell.devices.push_back(fet(int(cell.devices.size()),cell.pins[i+2],i%2 ? "A":"B",rail,high));
+        for (int i=0;i<2;++i)
+            cell.devices.push_back(fet(int(cell.devices.size()),rail,rail,rail,high));
+    }
+    auto cfg=h240(2);
+    PlacementFeedback budget{Config::Clock::time_point::max(),{}};
+    auto pool=placement::paired_trail_candidates(cell,cfg,budget,3);
+    require(!pool.empty(),"missing segmented paired walk");
+    for (const auto& p:pool) {
+        require(p.width>=10 && p.route_seeds && !p.route_seeds->empty(),"missing breaks or probe forest");
+        std::set<std::string> names;
+        for (int r:{0,1}) {
+            auto row=n7::row_view(p,r);
+            auto n=n7::stripe(row.n),upper=n7::stripe(row.p);
+            require(!n.empty() && n.size()==upper.size(),"unbalanced paired segment");
+            for (const auto& [x,gate]:n) if (x%2)
+                require(gate==upper.at(x) || (gate=="VSS" && upper.at(x)=="VDD"),"mispaired rail gate");
+            for (auto side:{&row.n,&row.p}) for (const auto& d:*side)
+                require(names.insert(d.fet.name).second,"repeated paired segment");
+        }
+        require(names.size()==cell.devices.size(),"dropped segment in rotation");
+    }
+}
+
+void check_column_seam() {
+    using namespace placement::tiles;
+    Placement p{{},{},8};
+    for (bool high:{false,true}) {
+        auto& band=high ? p.p:p.n;
+        band.push_back({{"left","a","g","junction","bulk",high,2},0,false,0});
+        band.push_back({{"right","b","h","junction","bulk",high,2},2,true,0});
+    }
+    require(shared_seam(p,2),"both terminals share the junction");
+    Placement a0{{p.n.front()},{p.p.front()},10},b0{{p.n.back()},{p.p.back()},10};
+    require(contour_seam(a0,b0,2,false),"row-local aligned terminals");
+    a0.n.push_back(a0.n.front());
+    a0.n.back().row=1;
+    a0.n.back().x=4;
+    require(contour_seam(a0,b0,2,false) && !contour_seam(a0,b0,2,true),"overlapping contours after vertical flip");
+    b0.p.front().flipped=false;
+    require(!contour_seam(a0,b0,2,false),"contour checks both polarities");
+    p.p.back().flipped=false;
+    require(!shared_seam(p,2),"single polarity match at shared diffusion");
+    p.p.back().x=4;
+    require(!shared_seam(p,2),"one empty gate is not a full break");
+    p.p.back().x=6;
+    require(shared_seam(p,2),"standalone break with independent polarity");
+    const Point a{0,4*18,3,0},b{0,5*18,3,0};
+    NetRoute tree{"port",{a},{{a,b}},b,true,{{a,b}}};
+    std::vector<NetRoute> donors;
+    append_donors(donors,{tree},8,6,true,2,true);
+    const auto& reflected=donors.front();
+    require(reflected.pin.y==41*18 && reflected.pin.col==14 &&
+            reflected.paths.front().front().y==42*18 &&
+            reflected.terminals.front().col==14 && reflected.edges.front().second.y==41*18,
+            "full stack reflection must move all route coordinates");
+    require(tree.pin.y==5*18 && tree.pin.col==0,"source coordinates must not move");
+}
+
+void check_column_permutation() {
+    using namespace placement::tiles;
+    Cell whole{"columns",{"u","v","z","q"},{}};
+    std::vector<Cell> columns{
+        {"a",{"u","x"},{fet(0,"x","u","VSS")}},
+        {"b",{"x","z"},{fet(1,"z","x","VDD",true)}},
+        {"d",{"y","q"},{fet(2,"q","y","VDD",true)}},
+        {"c",{"v","y"},{fet(3,"y","v","VSS")}}};
+    for (const auto& c:columns)
+        whole.devices.insert(whole.devices.end(),c.devices.begin(),c.devices.end());
+    PlacementFeedback budget{Config::Clock::time_point::max(),{}};
+    std::vector<size_t> order;
+    auto invalid=columns;
+    invalid[2].devices.front().gate="v";
+    require(!align_pair(whole,invalid,order,budget) && invalid[2].name=="d",
+            "a different internal net cannot inherit a column");
+    auto mismatch=whole;
+    mismatch.pins.back()="y";
+    invalid=columns;
+    require(!align_pair(mismatch,invalid,order,budget),"column external pins must correspond");
+    require(align_pair(whole,columns,order,budget) && order==std::vector<size_t>({1,0}) &&
+            columns[2].name=="c" && columns[3].name=="d","column permutation lost device order");
+}
+
+void paired_rail_balance() {
+    using namespace placement::paired;
+    Cell cell{"asymmetric",{"A","B","Z"},{
+        fet(0,"Z","A","VSS"),fet(1,"Z","B","VSS"),
+        fet(2,"Z","A","VDD",true),fet(3,"VDD","B","VDD",true)}};
+    auto groups=components(Dual(cell));
+    require(groups.size()==1 && groups[0][0].size()==2 && groups[0][1].size()==2,
+            "unpaired complementary rail loop or empty residual component");
+    require(groups[0][1].back().fet==&cell.devices[3],"lost identity of rail loop");
+    cell.devices[3].gate="A";
+    require(components(Dual(cell)).empty(),"consumed a loop of the wrong signal");
+    cell.devices[1]=fet(1,"Z","Z","Z");
+    cell.devices[3].gate="VDD";
+    groups=components(Dual(cell));
+    require(groups.size()==1 && groups[0][1].size()==2,
+            "local strap did not admit a complementary short");
+
+    // Six one-ended groups form three diffusion paths. The extra
+    // pull-down edge needs the supply loop in its facing group.
+    cell.devices[1]=fet(1,"Z","B","VSS");
+    cell.devices[3].gate="B";
+    for (int i=0;i<5;++i) {
+        auto output="o"+std::to_string(i);
+        cell.pins.push_back(output);
+        for (bool high:{false,true})
+            cell.devices.push_back(fet(int(cell.devices.size()),output,"A",high ? "VDD":"VSS",high));
+    }
+    PlacementFeedback budget{Config::Clock::time_point::max(),{}};
+    auto candidates=placement::paired_trail_candidates(cell,h240(2),budget,7);
+    require(!candidates.empty(),"missing oriented mixed component path");
+    for (const auto& p:candidates) {
+        std::set<std::string> names;
+        for (int r:{0,1}) {
+            auto row=n7::row_view(p,r);
+            auto n=n7::stripe(row.n),upper=n7::stripe(row.p);
+            for (auto [x,gate]:n) if (x%2)
+                require(gate==upper.at(x),"misaligned gate on reoriented segment");
+            for (auto side:{&row.n,&row.p}) for (const auto& d:*side)
+                require(names.insert(d.fet.name).second,"duplicated transistor after reorientation");
+        }
+        require(names.size()==cell.devices.size(),"lost transistor after reorientation");
+    }
+}
+
+void paired_multirow() {
+    Cell cell{"segmented",{"a","b","c"},{}};
+    for (bool high:{false,true}) {
+        auto rail=high ? "VDD":"VSS";
+        for (int i=0;i<3;++i) {
+            auto out="Z"+std::to_string(i);
+            if (!high) cell.pins.push_back(out);
+            for (int j=0;j<=i;++j)
+                cell.devices.push_back(fet(int(cell.devices.size()),out,cell.pins[i],rail,high));
+        }
+        for (int i=0;i<2;++i)
+            cell.devices.push_back(fet(int(cell.devices.size()),rail,rail,rail,high));
+    }
+    auto cfg=h240(3);
+    PlacementFeedback budget{Config::Clock::time_point::max(),{}};
+    auto pool=placement::paired_trail_candidates(cell,cfg,budget,17);
+    require(!pool.empty(),"missing multirow rail-stopped cover");
+    for (const auto& p:pool) {
+        require(p.width>=6 && p.route_seeds && !p.route_seeds->empty(),"unprobed multirow cover");
+        std::set<std::string> seen;
+        for (int r=0;r<cfg.rows;++r) {
+            auto row=n7::row_view(p,r);
+            auto n=n7::stripe(row.n),upper=n7::stripe(row.p);
+            require(!n.empty() && n.size()==upper.size(),"unbalanced split");
+            for (auto side:{&row.n,&row.p}) for (const auto& d:*side)
+                require(seen.insert(d.fet.name).second,"repeated finger after path split");
+        }
+        require(seen.size()==cell.devices.size(),"lost transistor after path split");
+    }
+}
+
 void mutable_trails() {
     Cell cell{"trails",{"in","out"},{}};
     for (int i=0;i<9;++i) for (bool high:{false,true}) {
@@ -920,6 +1725,89 @@ void global_dispatch() {
             "legacy Z3 assembly did not dispatch");
 }
 
+void covered_single_row_vias() {
+    using n7::NetRelation;
+    // A one-CPP diagonal has a 37 nm by 20 nm edge gap. Only a real
+    // narrow stem and known ownership admit this corner of the grid.
+    const int width=8*n7::pitch;
+    auto a=n7::footprint(4,2,2,width,n7::height);
+    auto b=n7::footprint(6,4,2,width,n7::height);
+    auto ma=n7::footprint(4,2,3,width,n7::height);
+    auto mb=n7::footprint(6,4,3,width,n7::height);
+    for (auto relation:{NetRelation::Same,NetRelation::Different}) {
+        require(n7::track_conflict(a,b,relation,&ma,nullptr),"missing M1 coverage on second via");
+        auto short_pad=mb;
+        short_pad.bottom=b.bottom+1;
+        require(n7::track_conflict(a,b,relation,&ma,&short_pad),"partial M1 coverage on diagonal");
+        for (int s:n7::via0_shifts) for (int t:n7::via0_shifts)
+            require(n7::native_via_pair_ok(4,2,s,6,4,t,relation),"lost covered VIA0 diagonal");
+    }
+    require(n7::track_conflict(a,b,NetRelation::Unknown,&ma,&mb),"unknown owner lost its halo");
+    require(!n7::native_via_pair_ok(4,2,0,6,2,0,NetRelation::Different) &&
+             n7::native_via_pair_ok(4,2,-5,6,2,5,NetRelation::Different),
+            "facing VIA0s require both outward biases");
+
+    // Exactly two available stems and two pins on adjacent M0 tracks.
+    // The fast sparse seed fails. Both native searches must be able to
+    // materialize the diagonal, including a single joint cut plan.
+    Placement p{{},{},2};
+    auto check=[](const Placement& layout,const std::vector<NetRoute>& nets) {
+        std::vector<const NetRoute*> owners;
+        for (const auto& n:nets) owners.push_back(&n);
+        auto plan=n7::plan_cuts(owners,n7::width(layout));
+        if (plan.violations || plan.via_offsets.size()!=2) return false;
+        const auto& first=plan.via_offsets.begin()->first;
+        const auto& last=plan.via_offsets.rbegin()->first;
+        return last.first-first.first==2 && std::abs(last.second-first.second)==2;
+    };
+    std::vector<n7::ChannelNet> jobs{{"X",true,{{{0,2}}}},{"Y",true,{{{2,4}}}}};
+    require(n7::route_channel(p,jobs,1000,nullptr,0,nullptr,check,false,n7::ChannelVias::Sparse).empty(),
+            "sparse probe unexpectedly allowed diagonal");
+    require(n7::route_channel(p,jobs,1000,nullptr,0,nullptr,check).size()==2,
+            "channel solver excluded a covered VIA0 diagonal");
+    std::vector<routing_detail::Job> fixed{{"X",{{{0,2,0}}},true,{}},{"Y",{{{2,4,0}}},true,{}}};
+    require(routing_detail::single_row_trunks(p,fixed,check),"trunk solver excluded a different-net diagonal");
+    p.width=6;
+    std::vector<routing_detail::Job> same{{"Z",{{{2,2,0}},{{4,4,0}}},true,{}}};
+    require(routing_detail::single_row_trunks(p,same,check),"trunk solver excluded a same-net diagonal");
+}
+
+void fixed_band_assignment() {
+    // Four separate components. Each row has room for one N and one P
+    // singleton at a common gate, but not for two full-width rectangles.
+    Cell cell{"bands",{},{fet(0,"N0","a","VSS"),fet(1,"P0","a","VDD",true),
+                          fet(2,"N1","b","VSS"),fet(3,"P1","b","VDD",true)}};
+    require(placement::components_for_h240(cell,2).size()==4,"expected four unpaired blocks");
+    auto cfg=h240();
+    cfg.fixed_width_nm=3*57;
+    auto rigid=[&]() -> std::optional<Placement> {
+        PlacementFeedback feedback{Config::Clock::now()+std::chrono::seconds(5),
+            [](const Placement& p) {return !p.from_row_trails;}};
+        try {
+            return place(cell,cfg,&feedback);
+        } catch (const std::runtime_error& e) {
+            if (std::string(e.what())!="all eligible placement producers exhausted") throw;
+            return {};
+        }
+    };
+    auto p=rigid();
+    require(p && p->packed_rows && n7::width(*p)==2*cfg.fixed_width_nm,
+            "whole-block SA pruned a shared-gate fixed-width placement");
+    for (int r:{0,1}) {
+        auto row=n7::row_view(*p,r);
+        require(row.n.size()==1 && row.p.size()==1 && row.n[0].x==0 && row.p[0].x==0 &&
+                row.n[0].fet.gate==row.p[0].fet.gate,"bad shared-gate fixed-width column");
+    }
+    cfg.global_placer="z3";
+    require(!rigid(),"non-overlapping block placer cannot stack separate blocks");
+    cfg.global_placer="sa";
+    cell.devices[1].gate="c";
+    require(!rigid(),"stacked different gates from separate blocks");
+    cell.devices[1].gate="a";
+    cell.devices.push_back(fet(4,"N2","c","VSS"));
+    require(!rigid(),"overfilled a fixed-width N band");
+}
+
 void row_ranking() {
     // With identical block widths and mutually distinct signal ends, a
     // 4:2 or 5:1 partition makes the widest row longer than a 3:3 split.
@@ -1073,6 +1961,22 @@ void producer_service() {
     auto accepted=service_producers(feedback,{slow,empty,fast});
     require(accepted && accepted->width==4 && calls==2,"ready producer blocked behind slow/empty producer");
 
+    // A connected forest goes to physical checks even when narrower
+    // partial proposals are ready. A failed print must leave those live.
+    std::vector<int> order;
+    feedback.try_route=[&](const Placement& p) {
+        order.push_back(p.width);
+        return p.width==6;
+    };
+    auto mixed=[](const PlacementFeedback&,const Publish& publish) {
+        Placement short_one{{},{},6},complete{{},{},8};
+        complete.route_seeds=std::make_shared<const std::vector<NetRoute>>(
+            std::vector<NetRoute>{{"signal",{},{},{0,0,-1},true}});
+        publish({short_one,complete});
+    };
+    auto retained=service_producers(feedback,{mixed});
+    require(retained && order==std::vector<int>({8,6}),"complete forest and fallback order");
+
     // Preserve a verified wider candidate while its competitor runs out of time.
     feedback.deadline=Clock::now()+std::chrono::milliseconds(50);
     feedback.try_route=[](const Placement&){return true;};
@@ -1146,13 +2050,66 @@ void dense_euler_contacts() {
         require(n7::block_contacts_feasible(n7::block_contacts(part,p,true),end),
                 "a mandatory gate was treated as escapable");
 }
+void paired_route_feedback() {
+    Config cfg=h240();
+    cfg.negotiated_routing=false;
+    Placement p{{},{},12};
+    Cell cell{"paired",{"g"},{}};
+    for (int r:{0,1}) for (bool high:{false,true}) for (int x=0;x<12;x+=2) {
+        const std::string rail=high ? "VDD" : "VSS";
+        auto net="branch"+std::to_string(x/4);
+        auto d=fet(int(cell.devices.size()),x%4 ? net : rail,"g",x%4 ? rail : net,high);
+        (high ? p.p:p.n).push_back({d,x,false,r});
+        cell.devices.push_back(std::move(d));
+    }
+    PlacementFeedback feedback{std::chrono::steady_clock::time_point::max(),{}};
+    placement::RouteConflict witness{1,{{"branch1",0,6,n7::global_track(1,4),1,true,{"g"}}}};
+    std::optional<std::string> saved;
+    if (auto old=std::getenv("STDGEN_JOINT_FEEDBACK")) saved=old;
+    setenv("STDGEN_JOINT_FEEDBACK","0",1);
+    auto baseline=feedback.repair_candidates(cell,cfg,p,witness,{},feedback.deadline);
+    setenv("STDGEN_JOINT_FEEDBACK","1",1);
+    auto candidates=feedback.repair_candidates(cell,cfg,p,witness,{},feedback.deadline);
+    if (saved) setenv("STDGEN_JOINT_FEEDBACK",saved->c_str(),1);
+    else unsetenv("STDGEN_JOINT_FEEDBACK");
+    require(!baseline.empty() && candidates.size()>baseline.size() &&
+            candidates.front().demand==baseline.front().demand,"paired search displaced incumbent choice");
+    auto devices=[](const Placement& q) {
+        std::multiset<std::tuple<std::string,std::string,std::string,std::string,bool>> result;
+        for (auto band:{&q.n,&q.p})
+            for (const auto& d:*band)
+                result.emplace(d.fet.name,d.fet.drain,d.fet.gate,d.fet.source,d.fet.pmos);
+        return result;
+    };
+    const auto original=devices(p);
+    bool common=false;
+    for (const auto& c:candidates) {
+        require(devices(c.placement)==original && c.placement.width==p.width,
+                "paired feedback changed netlist or footprint");
+        auto row=n7::row_view(c.placement,1);
+        auto lower=n7::stripe(row.n),upper=n7::stripe(row.p);
+        if (lower.at(6)=="branch1" || upper.at(6)=="branch1") continue;
+        require(lower.at(6)==upper.at(6),"paired edit broke diffusion alignment");
+        common=true;
+    }
+    require(common && n7::stripe(n7::row_view(p,1).p).at(6)=="branch1","paired edit missing or mutated parent");
+}
 }
 int main() {
+    regroup_checks();
+    exchange_checks();
+    contraction_checks();
+    diffusion_seams();
     enclosed_od_contract();
     producer_service();
     route_feedback_loop();
     contact_feedback_candidates();
+    paired_route_feedback();
     setenv("STDGEN_SEED","1",1);
+    area_seeds();
+    cone_reuse();
+    tile_partition();
+    fusion_partition();
     rail_loads();
     partitions();
     red_net_stages();
@@ -1164,6 +2121,14 @@ int main() {
     dense_euler_contacts();
     physical_branch_demand();
     diffusion_phase_search();
+    repeated_series_trails();
+    paired_diffusion_walks();
+    check_column_seam();
+    check_column_permutation();
+    paired_rail_balance();
+    paired_multirow();
+    paired_rail_stops();
+    paired_leaf_walks();
     mutable_trails();
     split_gate_trails();
     repeated_cones();
@@ -1175,6 +2140,8 @@ int main() {
     sa_row_migration();
     sa_seams();
     global_dispatch();
+    covered_single_row_vias();
+    fixed_band_assignment();
     row_ranking();
     multirow_assignment();
     single_row_blocks();

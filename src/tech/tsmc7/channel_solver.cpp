@@ -23,7 +23,7 @@ struct Group {
 
 // Horizontal M0 is a physical grating. Select cut positions, shared vertical
 // M1 columns and contact tracks together so adjacent nets cannot silently join.
-std::vector<NetRoute> route_channel(Placement& p,const std::vector<ChannelNet>& jobs,unsigned milliseconds,std::vector<int>* conflicts,int max_m2_nets,const std::pair<std::string,int>* anchor,const ChannelCheck& check,bool library_neighbors) {
+std::vector<NetRoute> route_channel(Placement& p,const std::vector<ChannelNet>& jobs,unsigned milliseconds,std::vector<int>* conflicts,int max_m2_nets,const std::pair<std::string,int>* anchor,const ChannelCheck& check,bool library_neighbors,ChannelVias via_mode) {
     if (jobs.empty()) return {};
     auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(milliseconds);
     z3::context ctx;
@@ -77,6 +77,7 @@ std::vector<NetRoute> route_channel(Placement& p,const std::vector<ChannelNet>& 
     std::vector<Group> groups;
     std::vector<Bits> columns(last+1);
     std::map<std::pair<int,int>,Bits> upper[m2_lanes];
+    const bool sparse=check && via_mode==ChannelVias::Sparse;
     std::map<std::pair<int,int>,Bits> vias;
     for (size_t j=0;j<jobs.size();++j) {
         const auto& job=jobs[j];
@@ -100,7 +101,7 @@ std::vector<NetRoute> route_channel(Placement& p,const std::vector<ChannelNet>& 
             g.spines.push_back(spine);columns[c].push_back(spine);valid.push_back(spine);
             for (int t=0;t<4;++t)
                 sat.add(z3::implies(spine && g.mode[t],pad(j,t,c) && extend(t,c,g.anchor)));
-            if (check) for (int t=0;t<4;++t) vias[{c,t}].push_back(spine && g.mode[t]);
+            if (sparse) for (int t=0;t<4;++t) vias[{c,t}].push_back(spine && g.mode[t]);
             for (int u=0;u<m2_lanes;++u) {
                 auto active=spine && g.mode[4+u];
                 if (width(p)<368) sat.add(!active); // minimum area of a narrow M2 bar
@@ -130,7 +131,7 @@ std::vector<NetRoute> route_channel(Placement& p,const std::vector<ChannelNet>& 
                     auto link=bit();
                     sat.add(z3::implies(link,tap && reachable));
                     g.attachments[{int(g.taps.size()),col,track}].emplace_back(c,link);
-                    vias[{c,t}].push_back(link);
+                    if (sparse) vias[{c,t}].push_back(link);
                     access.push_back(link);
                 }
                 sat.add(z3::implies(tap,any(access)));
@@ -146,9 +147,10 @@ std::vector<NetRoute> route_channel(Placement& p,const std::vector<ChannelNet>& 
         }
         groups.push_back(std::move(g));
     }
-    if (check) {
-        // A VIA0 diagonal of one CPP by one signal track violates the
-        // square-cut corner halo even at the maximum legal 2.5 nm bias.
+    if (sparse) {
+        // A low-density seed heuristic. Each emitted VIA0 actually joins
+        // an M1 stem, so the native mode can also try diagonal neighbors.
+        // plan_cuts still resolves the physical biases in both modes.
         std::map<std::pair<int,int>,z3::expr> occupied;
         for (const auto& [site,terms]:vias) occupied.emplace(site,any(terms));
         for (auto& [site,active]:occupied) for (int dt:{-1,1}) {

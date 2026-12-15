@@ -1,5 +1,6 @@
 #pragma once
 #include "tech/tsmc7/grid.hpp"
+#include "tech/tsmc7/diffusion_seams.hpp"
 #include <limits>
 #include <map>
 #include <tuple>
@@ -9,7 +10,7 @@ namespace stdgen::n7 {
 // For a fixed set of one-row block layouts the cost of adding a block
 // depends only on the placed subset, its right boundary and orientation.
 // Wire span is the integral of the number of signal nets crossing each cut.
-inline Placement order_blocks(const std::vector<Placement>& blocks) {
+inline Placement order_blocks(const std::vector<Placement>& blocks,Placement* stitched=nullptr) {
     using Ends=std::array<std::string,2>;
     struct Variant {int w;Ends left{},right{};std::vector<std::pair<int,unsigned>> events;};
     int n=blocks.size();
@@ -75,20 +76,25 @@ inline Placement order_blocks(const std::vector<Placement>& blocks) {
         if (std::tie(a.width,a.wire)<std::tie(b.width,b.wire)) end=k;
     }
     Placement result{};
-    result.width=dp[full*m+end].width;
+    std::vector<std::pair<int,int>> order;
     for (int subset=full;subset;) {
-        const auto& b=blocks[end/2];
         auto state=dp[subset*m+end];
-        int offset=state.width-b.width;
-        for (const auto* row:{&b.n,&b.p}) for(auto d:*row) {
-            if(end%2) {d.x=b.width-d.x-2;d.flipped=!d.flipped;}
-            d.x+=offset;
-            (d.fet.pmos ? result.p : result.n).push_back(std::move(d));
-        }
+        order.emplace_back(end,state.width-blocks[end/2].width);
         subset^=1<<(end/2);end=state.prev;
     }
-    for(auto* row:{&result.n,&result.p})
-        std::sort(row->begin(),row->end(),[](const Placed& a,const Placed& b){return a.x<b.x;});
+    // Preserve the DP contour. Its pairwise end cost does not see a
+    // recessed band across several blocks. Re-stitch that same order using
+    // the two actual exposed diffusions for the alternate contour.
+    if (stitched) *stitched=Placement{};
+    for (auto it=order.rbegin();it!=order.rend();++it) {
+        auto [variant,offset]=*it;
+        const auto& block=blocks[variant/2];
+        append_block(result,block,variant%2,offset-result.width);
+        if (stitched) append_block(*stitched,block,variant%2);
+    }
+    for (auto* layout:{&result,stitched}) if (layout)
+        for (auto* row:{&layout->n,&layout->p})
+            std::sort(row->begin(),row->end(),[](const Placed& a,const Placed& b){return a.x<b.x;});
     return result;
 }
 }

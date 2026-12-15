@@ -1,4 +1,5 @@
 #include "tech/tsmc7/od_budget.hpp"
+#include "tech/tsmc7/diffusion_seams.hpp"
 #include "placement/single_row_orders.hpp"
 #include "placement/row_trails.hpp"
 #include "tech/tsmc7/islands.hpp"
@@ -145,21 +146,20 @@ std::vector<Placement> single_row_portfolio(const Cell& cell,const Placement& pa
     std::mt19937 rng(1);
     // Bound retained finger records for large fused cells.
     int samples=std::min<size_t>(1024,20000/cell.devices.size()+1);
+    auto stitched=n7::compact_diffusion_seams(packed,1,false);
     for (int sample=0;sample<samples && Config::Clock::now()<deadline;++sample) {
         std::shuffle(order.begin(),order.end(),rng);
-        Placement placed{};
+        Placement placed{},compact{};
         Ends tail;
+        bool distinct=false;
         for (int b:order) {
             bool flip=rng()%2;
-            if (placed.width && tail!=edges[b][flip]) placed.width+=4;
-            for (const auto* band:{&blocks[b].n,&blocks[b].p}) for (auto d:*band) {
-                if (flip) {d.x=blocks[b].width-d.x-2;d.flipped=!d.flipped;}
-                d.x+=placed.width;
-                (d.fet.pmos ? placed.p:placed.n).push_back(std::move(d));
-            }
+            n7::append_block(compact,blocks[b],flip);
+            n7::append_block(placed,blocks[b],flip,placed.width && tail!=edges[b][flip] ? 4:0);
+            distinct|=compact.width!=placed.width;
             tail=edges[b][!flip];
-            placed.width+=blocks[b].width;
         }
+        if (distinct) stitched.push_back(std::move(compact));
         bases.push_back(std::move(placed));
     }
     // Split a shared diffusion to open two PODE sites, or grow an existing
@@ -185,6 +185,7 @@ std::vector<Placement> single_row_portfolio(const Cell& cell,const Placement& pa
     config.rows=1;
     auto trails=row_trail_candidates(cell,config,feedback);
     bases.insert(bases.end(),std::make_move_iterator(trails.begin()),std::make_move_iterator(trails.end()));
+    bases.insert(bases.end(),std::make_move_iterator(stitched.begin()),std::make_move_iterator(stitched.end()));
     for (auto& p:bases) separate_pode_ends(p);
     return bases;
 }

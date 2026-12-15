@@ -235,7 +235,8 @@ std::vector<n7::ChannelNet> n7::channel_contacts(const Cell& cell,const Placemen
 
 // Try the transistor-limited footprint first. A mirror changes pin access and
 // the route order even when the two device stripes have symmetric margins.
-std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Config& config, std::vector<H240Candidate>* alternatives, bool probe_minimum) {
+std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Config& config,
+                                std::vector<H240Candidate>* alternatives, bool probe_minimum, n7::RowGeometry* verified_geometry) {
     // Keep the SMT device order and shared diffusion. Separate adjacent islands
     // sufficiently for two edge gates and a 49 nm OD gap on the H240 grid.
     std::map<int,unsigned> bands;
@@ -508,7 +509,13 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
             if (clean()) break;
         }
     }
-    if (!probe_minimum && Config::Clock::now()<config.deadline) search_widths(cell,n7::width(layout),feasible,evaluate,config.deadline);
+    // Leave time to check printed alternatives when the last width sweep
+    // already has a connected incumbent. Keep the original hard deadline.
+    auto sweep_end=config.deadline;
+    const auto now=Config::Clock::now();
+    if (verified_geometry && !feasible.empty() && sweep_end!=Config::Clock::time_point::max() && now<sweep_end)
+        sweep_end-=std::min<Config::Clock::duration>((sweep_end-now)/10,std::chrono::seconds(1));
+    if (!probe_minimum && now<sweep_end) search_widths(cell,n7::width(layout),feasible,evaluate,sweep_end);
     else std::cout<<"H240 diffusion width lower bound: "<<lower_bound/2<<" nm\n";
     for (auto& [w,patterns]:family_fallbacks) {
         if (!feasible.empty() && w>feasible.begin()->first) break;
@@ -516,7 +523,7 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
         auto target=already_routed ? metal_cost(feasible.at(w).begin()->second.routes,w)
                                    : std::make_pair(std::numeric_limits<int>::max(),std::numeric_limits<int>::max());
         for (auto& [cost,option]:patterns) {
-            if (Config::Clock::now()>=config.deadline || (already_routed && cost>=target)) break;
+            if (Config::Clock::now()>=sweep_end || (already_routed && cost>=target)) break;
             auto& p=option.placement;
             const auto& nets=option.routes;
             n7::GateSites md;
@@ -531,19 +538,35 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
             remember_route(feasible,p,nets,score);
         }
     }
-    if (!feasible.empty()) {
-        for (auto& [w,choices]:feasible) {
-            std::cout<<"H240 viable width: "<<w/2<<" nm, "<<choices.size()<<" ranked choices\n";
-            for (auto& [score,candidate]:choices) {
-                if (score[1]==1) candidate.placement.metal_style=H240MetalStyle::TrackAligned;
-                if (alternatives) alternatives->push_back(candidate);
+    if (feasible.empty()) throw std::runtime_error("H240 search found no connected placement with legal cuts");
+    bool selected=false;
+    size_t checked=0;
+    for (auto& [w,choices]:feasible) {
+        std::cout<<"H240 viable width: "<<w/2<<" nm, "<<choices.size()<<" ranked choices\n";
+        for (auto& [score,candidate]:choices) {
+            auto& p=candidate.placement;
+            if (score[1]==1) p.metal_style=H240MetalStyle::TrackAligned;
+            if (!selected) {
+                if (p.m2_jumps && n7::TopMetal(candidate.routes,w).bars.size()==1)
+                    p.metal_style=H240MetalStyle::TrackAligned;
+                // The access score estimates routability. Keep searching in rank
+                // order if this placement and its wires fail the printed checks.
+                if (verified_geometry) {
+                    if (checked && Config::Clock::now()>=config.deadline)
+                        throw std::runtime_error("single-row physical access check budget expired");
+                    ++checked;
+                    auto g=n7::single_row_geometry(cell,p,candidate.routes);
+                    if (!g) continue;
+                    *verified_geometry=std::move(*g);
+                    std::cout<<"H240 verified single row: "<<w/n7::pitch<<" CPP, rank="<<checked<<'\n';
+                }
+                layout=p;routes=candidate.routes;access=score;
+                selected=true;
             }
+            if (alternatives) alternatives->push_back(candidate);
         }
-        const auto& first=*feasible.begin()->second.begin();
-        layout=first.second.placement;routes=first.second.routes;access=first.first;
-    } else throw std::runtime_error("H240 search found no connected placement with legal cuts");
-    if (layout.m2_jumps && n7::TopMetal(routes,n7::width(layout)).bars.size()==1)
-        layout.metal_style=H240MetalStyle::TrackAligned;
+    }
+    if (!selected) throw std::runtime_error("single-row route failed physical access checks");
     if (layout.m2_jumps) std::cout<<"H240 M2 access probe: "<<access[0]<<" inaccessible pin orientations, "
         <<access[2]<<" with one entry; "<<evaluated_jumpers<<" fully routed candidates evaluated\n";
     std::cout << "H240 footprint: " << n7::width(layout)/2 << " nm, contact and cut prechecks passed" << '\n';

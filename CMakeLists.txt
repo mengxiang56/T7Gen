@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(MGen LANGUAGES CXX)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -25,9 +26,11 @@ add_library(mgen-routing STATIC
   src/routing/jobs_grid.cpp
   src/routing/net_route.cpp
   src/routing/search.cpp
+  src/routing/negotiation.cpp
   src/routing/window_repair.cpp
   src/routing/native_rows.cpp
   ${tsmc7}/channel_solver.cpp
+  ${tsmc7}/diffusion_seams.cpp
   ${tsmc7}/single_row_geometry.cpp
   ${tsmc7}/row_access.cpp
   src/routing/single_row_search.cpp
@@ -42,6 +45,19 @@ add_library(mgen-local-placement STATIC
   src/placement/row_assignment.cpp
   src/placement/route_feedback.cpp
   src/placement/row_trails.cpp
+  src/placement/paired_trails.cpp
+  src/placement/paired_segments.cpp
+  src/placement/stack_trails.cpp
+  src/placement/partition_tiles.cpp
+  src/placement/cone_tiles.cpp
+  src/placement/fusion_tiles.cpp
+  src/placement/tile_frontier.cpp
+  src/placement/area_seeds.cpp
+  src/placement/tile_refinement.cpp
+  src/placement/routed_refinement.cpp
+  src/placement/row_compaction.cpp
+  src/placement/row_exchange.cpp
+  src/placement/row_rethread.cpp
   src/placement/trail_cones.cpp
   src/placement/single_row_orders.cpp
   src/placement/producer_schedule.cpp
@@ -56,10 +72,11 @@ target_link_libraries(mgen-local-placement PUBLIC mgen-routing ${Z3_LIBRARY})
 
 add_executable(stdgen-rebuilt
   src/io/main.cpp
+  src/io/candidate_snapshot.cpp
   src/io/gds.cpp
   ${tsmc7}/channel.cpp
   ${tsmc7}/multirow.cpp)
-target_link_libraries(stdgen-rebuilt PRIVATE mgen-local-placement)
+target_link_libraries(stdgen-rebuilt PRIVATE mgen-local-placement OpenSSL::Crypto)
 
 add_executable(gate-coloring-check EXCLUDE_FROM_ALL tests/unit/gate_coloring.cpp)
 add_executable(h240-metal-access-check EXCLUDE_FROM_ALL tests/unit/h240_metal_access.cpp)

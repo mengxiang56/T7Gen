@@ -3,6 +3,7 @@
 #include <array>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <filesystem>
 #include <string>
@@ -10,6 +11,7 @@
 #include <vector>
 
 namespace stdgen {
+class CandidateSnapshots;
 struct Config {
     std::filesystem::path cdl, output;
     int rows = 0;
@@ -30,9 +32,13 @@ struct Config {
     bool static_m0_protection = true;
     bool negotiated_routing = true;
     bool sat_fallback = false;
+    int gate_tap_rows = 0; // maximum active rows per signal PO landing group, zero keeps full sharing
     int sat_seconds = 180, sat_top_k = 3;
     std::string global_placer = "sa";
     std::string h240_lef_kit{}, fixed_devices{}, fixed_cpo{};
+    std::string h240_powered_verilog{};
+    std::string fusion_map{};
+    const CandidateSnapshots* snapshots = nullptr;
 };
 
 struct Fet {
@@ -48,6 +54,8 @@ struct Cell {
     std::vector<std::string> pins;
     std::vector<Fet> devices;
     std::size_t filtered_devices = 0;
+    // Optional soft groups, indexed into the original expanded device list.
+    std::vector<std::vector<std::size_t>> instances{};
 };
 
 struct Placed {
@@ -63,6 +71,7 @@ struct H240PinLanding {
     int column=0,track=0,cy=0,mask=0,anchor_col=-1;
 };
 
+struct NetRoute;
 struct Placement {
     std::vector<Placed> n, p;
     int width;         // rightmost diffusion column
@@ -90,7 +99,11 @@ struct Placement {
     std::vector<int> gate_vd_columns{}; // square MP contacts assigned VD instead of VG
     bool narrow_m2_tracks=false;
     std::array<int,2> gap_strap{{-1,-1}}; // optional in-row MP across two facing PODEs
+    struct { int row=-1,cut=0,removed=0,parent_cpp=0; } compaction{}; // pre-routing half-CPP axes
     bool from_row_trails = false; // provenance for feedback telemetry
+    // Optional donor trees from independently routed tiles. The destination
+    // router must revalidate connectivity, geometry and access before reuse.
+    std::shared_ptr<const std::vector<NetRoute>> route_seeds{};
 };
 
 // Routing coordinates encode the column and track. H240 drawing uses the
@@ -114,9 +127,11 @@ struct PlacementFeedback {
     std::function<std::optional<Placement>(const std::vector<Placement>&)> try_route_batch{};
     std::function<bool()> cancelled{};
     size_t batch_workers=1;
-    // A publishing router can retain its incumbent while a competing
-    // producer receives one narrower wave. Measured in half-CPP columns.
+    // A verified solution may be refined down to this half-CPP floor.
+    // The route callback owns the remaining deadline after publication.
     std::optional<int> refinement_floor{};
+    // The incumbent has upper-layer wiring that an equal-width peer may avoid.
+    std::function<bool()> compare_wiring{};
     std::vector<placement::RepairCandidate> repair_candidates(const Cell&,const Config&,const Placement&,
             const placement::RouteConflict&,const std::vector<NetRoute>&,std::chrono::steady_clock::time_point) const;
 };
@@ -126,7 +141,9 @@ struct H240Candidate {
     std::vector<NetRoute> routes;
     int jumps=0;
 };
-std::vector<NetRoute> route_h240(const Cell&, Placement&, const Config&, std::vector<H240Candidate>* = nullptr, bool probe_minimum = false);
+namespace n7 { struct RowGeometry; }
+std::vector<NetRoute> route_h240(const Cell&, Placement&, const Config&, std::vector<H240Candidate>* = nullptr,
+                                 bool probe_minimum = false, n7::RowGeometry* verified_geometry = nullptr);
 void validate_n7(const Cell&);
 void write_n7(const std::filesystem::path&, const Cell&, const Placement&, const std::vector<NetRoute>&);
 }

@@ -287,6 +287,24 @@ std::vector<Placement> local_candidates(const Cell& part,const Cell& whole,const
     auto end=now+std::chrono::seconds(60);
     if (feedback) end=std::min(end,now+(feedback->deadline-now)/4);
     const size_t p=std::count_if(part.devices.begin(),part.devices.end(),[](const Fet& f){return f.pmos;});
+    // A fully paired Euler trail attains both the gate-count width bound
+    // and complete N/P gate sharing. For a large sub-block in the one-row
+    // order portfolio this supplies an immediate compact order. Keep the
+    // regular solver for incomplete trails, split gates and direct routing.
+    if (compact_order && config.rows==1 && &part!=&whole && 2*p==part.devices.size() && p>4) {
+        auto paths=euler_candidates(part,whole,std::min(end,now+std::chrono::seconds(1)),block_index,feedback);
+        if (!paths.empty()) {
+            const auto& shape=paths.front();
+            if (shape.width==2*int(p) &&
+                std::equal(shape.n.begin(),shape.n.end(),shape.p.begin(),[](const auto& n,const auto& h) {
+                    return n.x==h.x && n.fet.gate==h.fet.gate;
+                })) {
+                *compact_order=shape;
+                search_log("single-row Euler block=",block_index," fully_paired_sites=",p);
+                return paths;
+            }
+        }
+    }
     if (config.rows>1 && std::max(p,part.devices.size()-p)>4) {
         const auto dfs_end=now+(end-now)/2;
         auto candidates=euler_candidates(part,whole,dfs_end,block_index,feedback);

@@ -121,6 +121,53 @@ struct n7::RowRouteInputs {
     std::vector<CpoEndpoint> endpoints;
 };
 
+// contacts_clear permits one MP per PO column per printed row.
+// Relax holes in each row domain and match intervals by earliest deadline.
+// Even this relaxation failing certifies that the contact mode is impossible.
+// Do not prune partial tiles: a new seam can extend a terminal into another row.
+std::optional<int> routing_detail::gate_landing_failure(const std::vector<Job>& jobs,int rows,
+                                                       std::string& evidence) {
+    using Interval=std::pair<int,int>; // last, first
+    std::map<int,std::vector<Interval>> columns;
+    std::set<std::pair<std::string,int>> considered;
+    for (const auto& job:jobs) {
+        for (const auto& group:job.contacts) {
+            if (group.empty()) continue;
+            int col=group.front().col;
+            if (!(col%2) || !std::all_of(group.begin(),group.end(),[&](Node n){return n.col==col;}))
+                continue;
+            // Use one demand per net and column. Coincident terminals
+            // within a net could share the same printed contact.
+            if (!considered.emplace(job.name,col).second) continue;
+            int first=rows,last=-1;
+            for (auto n:group) {
+                first=std::min(first,n.track/12);
+                last=std::max(last,n.track/12);
+            }
+            if (first>=0 && last<rows) columns[col].emplace_back(last,first);
+        }
+    }
+    for (auto& [col,intervals]:columns) {
+        if (intervals.size()<2) continue;
+        std::sort(intervals.begin(),intervals.end());
+        std::vector<bool> used(rows);
+        for (auto [last,first]:intervals) {
+            int row=first;
+            while (row<=last && used[row]) ++row;
+            if (row>last) {
+                evidence="MP column="+std::to_string(col)+" last_row="+std::to_string(last);
+                return last;
+            }
+            used[row]=true;
+        }
+    }
+    return {};
+}
+
+std::optional<int> n7::gate_landing_failure(const RowRouteInputs& input,std::string& evidence) {
+    return routing_detail::gate_landing_failure(input.jobs,input.rows,evidence);
+}
+
 // Count remaining branches after FEOL sharing, with a scarcity surcharge
 // for each required group. Twelve gives exact weights for 1-4 access sites.
 std::optional<int> n7::compulsory_cut_failure(const RowRouteInputs& prepared,std::string& evidence) {
@@ -141,6 +188,84 @@ int n7::contact_demand(const RowRouteInputs& prepared) {
         for (const auto& group:job.contacts) demand+=12/std::max(1,int(group.size()));
     }
     return demand;
+}
+
+// A tree edge can take either L-shaped path. Price both at half
+// demand, or their common projection at full demand. Branches of a
+// single net share a corridor. This estimate never rejects a layout.
+long long routing_detail::channel_pressure(const std::vector<Job>& jobs) {
+    using Channel=std::tuple<bool,int,int>; // vertical, row, column
+    std::map<Channel,int> load;
+    for (const auto& job:jobs) {
+        std::vector<std::pair<int,int>> centers;
+        for (const auto& group:job.contacts) {
+            long long x=0,y=0;
+            for (auto n:group) {x+=n.col;y+=n.track;}
+            if (group.empty()) throw std::logic_error("empty terminal in prepared routing tree");
+            centers.emplace_back(x/group.size(),y/group.size()/12);
+        }
+        if (job.external) centers.emplace_back(job.virtual_site.col,job.virtual_site.track/12);
+        std::map<Channel,int> usage;
+        auto reserve=[&](Channel key,bool shared) {
+            auto& demand=usage[key];
+            demand=std::max(demand,shared ? 2:1);
+        };
+        for (auto [i,j]:job.spanning_tree) {
+            auto [a,r]=centers.at(i);
+            auto [b,t]=centers.at(j);
+            for (int x=std::min(a,b);x<std::max(a,b);++x)
+                for (int row:{r,t}) reserve({false,row,x},r==t);
+            // M1 axes are one CPP apart on the half-pitch grid.
+            for (int row=std::min(r,t);row<std::max(r,t);++row)
+                for (int x:{a,b}) reserve({true,row,x/2},a/2==b/2);
+        }
+        for (auto& [key,demand]:usage) load[key]+=demand;
+    }
+    long long score=0;
+    for (auto& [key,demand]:load) {
+        const bool vertical=std::get<0>(key);
+        // Four M0 tracks per row and one M1 track per axis, in half units.
+        const int overflow=std::max(0,demand-(vertical ? 2:8));
+        score+=demand*(vertical ? 5:1)+8LL*overflow*overflow;
+    }
+    return score;
+}
+
+// A group can use any of its contacts. A cut is unavoidable only if one
+// whole group lies on each side. Charge the overlap of all such net spans
+// quadratically, using grid coordinates, before committing to any landing.
+long long n7::routing_pressure(const RowRouteInputs& in) {
+    std::map<int,int> vertical,horizontal;
+    long long cost=0;
+    for (const auto& job:in.jobs) {
+        int left=std::numeric_limits<int>::max(),right=-1,bottom=left,top=-1;
+        for (const auto& group:job.contacts) {
+            int x0=std::numeric_limits<int>::max(),x1=-1,y0=x0,y1=-1;
+            if (group.empty()) continue;
+            for (auto pt:group) {
+                x0=std::min(x0,pt.col);x1=std::max(x1,pt.col);
+                y0=std::min(y0,pt.track);y1=std::max(y1,pt.track);
+            }
+            left=std::min(left,x1);right=std::max(right,x0);
+            bottom=std::min(bottom,y1);top=std::max(top,y0);
+        }
+        if (right>left) {
+            ++horizontal[left];--horizontal[right];
+            cost+=3LL*(right-left);
+        }
+        if (top>bottom) {
+            ++vertical[bottom];--vertical[top];
+            cost+=2LL*(top-bottom);
+        }
+    }
+    for (auto* cuts:{&horizontal,&vertical}) {
+        int active=0,last=0;
+        for (auto [pos,delta]:*cuts) {
+            cost+=1LL*active*active*(pos-last)/4;
+            active+=delta;last=pos;
+        }
+    }
+    return cost+channel_pressure(in.jobs);
 }
 
 bool routing_detail::covers_contacts(const NetRoute& route,const Job& job) {
@@ -186,13 +311,57 @@ bool routing_detail::connected_on_placement(const NetRoute& route,const Job& job
             auto it=nodes.find({n.col,n.track,0});
             if (it==nodes.end()) continue;
             if (!first) first=it->second;
-            else parent[root(it->second)]=root(*first);
+            else if (!job.metal_gate_tree || !(n.col%2)) parent[root(it->second)]=root(*first);
         }
         if (!first) return false;
     }
     if (job.external && !nodes.count({route.pin.col,route.pin.y/18,route.pin.z})) return false;
     for (size_t i=1;i<parent.size();++i) if (root(i)!=root(0)) return false;
     return true;
+}
+
+// A row edit can move several connected islands by different amounts.
+// The first landing fixes each possible whole-CPP translation of a tree.
+// Recheck every other landing and every implicit PO/MD connection before
+// offering the result to destination-grid replay.
+bool routing_detail::translate_tree(NetRoute& route,const Job& job,int last) {
+    if (!route.connected || route.terminals.empty() || route.name!=job.name ||
+        (route.pin.z>=0)!=job.external || covers_contacts(route,job)) return false;
+    const auto anchor=route.terminals.front();
+    std::set<std::pair<int,int>> offsets;
+    for (const auto& group:job.contacts) for (auto n:group) {
+        const int dx=n.col-anchor.col;
+        if (dx && !(dx%2) && n.track*18==anchor.y) offsets.emplace(std::abs(dx),dx);
+    }
+    for (const auto& offset:offsets) {
+        bool valid=true;
+        auto move=[&](Point& pt) {
+            pt.col+=offset.second;
+            pt.x=pt.col*(n7::pitch/4);
+            if (pt.col<0 || pt.col>last) valid=false;
+        };
+        auto copy=route;
+        for (auto& t:copy.terminals) move(t);
+        if (!valid || !covers_contacts(copy,job)) continue;
+        if (copy.pin.z>=0) move(copy.pin);
+        for (auto& [a,b]:copy.edges) {move(a);move(b);}
+        for (auto& path:copy.paths) for (auto& t:path) move(t);
+        if (!valid || !connected_on_placement(copy,job)) continue;
+        route=std::move(copy);
+        return true;
+    }
+    return false;
+}
+
+size_t n7::relocate_trees(const RowRouteInputs& prepared,std::vector<NetRoute>& routes) {
+    const int last=2*(prepared.width/pitch-2);
+    size_t moved=0;
+    for (auto& route:routes) {
+        auto it=std::find_if(prepared.jobs.begin(),prepared.jobs.end(),
+                             [&](const Job& job){return route.name==job.name;});
+        if (it!=prepared.jobs.end() && translate_tree(route,*it,last)) ++moved;
+    }
+    return moved;
 }
 
 std::pair<int,int> n7::repair_demand(const RowRouteInputs& prepared,const std::vector<NetRoute>& prior) {
@@ -222,6 +391,28 @@ static bool mandatory_double_mp(const n7::CpoEndpoint& end,const std::vector<Job
         })) forced[side]=true;
     }
     return forced[0] && forced[1];
+}
+
+// Keep the printed PO intact. For a long signal gate require separate metal
+// landings, each chosen by the normal router from one band of active rows.
+// PODE-only extensions do not count as loads. A group containing alternative
+// MD or strap contacts is not a single, independently tappable gate.
+static bool gate_tap_groups(std::vector<Access>& groups,Access sites,
+                            const std::set<int>& rows,int limit) {
+    if (int(rows.size())<=limit || rows.count(-1) ||
+        !std::all_of(sites.begin(),sites.end(),[&](Node n){return n.col==sites.front().col;})) {
+        groups.push_back(std::move(sites));
+        return true;
+    }
+    auto row=rows.begin();
+    while (row!=rows.end()) {
+        Access band;
+        for (int i=0;i<limit && row!=rows.end();++i,++row)
+            for (auto site:sites) if (site.track/12==*row) band.push_back(site);
+        if (band.empty()) return false;
+        groups.push_back(std::move(band));
+    }
+    return true;
 }
 
 std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell,const Placement& p,const Config& cfg,bool& cpo_rejected) {
@@ -268,12 +459,22 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
     if (!signal_bridges_ok(devices,p,cfg.rows)) return {};
     if (!md_bridges_ok(devices,p,windows)) return {};
     for (const auto& seam:windows.md) inputs->md_bridges+=seam.size();
+    std::set<std::string> tapped;
     for (auto& [name,groups]:all) {
         using Domain=std::tuple<int,int,int>;
         std::map<Domain,size_t> first;
         std::vector<size_t> parents(groups.size());
         std::iota(parents.begin(),parents.end(),0);
         auto root=[&](size_t i){while (parents[i]!=i) i=parents[i];return i;};
+        // Capture original device rows before PO access is expanded across seams.
+        std::vector<int> source_rows;
+        if (cfg.gate_tap_rows && !n7::rail(name.substr(0,name.find('@')))) {
+            for (const auto& group:groups) {
+                const int col=group.front().col;
+                bool gate=col%2 && std::all_of(group.begin(),group.end(),[&](Node n){return n.col==col;});
+                source_rows.push_back(gate ? group.front().track/12 : -1);
+            }
+        }
         for (size_t i=0;i<groups.size();++i) {
             std::set<Domain> domains;
             for (auto n:groups[i]) if (n.col%2) {
@@ -314,20 +515,25 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
             groups[i]=std::move(expanded);
         }
         std::map<size_t,Access> merged;
+        std::map<size_t,std::set<int>> active_rows;
         for (size_t i=0;i<groups.size();++i) {
             auto& g=merged[root(i)];g.insert(g.end(),groups[i].begin(),groups[i].end());
+            if (!source_rows.empty()) active_rows[root(i)].insert(source_rows[i]);
         }
         groups.clear();
-        for (auto& [_,sites]:merged) {
+        for (auto& [id,sites]:merged) {
             std::sort(sites.begin(),sites.end());
             sites.erase(std::unique(sites.begin(),sites.end()),sites.end());
             if (sites.empty()) return {};
-            groups.push_back(std::move(sites));
+            if (source_rows.empty()) groups.push_back(std::move(sites));
+            else if (!gate_tap_groups(groups,std::move(sites),active_rows.at(id),cfg.gate_tap_rows)) return {};
         }
+        if (groups.size()>merged.size()) tapped.insert(name);
     }
     auto& jobs=inputs->jobs;
     for (auto& [name,groups]:all) if (groups.size()>1 || pins.count(name)) {
         jobs.push_back({name,std::move(groups),bool(pins.count(name)),{}});
+        jobs.back().metal_gate_tree=tapped.count(name)!=0;
         make_spanning_tree(jobs.back());
     }
     for (const auto& name:pins)
@@ -340,31 +546,30 @@ std::shared_ptr<const n7::RowRouteInputs> n7::prepare_row_route(const Cell& cell
     }
     return inputs;
 }
-std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared,WindowBudget* window,RouteEffort effort,const std::atomic<bool>* cancel,placement::RouteConflict* conflict,const std::vector<NetRoute>* prior) {
-    auto cancelled=[&]{return cancel && cancel->load(std::memory_order_relaxed);};
-    if (cancelled()) {
-        if (fallback) *fallback={SatStatus::Timeout,"cancelled",{},{}};
-        return {};
+// Revalidate after shortening, repair or SAT, which can replace a whole tree.
+bool n7::gate_taps_connected(const Cell& cell,const Placement& p,const Config& cfg,
+                             const std::vector<NetRoute>& routes) {
+    bool rejected=false;
+    auto inputs=prepare_row_route(cell,p,cfg,rejected);
+    if (!inputs) return false;
+    for (const auto& job:inputs->jobs) if (job.metal_gate_tree) {
+        auto net=std::find_if(routes.begin(),routes.end(),[&](const auto& r){return r.name==job.name;});
+        if (net==routes.end() || !connected_on_placement(*net,job)) return false;
     }
-    if (!fallback && !cfg.negotiated_routing)
-        deadline=std::min(deadline,std::chrono::steady_clock::now()+route_budget(effort).wall);
-    if (window) window->rows.clear();
-    if (!prepared) {
-        bool rejected=false;
-        prepared=prepare_row_route(cell,p,cfg,rejected);
-        if (cpo_rejected) *cpo_rejected=rejected;
-        if (!prepared) {
-            if (rejected && fallback) {fallback->status=SatStatus::Unsat;fallback->detail="mandatory double MP";}
-            return {};
-        }
-    }
-    const auto& devices=prepared->devices;
-    const auto& jobs=row_jobs(*prepared);
+    return true;
+}
+
+const n7::RowGeometry& routing_detail::row_devices(const n7::RowRouteInputs& prepared) {
+    return prepared.devices;
+}
+
+Tracks routing_detail::row_grid(const Placement& p,const Config& cfg,const n7::RowRouteInputs& prepared) {
+    const auto& devices=prepared.devices;
+    const auto& jobs=row_jobs(prepared);
     Tracks grid(n7::last_column(p),cfg.rows,cfg.max_metal_layer);
     grid.static_m0_protection=cfg.static_m0_protection;
     grid.variable_via0=!cfg.negotiated_routing;
-    grid.deadline=deadline;
-    grid.cancel=cancel;
+    grid.capture_donors=cfg.snapshots!=nullptr;
     grid.devices_layout=&p;
     // Keep the actual 40 nm M2 end enclosure, including snapped VIA2 axes.
     for (int z:{4,6}) {
@@ -396,7 +601,7 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
             n7::track_conflict(contact,fixed)) Tracks::mark(grid.blocked,grid.index({n.col,n.track,0}));
     }
     auto pairs=std::make_shared<std::set<std::pair<int,int>>>();
-    for (const auto& e:prepared->endpoints) {
+    for (const auto& e:prepared.endpoints) {
         std::array<std::set<int>,2> choices;
         for (const auto& job:jobs) for (const auto& group:job.contacts) for (Node n:group) {
             if (n7::x(n.col)!=e.axis || !(n.col%2)) continue;
@@ -409,6 +614,31 @@ std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const 
         for (int a:choices[0]) for (int b:choices[1]) pairs->emplace(std::minmax(a,b));
     }
     if (!pairs->empty()) grid.cpo_pairs=pairs;
+    return grid;
+}
+
+std::vector<NetRoute> n7::route_whole(const Cell& cell,const Placement& p,const Config& cfg,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback,bool* exhausted,bool* cpo_rejected,std::shared_ptr<const RowRouteInputs> prepared,WindowBudget* window,RouteEffort effort,const std::atomic<bool>* cancel,placement::RouteConflict* conflict,const std::vector<NetRoute>* prior) {
+    auto cancelled=[&]{return cancel && cancel->load(std::memory_order_relaxed);};
+    if (cancelled()) {
+        if (fallback) *fallback={SatStatus::Timeout,"cancelled",{},{}};
+        return {};
+    }
+    if (!fallback && !cfg.negotiated_routing)
+        deadline=std::min(deadline,std::chrono::steady_clock::now()+route_budget(effort).wall);
+    if (window) window->rows.clear();
+    if (!prepared) {
+        bool rejected=false;
+        prepared=prepare_row_route(cell,p,cfg,rejected);
+        if (cpo_rejected) *cpo_rejected=rejected;
+        if (!prepared) {
+            if (rejected && fallback) {fallback->status=SatStatus::Unsat;fallback->detail="mandatory double MP";}
+            return {};
+        }
+    }
+    const auto& jobs=row_jobs(*prepared);
+    auto grid=row_grid(p,cfg,*prepared);
+    grid.deadline=deadline;
+    grid.cancel=cancel;
     BranchFailures failures;
     if (std::getenv("STDGEN_TRACE_BRANCH_FAILURES")) grid.failures=&failures;
     if (grid.failures) for (const auto& job:jobs) {

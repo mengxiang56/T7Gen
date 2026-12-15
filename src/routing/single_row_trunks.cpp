@@ -12,11 +12,20 @@ struct Segment {
 };
 struct Tree {
     std::vector<int> columns;
-    std::vector<n7::Rectangle> vias;
+    std::vector<std::pair<int,int>> vias;
     int lane=-1;
     n7::Rectangle bar{};
     std::vector<n7::Rectangle> jumps;
 };
+// draw_tree always emits the V0-to-M1 edge at each selected site. The
+// resulting narrow stem supplies the coverage assumed by the native cut
+// solver. Reject a pair only when no allowed biases can fit. plan_cuts
+// subsequently chooses one consistent assignment for the entire layout.
+bool via_pair_fits(int c,int t,int d,int u,n7::NetRelation relation) {
+    for (int a:n7::via0_shifts) for (int b:n7::via0_shifts)
+        if (n7::native_via_pair_ok(c,t,a,d,u,b,relation)) return true;
+    return false;
+}
 Point point(int c,int t,int z) {return {28*c,18*t,z,c};}
 NetRoute draw_tree(const Job& job,const std::vector<Segment>& segments,const Tree& tree) {
     NetRoute n{job.name,{},{},{0,0,-1},true};
@@ -104,12 +113,9 @@ bool single_row_trunks(const Placement& p,const std::vector<Job>& fixed,
                 Tree tree;tree.columns=columns;
                 for (size_t k=0;k<columns.size();++k) {
                     int c=columns[k],t=segs[k].track;
-                    auto via=n7::footprint(c,t,2,w,n7::height);
-                    for (auto prior:tree.vias) {
-                        if (prior.left==via.left) continue; // final check includes actual M1 and VIA0 bias
-                        if (n7::track_conflict(prior,via,n7::NetRelation::Same)) return;
-                    }
-                    tree.vias.push_back(via);
+                    for (auto [d,u]:tree.vias)
+                        if (!via_pair_fits(c,t,d,u,n7::NetRelation::Same)) return;
+                    tree.vias.emplace_back(c,t);
                 }
                 if (a==b) {bucket.push_back(std::move(tree));return;}
                 for (int t:{2,4,6,8}) {
@@ -161,8 +167,8 @@ bool single_row_trunks(const Placement& p,const std::vector<Job>& fixed,
                     auto lo=[](const Segment& seg,int col){return col<0 ? seg.left:std::min(seg.left,col);};
                     if (std::max(lo(s,c)-std::max(t.right,d),lo(t,d)-std::max(s.right,c))<2) legal=false;
                 }
-                for (auto a:tree.vias) for (auto b:prior.vias)
-                    if (n7::track_conflict(a,b,n7::NetRelation::Different)) legal=false;
+                for (auto [a,t]:tree.vias) for (auto [b,u]:prior.vias)
+                    if (!via_pair_fits(a,t,b,u,n7::NetRelation::Different)) legal=false;
                 if (tree.lane>=0 && prior.lane>=0) {
                     if (n7::track_conflict(tree.bar,prior.bar)) legal=false;
                     for (auto a:tree.jumps) for (auto b:prior.jumps)

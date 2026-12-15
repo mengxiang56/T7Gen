@@ -41,7 +41,11 @@ struct Job {
     bool external;
     std::vector<std::pair<std::size_t,std::size_t>> spanning_tree;
     Node virtual_site{0,0,7};
+    bool metal_gate_tree=false; // gate alternatives are landings, not implicit PO wires
 };
+
+// Coarse M0 row and M1 boundary demand for prepared spanning trees.
+long long channel_pressure(const std::vector<Job>& jobs);
 
 using Row = std::map<int,std::string>;
 
@@ -129,6 +133,9 @@ public:
     const NegotiationCosts* negotiation=nullptr;
     bool static_m0_protection=true;
     bool variable_via0=false;
+    bool capture_donors=false;
+    bool prefer_lower=false;
+    int via_cost=0,upper_cost=0;
     BranchFailures* failures=nullptr;
     RouteDiagnostics* diagnostics=nullptr;
     bool m2_jumps = false;
@@ -216,6 +223,7 @@ struct Congestion {
 
 Row row_columns(const std::vector<Placed>& devices);
 void make_spanning_tree(Job& job);
+bool translate_tree(NetRoute&,const Job&,int last_column);
 bool covers_contacts(const NetRoute&,const Job&);
 bool connected_on_placement(const NetRoute&,const Job&);
 std::vector<Job> build_jobs(const Cell& cell, const Placement& p, bool build_tree=true);
@@ -231,12 +239,14 @@ void add_corridor_prices(const Tracks::Bits& keepout,std::vector<int>& prices);
 int level(Node n);
 int distance(Node a,Node b);
 std::map<Node,size_t> compulsory_anchors(const std::vector<Job>&);
+std::optional<int> gate_landing_failure(const std::vector<Job>&,int rows,std::string& evidence);
 std::optional<int> compulsory_cut_conflict(const std::vector<Job>&,int rows,int width,std::vector<n7::CutSite>&);
 void record_cut_node(CutRows& rows,Node n,int owner);
 void record_cut_route(CutRows& rows,const NetRoute& net,int owner);
 CutWitness row_witness(const n7::CutRow& row,int r,int width);
 std::optional<std::pair<int,Node>> cut_victim(const CutWitness& witness,size_t failed,
         const std::vector<size_t>& genes,const std::set<size_t>& repaired,const std::vector<Job>& jobs);
+std::optional<NetRoute> join_subtrees(const Tracks&,const Job&,const std::vector<const NetRoute*>&);
 std::optional<NetRoute> route_job(const Tracks& tracks,const Job& job,
                                   const std::vector<std::size_t>& link_order,BranchCutCheck* check=nullptr);
 std::optional<PairSolution> joint_cut_routes(const Tracks& background,const CutRows& fixed,
@@ -244,7 +254,9 @@ std::optional<PairSolution> joint_cut_routes(const Tracks& background,const CutR
         const std::array<const Tracks::Bits*,2>& keepouts,Node hotspot,
         CutHistory& history,unsigned& intercepts,unsigned& trials,std::mt19937_64& seeds);
 void verify_negotiated_routes(const Tracks& grid,const std::vector<NetRoute>& result);
-std::vector<NetRoute> pathfinder(Tracks grid,const std::vector<Job>& jobs,unsigned seed);
+enum class NegotiationMode { Standalone, Donor };
+std::vector<NetRoute> pathfinder(Tracks grid,const std::vector<Job>& jobs,unsigned seed,
+                                 NegotiationMode mode=NegotiationMode::Standalone);
 
 std::vector<NetRoute> run_population(Tracks grid, std::vector<Job> jobs, unsigned long seed,
                                      bool probe, bool* exhausted=nullptr, n7::RouteEffort effort=n7::RouteEffort::Screen,
@@ -258,5 +270,7 @@ n7::SatRoute repair_window(Tracks grid,const std::vector<Job>& jobs,const Placem
         const std::vector<NetRoute>& population,const RouteDiagnostics& diagnostics,
         std::chrono::steady_clock::time_point deadline);
 const std::vector<Job>& row_jobs(const n7::RowRouteInputs& prepared);
+const n7::RowGeometry& row_devices(const n7::RowRouteInputs& prepared);
+Tracks row_grid(const Placement&,const Config&,const n7::RowRouteInputs&);
 
 } // namespace stdgen::routing_detail

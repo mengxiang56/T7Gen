@@ -1,4 +1,6 @@
 #include "routing/single_row_search.hpp"
+#include "tech/tsmc7/diffusion_seams.hpp"
+#include "search_log.hpp"
 #include "routing/single_row_contacts.hpp"
 #include "tech/tsmc7/channel.hpp"
 #include "tech/tsmc7/islands.hpp"
@@ -119,32 +121,104 @@ bool color_contacts(Placement& p,const Config& cfg,const std::vector<NetRoute>& 
 }
 }
 
-std::optional<n7::RowGeometry> route_single_row_blocks(const Cell& cell,const Config& cfg,
-                           const std::vector<Placement>& orders,Placement& packed,std::vector<NetRoute>& result) {
+// A narrow channel lane starts half a pitch away from the LEF axes.
+// Reprint V1, M1 enclosures, M2 and labels together. A common translation
+// cannot merge two independent lanes onto one axis.
+static std::optional<n7::RowGeometry> aligned_geometry(const Cell& cell,Placement& p,
+        const std::vector<NetRoute>& nets,Clock::time_point until) {
+    if (!p.narrow_m2_tracks || p.isolated_m2_y) return n7::single_row_geometry(cell,p,nets);
+    const n7::TopMetal top(nets,n7::width(p));
+    if (top.tracks.empty()) return n7::single_row_geometry(cell,p,nets);
+    if (top.tracks.size()>1) return {};
+    const int t=*top.tracks.begin();
+    for (int track:{t,t+2,t-2,t+4,t-4,t+6,t-6}) {
+        if (Clock::now()>=until) break;
+        if (track<2 || track>8) continue;
+        p.isolated_m2_y=n7::y(track);
+        if (auto g=n7::single_row_geometry(cell,p,nets)) return g;
+    }
+    p.isolated_m2_y=0;
+    return {};
+}
+
+static std::optional<n7::RowGeometry> route_orders(const Cell& cell,const Config& cfg,
+                           const std::vector<Placement>& orders,Placement& packed,std::vector<NetRoute>& result,
+                           bool require_aligned=false) {
     const auto start=Clock::now();
     const auto end=cfg.deadline==Clock::time_point::max() ? cfg.deadline : start+(cfg.deadline-start)*3/4;
     std::optional<n7::RowGeometry> geometry;
-    auto accept=[&](const Placement& p,const std::vector<NetRoute>& nets) {
-        auto g=n7::single_row_geometry(cell,p,nets);
+    auto accept=[&](Placement p,const std::vector<NetRoute>& nets) {
+        auto g=require_aligned ? aligned_geometry(cell,p,nets,cfg.deadline) : n7::single_row_geometry(cell,p,nets);
         if (!g) return false;
-        packed=p;result=nets;geometry=std::move(g);
+        packed=std::move(p);result=nets;geometry=std::move(g);
         return true;
     };
     // Try the DP width with alternate diffusion trails before spending
     // routing work on wider orders. Keep this initial channel probe bounded.
     const int target=n7::width(packed);
     const auto compact_end=std::min(end,start+std::chrono::seconds(10));
+    // On aligned continuous trails try unbridged M0/M1 first. Omitting
+    // M2 trunks shrinks the initial channel model substantially. The normal
+    // bridged and M2 searches below still run if this probe does not close.
+    if (packed.from_row_trails && target<=48*n7::pitch) {
+        for (size_t i=0;i<std::min<size_t>(orders.size(),3);++i) {
+            auto p=orders[i];
+            if (n7::width(p)!=target || p.width!=2*int(p.n.size()) || p.n.size()!=p.p.size()) continue;
+            p.flexible_contacts=p.plan_contacts=p.gate_strap_access=true;
+            auto jobs=n7::channel_contacts(cell,p);
+            std::stable_sort(jobs.begin(),jobs.end(),[](const auto& a,const auto& b) {
+                return a.contacts.size()>b.contacts.size();
+            });
+            const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(compact_end-Clock::now()).count();
+            if (ms<=0) break;
+            std::vector<int> conflicts;
+            n7::route_channel(p,jobs,std::min<int64_t>(1500,ms),&conflicts,0,nullptr,accept,cfg.library_neighbors,
+                              n7::ChannelVias::Sparse);
+            if (geometry) return geometry;
+        }
+    }
+    // Large aligned blocks separated by PODE breaks often offer many
+    // optional MD bridges. Sample different orders without bridges before
+    // enumerating all bridges on one order. Charge the probes to the same
+    // compact slice and keep time for the ordinary contact alternatives.
+    std::set<std::pair<Row,Row>> unbridged;
+    if (!geometry && target<=48*n7::pitch && packed.n.size()>4 &&
+        packed.n.size()==packed.p.size() && packed.width>2*int(packed.n.size()) &&
+        std::equal(packed.n.begin(),packed.n.end(),packed.p.begin(),[](const auto& n,const auto& h) {
+            return n.x==h.x && n.fet.gate==h.fet.gate;
+        })) {
+        const auto until=start+(compact_end-start)*4/5;
+        for (const auto& order:orders) {
+            if (Clock::now()>=until || geometry || unbridged.size()>=12) break;
+            if (n7::width(order)!=target || order.md_bridge>=0 ||
+                order.gap_strap[0]>=0 || order.gap_strap[1]>=0 ||
+                n7::long_od_gaps(order) || !n7::supply_gates_connected(order) ||
+                !unbridged.emplace(row_columns(order.n),row_columns(order.p)).second) continue;
+            auto p=order;
+            p.flexible_contacts=p.plan_contacts=p.gate_strap_access=true;
+            auto jobs=n7::channel_contacts(cell,p);
+            const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(until-Clock::now()).count();
+            if (ms<=0) break;
+            n7::route_channel(p,jobs,std::min<int64_t>(850,ms),nullptr,1,nullptr,accept,cfg.library_neighbors,
+                              n7::ChannelVias::Sparse);
+        }
+    }
     std::set<std::pair<Row,Row>> seen;
     for (const auto& base:orders) {
         if (Clock::now()>=compact_end || geometry || target>48*n7::pitch) break;
-        if (n7::width(base)!=target || !seen.emplace(row_columns(base.n),row_columns(base.p)).second) continue;
+        if (n7::width(base)!=target) continue;
+        auto [key,added]=seen.emplace(row_columns(base.n),row_columns(base.p));
+        if (!added) continue;
         if (n7::long_od_gaps(base) || !n7::supply_gates_connected(base)) continue;
+        const bool tried=unbridged.count(*key);
         for (auto p:contact_variants(base)) {
             if (Clock::now()>=compact_end) break;
+            if (tried && p.md_bridge<0 && p.gap_strap[0]<0 && p.gap_strap[1]<0) continue;
             auto jobs=n7::channel_contacts(cell,p);
             const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(compact_end-Clock::now()).count();
             if (ms<=0) break;
-            n7::route_channel(p,jobs,std::min<int64_t>(350,ms),nullptr,1,nullptr,accept,cfg.library_neighbors);
+            n7::route_channel(p,jobs,std::min<int64_t>(350,ms),nullptr,1,nullptr,accept,cfg.library_neighbors,
+                              n7::ChannelVias::Sparse);
             if (geometry) break;
         }
     }
@@ -167,7 +241,71 @@ std::optional<n7::RowGeometry> route_single_row_blocks(const Cell& cell,const Co
         },64);
         return accepted;
     });
-    if (geometry) std::cout<<"H240 verified single row: "<<n7::width(packed)/n7::pitch<<" CPP"<<std::endl;
+    return geometry;
+}
+
+std::optional<n7::RowGeometry> route_single_row_blocks(const Cell& cell,const Config& cfg,
+                           const std::vector<Placement>& orders,Placement& packed,std::vector<NetRoute>& result) {
+    auto geometry=route_orders(cell,cfg,orders,packed,result);
+    if (!geometry) return {};
+    // The incumbent has already demonstrated a routable order. Try its legal
+    // contractions with fresh access plans before returning the original wires.
+    const auto end=std::min(cfg.deadline,Clock::now()+std::chrono::seconds(90));
+    while (!cfg.fixed_width_nm && Clock::now()<end) {
+        auto options=n7::compact_diffusion_seams(packed,1,false);
+        std::stable_sort(options.begin(),options.end(),[](const auto& a,const auto& b){return a.width<b.width;});
+        bool improved=false;
+        for (const auto& option:options) {
+            if (Clock::now()>=end) break;
+            Config probe=cfg;
+            probe.deadline=std::min(end,Clock::now()+std::chrono::seconds(30));
+            Placement candidate=option;
+            std::vector<NetRoute> routes;
+            // Preserve the wider solution until a contraction also has a
+            // usable track phase when the caller requested an abstract.
+            auto next=route_orders(cell,probe,{option},candidate,routes,!cfg.h240_lef_kit.empty());
+            search_log("single-row contraction parent_cpp=",option.compaction.parent_cpp,
+                       " first_shifted_column=",option.compaction.cut," width_cpp=",n7::width(option)/n7::pitch,
+                       " verified=",bool(next));
+            if (next) {
+                packed=std::move(candidate);result=std::move(routes);geometry=std::move(next);
+                improved=true;break;
+            }
+        }
+        if (!improved) break;
+    }
+    // Narrow channel lanes start half a pitch away from the LEF axes.
+    // Align only a verified incumbent. Trying four axes on every rejected
+    // SAT model can starve the placement search. Keep the original GDS
+    // candidate if no compatible abstract can be found within the budget.
+    if (packed.narrow_m2_tracks && !packed.isolated_m2_y) {
+        const auto until=std::min(cfg.deadline,Clock::now()+std::chrono::seconds(6));
+        auto align=[&](Placement p,const std::vector<NetRoute>& nets) {
+            auto next=aligned_geometry(cell,p,nets,until);
+            if (!next) return false;
+            packed=std::move(p);
+            result=nets;
+            geometry=std::move(next);
+            return true;
+        };
+        if (!n7::TopMetal(result,n7::width(packed)).tracks.empty() && !align(packed,result)) {
+            // Reconsider the landing choices at the same width. First
+            // eliminate the jumper, then allow a different isolated lane.
+            bool aligned=false;
+            for (int jumpers:{0,1}) {
+                for (auto p:contact_variants(packed)) {
+                    const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(until-Clock::now()).count();
+                    if (ms<=0 || aligned) break;
+                    auto jobs=n7::channel_contacts(cell,p);
+                    auto routes=n7::route_channel(p,jobs,std::min<int64_t>(750,ms),nullptr,jumpers,nullptr,align,cfg.library_neighbors);
+                    if (!routes.empty()) aligned=true;
+                }
+                if (aligned) break;
+            }
+            if (!aligned) search_log("single-row M2 alignment unresolved; check LEF export");
+        }
+    }
+    std::cout<<"H240 verified single row: "<<n7::width(packed)/n7::pitch<<" CPP"<<std::endl;
     return geometry;
 }
 }

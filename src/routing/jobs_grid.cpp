@@ -257,8 +257,18 @@ const std::vector<size_t>& Tracks::halo(Node n,n7::NetRelation relation) const {
     auto& slot=cache.at(index(n));
     std::call_once(slot.ready,[&] {
         std::vector<size_t> sites;
-        // M0 pads only cover the adjacent half-CPP columns on this track.
-        const int dc=n.z==1 ? 1:20, dt=n.z==1 ? 0:36;
+        // Conservative center separations in half nm, before snapping.
+        // Include both pad extents and inward slides at opposite cell edges.
+        // PO-domain conflicts outside these spacing bounds are added below.
+        int dc=20,dt=36;
+        switch (n.z) {
+        case 0: dc=2; dt=3; break;   // 32 + 74
+        case 1: dc=1; dt=0; break;   // M0, adjacent columns on this track
+        case 2: dc=3; dt=4; break;   // 40 + 100 + two VIA0 offsets of 5
+        case 3: dc=2; dt=14; break;  // M1, 74 + 40 by 200 + 240 + 2*60
+        case 4: dc=4; dt=6; break;   // VIA1, 40 + 188
+        case 5: dc=13; dt=20; break; // M2, 368 + 232 + 2*70 by 40 + 758
+        }
         for (int c=std::max(0,n.col-dc);c<=std::min(last,n.col+dc);++c)
             for (int t=std::max(0,n.track-dt);t<=std::min(top,n.track+dt);++t)
                 if (geometry_conflict(n,{c,t,n.z},relation)) sites.push_back(index({c,t,n.z}));
@@ -267,7 +277,9 @@ const std::vector<size_t>& Tracks::halo(Node n,n7::NetRelation relation) const {
             int id=index(n);
             for (auto [a,b]:*cpo_pairs) {
                 int other=a==id ? b : b==id ? a : -1;
-                if (other>=0 && std::abs(other/levels/(last+1)-n.track)>dt)
+                if (other<0) continue;
+                const int xy=other/levels;
+                if (std::abs(xy/(last+1)-n.track)>dt || std::abs(xy%(last+1)-n.col)>dc)
                     sites.push_back(other);
             }
         }

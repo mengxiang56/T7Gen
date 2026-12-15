@@ -1,7 +1,13 @@
 #include "placement/route_feedback.hpp"
 #include "search_log.hpp"
 #include "routing/detail.hpp"
+#include "routing/escape.hpp"
+#include "routing/fitness.hpp"
+#include "routing/forest_exchange.hpp"
+#include "tech/tsmc7/wiring_cost.hpp"
+#include "routing/release.hpp"
 #include "tech/tsmc7/access.hpp"
+#include "tech/tsmc7/physical_tracks.hpp"
 #include <algorithm>
 #include <cmath>
 #include <atomic>
@@ -17,151 +23,6 @@
 #include <stdexcept>
 
 namespace stdgen::routing_detail {
-
-NegotiatedRoute::NegotiatedRoute(NetRoute path,const Tracks& grid):route(std::move(path)) {
-    std::set<Node> vertices;
-    for (const auto& [a,b]:route->edges)
-        for (Point p:{a,b}) vertices.insert({p.col,p.y/18,p.z});
-    used.assign(vertices.begin(),vertices.end());
-    for (Node n:used) {
-        keepout.push_back(grid.index(n));
-        const auto& halo=grid.halo(n,n7::NetRelation::Different);
-        keepout.insert(keepout.end(),halo.begin(),halo.end());
-    }
-    std::sort(keepout.begin(),keepout.end());
-    keepout.erase(std::unique(keepout.begin(),keepout.end()),keepout.end());
-}
-
-void NegotiatedRoute::account(NegotiationCosts& costs,int change) const {
-    for (size_t i:keepout) costs.demand[i]+=change;
-}
-
-Congestion::Congestion(const Tracks& grid,const NegotiationCosts& costs,const std::vector<NegotiatedRoute>& routes)
-    :neighbors(routes.size()) {
-    for (size_t i=0;i<routes.size();++i) {
-        for (Node n:routes[i].used) {
-            auto k=grid.index(n);
-            if (costs.demand[k]<2) continue;
-            sites.insert(n);
-            for (size_t j=0;j<routes.size();++j) {
-                const auto& halo=routes[j].keepout;
-                if (i!=j && std::binary_search(halo.begin(),halo.end(),k)) {
-                    neighbors[i].insert(j);
-                    neighbors[j].insert(i);
-                }
-            }
-        }
-    }
-    for (size_t i=0;i<routes.size();++i) {
-        missing+=!routes[i].route;
-        if (!routes[i].route || !neighbors[i].empty()) active.push_back(i);
-        pairs+=neighbors[i].size();
-    }
-    pairs/=2;
-}
-
-// Retain a conflict-free partial result for callers comparing the number
-// of unrouted nets. Missing and temporarily colliding routes are distinct.
-std::vector<size_t> Congestion::compatible(const std::vector<NegotiatedRoute>& routes) const {
-    auto edges=neighbors;
-    std::vector<bool> drop(routes.size());
-    for (;;) {
-        auto it=std::max_element(edges.begin(),edges.end(),[](const auto& a,const auto& b){return a.size()<b.size();});
-        if (it==edges.end() || it->empty()) break;
-        size_t i=it-edges.begin();
-        drop[i]=true;
-        for (auto j:*it) edges[j].erase(i);
-        it->clear();
-    }
-    std::vector<size_t> kept;
-    for (size_t i=0;i<routes.size();++i) if (routes[i].route && !drop[i]) kept.push_back(i);
-    return kept;
-}
-
-// Independently check actual vertices rather than trusting incremental demand
-// counts. The writer's contact, access, rail and merged-metal gates follow.
-void verify_negotiated_routes(const Tracks& grid,const std::vector<NetRoute>& result) {
-    std::vector<Node> prior;
-    for (const auto& route:result) if (route.connected) {
-        std::set<Node> used;
-        for (const auto& [a,b]:route.edges)
-            for (Point p:{a,b}) used.insert({p.col,p.y/18,p.z});
-        std::vector<Node> cuts;
-        for (Node n:used) {
-            if (Tracks::has(grid.blocked,grid.index(n)) || Tracks::has(grid.occupied,grid.index(n)))
-                throw std::logic_error("negotiated route intersects a fixed obstacle");
-            for (Node other:prior) if (n.z==other.z && grid.geometry_conflict(n,other,n7::NetRelation::Different))
-                throw std::logic_error("foreign geometry conflict after negotiation");
-            if (n.z>0 && n.z%2==0) {
-                for (Node cut:cuts) if (n.z==cut.z && grid.geometry_conflict(n,cut,n7::NetRelation::Same))
-                    throw std::logic_error("same-net cut conflict after negotiation");
-                cuts.push_back(n);
-            }
-        }
-        prior.insert(prior.end(),used.begin(),used.end());
-    }
-}
-
-std::vector<NetRoute> pathfinder(Tracks grid,const std::vector<Job>& jobs,unsigned seed) {
-    constexpr unsigned max_rounds=64;
-    const bool trace=std::getenv("STDGEN_TRACE_PATHFINDER")!=nullptr;
-    const size_t count=jobs.size();
-    NegotiationCosts costs(grid.node_count());
-    grid.negotiation=&costs;
-    std::vector<NegotiatedRoute> routes(count);
-    std::vector<NetRoute> best;
-    for (const auto& job:jobs) {
-        best.push_back({job.name,{},{},{0,0,-1},false});
-        for (const auto& group:job.contacts) for (Node n:group)
-            Tracks::mark(grid.devices,grid.index({n.col,n.track,0}));
-    }
-    std::mt19937 rng(seed);
-    std::vector<size_t> active(count);
-    std::iota(active.begin(),active.end(),0);
-    size_t best_kept=0;
-    for (unsigned round=1;round<=max_rounds && !active.empty() && !grid.expired();++round) {
-        costs.present=round==1 ? 0 : 2*(round-1);
-        std::shuffle(active.begin(),active.end(),rng);
-        size_t rerouted=0;
-        for (size_t i:active) {
-            if (grid.expired()) break;
-            auto& slot=routes[i];
-            slot.account(costs,-1);
-            std::vector<size_t> links(jobs[i].spanning_tree.size());
-            std::iota(links.begin(),links.end(),0);
-            std::shuffle(links.begin(),links.end(),rng);
-            auto next=route_job(grid,jobs[i],links);
-            // If a branch search fails, keep its previous tentative route.
-            if (next) slot=NegotiatedRoute(std::move(*next),grid);
-            slot.account(costs,1);
-            ++rerouted;
-        }
-        Congestion congestion(grid,costs,routes);
-        auto kept=congestion.compatible(routes);
-        if (kept.size()>best_kept) {
-            for (size_t i=0;i<count;++i) best[i]={jobs[i].name,{},{},{0,0,-1},false};
-            for (size_t i:kept) best[i]=*routes[i].route;
-            best_kept=kept.size();
-        }
-        if (trace) {
-            std::ostringstream line;
-            line<<"pf-round round="<<round<<" rerouted="<<rerouted<<" missing="<<congestion.missing
-                     <<" pairs="<<congestion.pairs<<" sites="<<congestion.sites.size()<<" legal_open="<<count-kept.size()
-                     <<" absent=";
-            for (auto i:congestion.active) if (!routes[i].route) line<<jobs[i].name<<',';
-            line<<" edges=";
-            for (auto i:congestion.active) for (auto j:congestion.neighbors[i]) if (j>i)
-                line<<jobs[i].name<<':'<<jobs[j].name<<',';
-            line<<" locations=";
-            for (auto n:congestion.sites) line<<n.col<<':'<<n.track<<':'<<n.z<<',';
-            search_log(line.str());
-        }
-        for (Node n:congestion.sites) ++costs.history[grid.index(n)];
-        active=std::move(congestion.active);
-    }
-    verify_negotiated_routes(grid,best);
-    return best;
-}
 
 void NetOrder::apply(std::vector<size_t>& order,const Tracks& tracks,const std::vector<Job>& jobs,
                      const std::vector<size_t>& genes) const {
@@ -191,6 +52,55 @@ NetOrder recovery_order(size_t slot,unsigned wave,const std::vector<size_t>& mis
 }
 
 namespace {
+// A donor came from a different grid. Even a rigid column shift can move
+// a via to a different snapped axis, or change the inward shift of an M2
+// end pad. Recheck the same-net rules normally enforced by route_tree
+// before indexing any occupancy masks. inherit() checks the destination's
+// fixed obstacles, other trees, cut domains and pin access afterwards.
+bool donor_geometry_ok(const Tracks& grid,const NetRoute& route) {
+    auto valid=[&](Point p) {
+        return p.col>=0 && p.col<=grid.last && p.y>=0 && p.y%18==0 &&
+               p.y/18<=grid.top && p.z>=0 && p.z<grid.levels;
+    };
+    if (route.pin.z>=0 && (!valid(route.pin) || route.pin.z!=3)) return false;
+    std::set<Node> terminals,contacts,bars;
+    for (Point p:route.terminals) {
+        if (!valid(p) || p.z!=0) return false;
+        terminals.insert({p.col,p.y/18,0});
+    }
+    std::map<Node,unsigned> cuts;
+    for (auto [a,b]:route.edges) {
+        if (!valid(a) || !valid(b)) return false;
+        if (a.z>b.z) std::swap(a,b);
+        if (a.z==b.z) {
+            if (a.z%4==1) {
+                if (a.y!=b.y || std::abs(a.col-b.col)!=1) return false;
+            } else if (a.z%4!=3 || a.col!=b.col || std::abs(a.y-b.y)!=18) return false;
+        } else {
+            if (a.col!=b.col || a.y!=b.y || b.z!=a.z+1) return false;
+            if (!a.z) contacts.insert({a.col,a.y/18,0});
+            else {
+                if (a.col%2 || (a.y/18)%2) return false;
+                const bool lower=a.z%2;
+                cuts[{a.col,a.y/18,lower ? b.z:a.z}]|=lower ? 1u:2u;
+            }
+        }
+        for (auto p:{a,b}) if (p.z==5) bars.insert({p.col,p.y/18,5});
+    }
+    if (contacts!=terminals) return false;
+    for (auto it=cuts.begin();it!=cuts.end();++it) {
+        if (it->second!=3) return false; // require both adjoining metals
+        for (auto prev=cuts.begin();prev!=it;++prev)
+            if (prev->first.z==it->first.z &&
+                grid.geometry_conflict(prev->first,it->first,n7::NetRelation::Same)) return false;
+    }
+    std::vector<n7::Rectangle> pads;
+    for (Node n:bars)
+        pads.push_back(n7::footprint(n.col,n.track,5,n7::x(grid.last)+n7::pitch,
+                                     grid.physical_rows*n7::height));
+    return n7::legal_m2_corners(std::move(pads));
+}
+
 // Spatial chromosomes keep one complete route per connected net. A zero gene
 // denotes a failed or ripped-up route. The pool shares identical geometries.
 struct RoutedNet {
@@ -249,6 +159,7 @@ struct Slot {
 
 class Population : private SlotStats {
     Tracks grid;
+    bool price_upper=false;
     const std::vector<Job>& jobs;
     const Population* snapshot=nullptr;
     Slot* slot_result=nullptr;
@@ -503,13 +414,29 @@ class Population : private SlotStats {
                 if (row.plan_contacts) landing_errors+=n7::contact_window(owners,n7::last_column(row),row.md_bridge).conflicts;
             }
         }
-        member.fitness=2.0*connected/member.genes.size()+(landing_errors ? -0.125*landing_errors/(1.0+landing_errors):1.0/(1.0+cost));
+        size_t outstanding=0;
+        if (grid.physical_rows && connected && connected<jobs.size() && escape_mode()==EscapeMode::Explore) {
+            // Compare equal-net-count forests by the work still to do. A
+            // missing high-fanout tree otherwise looks attractive because
+            // omitting its long branches makes the partial wire cost small.
+            for (size_t i:net_ids) if (!member.genes[i]) outstanding+=jobs[i].contacts.size();
+        }
+        if (price_upper && connected==jobs.size() && !landing_errors) {
+            for (auto id:member.genes) {
+                const auto& tree=entry(id).route;
+                for (const auto& [a,b]:tree.edges)
+                    cost+=upper_edge_cost(a.z,b.z,tree.pin.z<0);
+            }
+        }
+        member.fitness=forest_fitness(jobs.size(),connected,cost,landing_errors,outstanding);
     }
     // Revisit recurrent conflicts on the best surviving geometries. During
     // crossover a pair's old owner and the surrounding obstacles may both
     // have changed since its last transaction.
     void finish_pairs(std::vector<Candidate>& population) {
-        if (pair_windows.pairs.empty() || grid.expired()) return;
+        // A sealed contact may prevent A* from reaching a cut conflict at all.
+        // Probe the current landing owners even without any historical pairs.
+        if (grid.expired()) return;
         auto best_first=[](const Candidate& a,const Candidate& b){return a.fitness>b.fitness;};
         std::set<std::vector<size_t>> tried;
         for (auto& member:population) {
@@ -598,6 +525,186 @@ class Population : private SlotStats {
         return true;
     }
 
+    // A free exit can still lead into a wall on an upper layer. Route through
+    // priced incumbents once and identify the actual owners along that path.
+    std::optional<NetRoute> probe_corridor(const Candidate& parent,size_t target) {
+        auto prices=cut_history.prices;
+        for (auto id:parent.genes) if (id) add_corridor_prices(entry(id).keepout,prices);
+        auto probe=grid;
+        probe.cut_prices=&prices;
+        for (size_t k=0;k<probe.blocked.size();++k) probe.blocked[k]|=compulsory_keepouts[target][k];
+        std::vector<size_t> links(jobs[target].spanning_tree.size());
+        std::iota(links.begin(),links.end(),0);
+        shuffle_job(links);
+        BranchCutCheck check{compulsory,int(target),n7::x(grid.last)+n7::pitch,cut_intercepts,{},0,nullptr};
+        return route_job(probe,jobs[target],links,&check);
+    }
+    release::Owners corridor_owners(const Candidate& parent,size_t target) {
+        auto route=probe_corridor(parent,target);
+        if (!route) return {};
+        auto trial=describe_tree(target,std::move(*route));
+        release::Owners owners;
+        for (size_t i:net_ids) if (auto id=parent.genes[i]) {
+            const auto& halo=entry(id).keepout;
+            for (size_t k=0;k<halo.size();++k)
+                if (halo[k]&trial.occupied[k]) {owners.push_back(i);break;}
+        }
+        return owners;
+    }
+
+    // Route the missing net first and restore *every* displaced tree against
+    // its real geometry. No other incumbent may move during this transaction.
+    bool transact(Candidate& parent,size_t target,release::Owners owners,unsigned& target_ok) {
+        auto trial=parent;
+        for (size_t i:owners) trial.genes[i]=0;
+        auto tracks=grid;
+        auto rows=compulsory;
+        for (size_t i:net_ids) if (auto id=trial.genes[i]) {
+            occupy(tracks,id);
+            record_cut_route(rows,entry(id).route,i);
+        }
+        shuffle_job(owners);
+        owners.insert(owners.begin(),target);
+        for (size_t net:owners) {
+            if (tracks.expired()) return false;
+            auto free=tracks;
+            for (size_t k=0;k<free.blocked.size();++k) free.blocked[k]|=compulsory_keepouts[net][k];
+            auto prices=protect_landings(free,trial,net);
+            free.landing_cost=&prices;
+            free.owner_prices=cut_history.for_owner(net);
+            std::vector<size_t> links(jobs[net].spanning_tree.size());
+            std::iota(links.begin(),links.end(),0);
+            shuffle_job(links);
+            BranchCutCheck check{rows,int(net),n7::x(grid.last)+n7::pitch,cut_intercepts,{},0,nullptr};
+            auto route=route_job(free,jobs[net],links,&check);
+            if (!route) return false;
+            auto id=store(net,std::move(*route));
+            if (!inherit(tracks,rows,entry(id),net)) return false;
+            if (net==target) ++target_ok;
+            trial.genes[net]=id;
+        }
+        score(trial);
+        if (grid.expired() || trial.fitness<=parent.fitness ||
+            (trial.fitness<2 && std::find(trial.genes.begin(),trial.genes.end(),0)==trial.genes.end()))
+            return false;
+        parent=std::move(trial);
+        return true;
+    }
+
+    void exchange_trees(Candidate& best,Config::Clock::time_point until) {
+        ForestExchange exchange(jobs,master_seed);
+        auto current=best;
+        auto open=[](const Candidate& c){return std::count(c.genes.begin(),c.genes.end(),0);};
+        int moves=0,recovered=0,stale=0;
+        const auto initial=open(best);
+        for (int attempt=0;attempt<4096 && !grid.expired() && Config::Clock::now()<until;++attempt) {
+            if (++stale>48) {
+                current=best;
+                exchange.restart();
+                stale=0;
+            }
+            auto target=exchange.choose(current.genes);
+            if (target==jobs.size()) break;
+            Tracks tracks=grid;
+            tracks.deadline=until;
+            auto rows=compulsory;
+            std::vector<size_t> flexible;
+            std::vector<int> prices(grid.node_count());
+            for (auto i:exchange.order) if (auto id=current.genes[i]) {
+                if (exchange.frozen(i)) {
+                    occupy(tracks,id);
+                    record_cut_route(rows,entry(id).route,i);
+                } else {
+                    flexible.push_back(i);
+                    exchange.charge(i,entry(id).keepout,prices);
+                }
+            }
+            tracks.cut_prices=&prices;
+            auto tree=exchange.connect(tracks,rows,target,compulsory_keepouts[target],cut_intercepts);
+            if (!tree) {
+                exchange.failed(target);
+                continue;
+            }
+            auto trial=current;
+            auto id=store(target,std::move(*tree));
+            if (!inherit(tracks,rows,entry(id),target)) continue;
+            trial.genes[target]=id;
+            tracks.cut_prices=nullptr;
+            std::vector<size_t> ejected;
+            for (auto i:flexible) {
+                if (inherit(tracks,rows,entry(current.genes[i]),i)) continue;
+                ejected.push_back(i);
+                trial.genes[i]=0;
+            }
+            exchange.shuffle(ejected);
+            int lost=0;
+            for (auto i:ejected) {
+                auto route=exchange.connect(tracks,rows,i,compulsory_keepouts[i],cut_intercepts);
+                if (route) {
+                    auto replacement=store(i,std::move(*route));
+                    if (inherit(tracks,rows,entry(replacement),i)) {
+                        trial.genes[i]=replacement;
+                        ++recovered;
+                        continue;
+                    }
+                }
+                exchange.displaced(i);
+                if (++lost>1) break;
+            }
+            if (tracks.expired()) break;
+            if (lost>1) continue;
+            exchange.commit(target);
+            ++moves;
+            current=std::move(trial);
+            if (!lost) {
+                score(current);
+                if (current.fitness>best.fitness) {
+                    best=current;
+                    stale=0;
+                }
+                if (best.fitness>=2) break;
+            }
+        }
+        search_log("forest-exchange moves=",moves," restored=",recovered,
+                   " missing=",initial," remaining=",open(best));
+    }
+
+
+    void finish_release(std::vector<Candidate>& population) {
+        unsigned attempts=0,multi=0,target_ok=0,commits=0;
+        std::set<std::vector<size_t>> tried;
+        for (auto& member:population) {
+            if (grid.expired() || tried.size()>=3) break;
+            auto missing=std::count(member.genes.begin(),member.genes.end(),0);
+            if (!missing || missing>2 || !tried.insert(member.genes).second) continue;
+            for (size_t target:net_ids) if (!member.genes[target] && !grid.expired()) {
+                release::Owners connected;
+                for (size_t i:net_ids) if (member.genes[i]) connected.push_back(i);
+                auto plans=release::exits(grid,jobs[target],compulsory_keepouts[target],connected,
+                    [&](size_t i)->const Tracks::Bits& {return entry(member.genes[i]).keepout;});
+                if (plans.empty()) continue;
+                if (plans.front().size()<=1) {
+                    auto owners=corridor_owners(member,target);
+                    if (!owners.empty() && owners.size()<=release::max_owners &&
+                        std::find(plans.begin(),plans.end(),owners)==plans.end())
+                        plans.insert(plans.begin(),std::move(owners));
+                }
+                if (plans.size()>3) plans.resize(3);
+                for (const auto& owners:plans) {
+                    if (owners.empty() || grid.expired()) continue;
+                    ++attempts;
+                    multi+=owners.size()>1;
+                    if (transact(member,target,owners,target_ok)) {++commits;break;}
+                }
+            }
+            if (member.fitness>=2) break;
+        }
+        if (commits) std::stable_sort(population.begin(),population.end(),
+            [](const Candidate& a,const Candidate& b){return a.fitness>b.fitness;});
+        if (attempts) search_log("joint-release attempts=",attempts," multi=",multi," target_ok=",target_ok,
+            " commits=",commits," rollbacks=",attempts-commits," closed=",population.front().fitness>=2);
+    }
+
     // Recombine archived whole-net trees. A geometric overlap is a cheap
     // necessary rejection; replay every selected donor with the ordinary pin,
     // cut and contact checks. Bound the search even if no combination exists.
@@ -658,16 +765,7 @@ class Population : private SlotStats {
         auto missing=std::find_if(order.begin(),order.end(),[&](size_t i){return !parent.genes[i];});
         if (missing==order.end()) return parent;
         const auto target=first.value_or(*missing);
-        auto prices=cut_history.prices;
-        for (auto id:parent.genes) if (id) add_corridor_prices(entry(id).keepout,prices);
-        auto probe=grid;
-        probe.cut_prices=&prices;
-        for (size_t k=0;k<probe.blocked.size();++k) probe.blocked[k]|=compulsory_keepouts[target][k];
-        std::vector<size_t> links(jobs[target].spanning_tree.size());
-        std::iota(links.begin(),links.end(),0);
-        shuffle_job(links);
-        BranchCutCheck check{compulsory,int(target),n7::x(grid.last)+n7::pitch,cut_intercepts,{},0,nullptr};
-        auto tree=route_job(probe,jobs[target],links,&check);
+        auto tree=probe_corridor(parent,target);
         if (!tree) return parent;
 
         Candidate result{std::vector<size_t>(jobs.size())};
@@ -714,6 +812,9 @@ class Population : private SlotStats {
     // Continue the surviving forest. Release the owners of one contested
     // landing and give its unresolved tree first access during ordinary replay.
     Candidate reopen_landing(Candidate member,size_t target,size_t slot) {
+        // Alternate corridor insertion and landing release. Only even slots
+        // select an owner set, so advance its index once per pair of slots.
+        if (slot%2) return insert_missing(member,target);
         std::vector<std::vector<size_t>> choices;
         for (const auto& group:jobs[target].contacts) for (Node n:group) {
             std::vector<size_t> owners;
@@ -721,10 +822,52 @@ class Population : private SlotStats {
                 if (Tracks::has(entry(id).keepout,landing(n))) owners.push_back(i);
             if (!owners.empty() && owners.size()<=3) choices.push_back(std::move(owners));
         }
-        if (choices.empty() || slot%2) return insert_missing(member,target);
+        if (choices.empty()) return insert_missing(member,target);
         std::sort(choices.begin(),choices.end());
         choices.erase(std::unique(choices.begin(),choices.end()),choices.end());
-        for (auto i:choices[slot%choices.size()]) member.genes[i]=0;
+        for (auto i:choices[(slot/2)%choices.size()]) member.genes[i]=0;
+        reroute(member,{true,target});
+        return member;
+    }
+    // A free pad can be stranded between foreign wires, and a multi-drop
+    // tree can have several such groups at once. Collect direct M1 exits,
+    // then greedily reopen one per group, reusing removals across groups.
+    // This is only a mutation: the retained parent and all hard checks stay.
+    Candidate reopen_exits(Candidate member,size_t target) {
+        using Owners=std::vector<size_t>;
+        std::vector<std::vector<Owners>> groups;
+        for (const auto& group:jobs[target].contacts) {
+            std::vector<Owners> choices;
+            for (Node a:group) for (int x=a.col-a.col%2;x<=a.col+a.col%2;x+=2) {
+                const std::array<size_t,5> path{grid.index({a.col,a.track,0}),landing(a),
+                    grid.index({x,a.track,1}),grid.index({x,a.track,2}),grid.index({x,a.track,3})};
+                auto blocks=[&](const Tracks::Bits& mask) {
+                    return std::any_of(path.begin(),path.end(),[&](size_t k){return Tracks::has(mask,k);});
+                };
+                if (blocks(grid.blocked) || blocks(compulsory_keepouts[target])) continue;
+                Owners owners;
+                for (size_t i:net_ids) if (auto id=member.genes[i])
+                    if (blocks(entry(id).keepout)) owners.push_back(i);
+                choices.push_back(std::move(owners));
+            }
+            if (choices.empty() || std::any_of(choices.begin(),choices.end(),
+                    [](const auto& o){return o.empty();})) continue;
+            shuffle_job(choices);
+            groups.push_back(std::move(choices));
+        }
+        if (groups.empty()) return insert_missing(member,target);
+        std::stable_sort(groups.begin(),groups.end(),[](const auto& a,const auto& b){return a.size()<b.size();});
+        for (const auto& exits:groups) {
+            auto cost=[&](const Owners& owners) {
+                return std::count_if(owners.begin(),owners.end(),[&](size_t i){return member.genes[i];});
+            };
+            const auto& best=*std::min_element(exits.begin(),exits.end(),
+                [&](const auto& a,const auto& b){return cost(a)<cost(b);});
+            for (auto owner:best) if (member.genes[owner]) {
+                member.genes[owner]=0;
+                ++targeted_rips;
+            }
+        }
         reroute(member,{true,target});
         return member;
     }
@@ -791,6 +934,9 @@ class Population : private SlotStats {
         rng.seed(seed);
         worker_seeds.seed(seed);
         grid.contacts.detach_cache();
+        price_upper=parent.price_upper;
+        // Retain the original path costs in two of every three slots.
+        grid.prefer_lower=price_upper && k%3==2;
         if (grid.physical_rows) grid.cut_prices=&cut_history.prices;
         cut_history.journal=&output.hits;
         if (grid.diagnostics) grid.diagnostics=&output.diagnostics;
@@ -840,14 +986,13 @@ class Population : private SlotStats {
         for (unsigned i=1;i<threads;++i) workers.push_back(std::async(std::launch::async,work));
         work();
         for (auto& task:workers) task.get();
-        // Never use a half-routed offspring. If initialization times out,
-        // retain the first completed seed candidate as the baseline.
-        bool complete=std::all_of(slots.begin(),slots.end(),[](const Slot& s){return s.complete;});
-        if (!complete && generation) return {};
+        // Slots can finish out of order. Merge only complete members and
+        // their local route IDs in slot order, even if the batch timed out.
         const size_t base=pool.size();
         std::vector<Candidate> result;
+        result.reserve(slots.size());
         for (auto& slot:slots) {
-            if (!slot.complete) break;
+            if (!slot.complete) continue;
             merge_observations(slot);
             std::vector<size_t> ids;
             for (auto& route:slot.additions) {
@@ -857,7 +1002,6 @@ class Population : private SlotStats {
             }
             for (auto& id:slot.member.genes) if (id>base) id=ids.at(id-base-1);
             result.push_back(std::move(slot.member));
-            if (!complete) break;
         }
         return result;
     }
@@ -883,7 +1027,92 @@ public:
             }
         }
     }
-    Candidate transfer_forest(const std::vector<NetRoute>& prior) {
+    // A complete local witness has no open landing to repair. Try to
+    // remove expensive detours, keeping the prior tree on every failed edit.
+    bool shorten(Candidate& best,bool refine) {
+        price_upper=grid.prefer_lower=true;
+        // Different nets may not share printed metal. Cache the union
+        // length on each tree so an edit only measures new geometry.
+        using Cost=std::pair<long long,size_t>;
+        std::map<size_t,Cost> cache;
+        auto measure=[&](size_t id) {
+            auto [pos,fresh]=cache.try_emplace(id);
+            if (fresh) {
+                const auto& route=entry(id).route;
+                n7::RowGeometry g;
+                g.boxes=n7::routed_metals(route,n7::x(grid.last)+n7::pitch,grid.physical_rows*n7::height);
+                std::set<Node> vias;
+                for (const auto& [a,b]:route.edges)
+                    for (auto p:{a,b}) if (p.z>=2 && !(p.z%2)) vias.insert({p.col,p.y/18,p.z});
+                pos->second={n7::wiring_span(g).cost(),vias.size()};
+            }
+            return pos->second;
+        };
+        auto cost=[&](const Candidate& candidate) {
+            Cost total{};
+            for (auto id:candidate.genes) {
+                auto [length,vias]=measure(id);
+                total.first+=length;
+                total.second+=vias;
+            }
+            return total;
+        };
+        std::vector<std::pair<long long,size_t>> order;
+        for (auto i:net_ids) {
+            auto weight=measure(best.genes[i]).first;
+            if (weight) order.emplace_back(-weight,i);
+        }
+        std::sort(order.begin(),order.end());
+        size_t tried=0,changed=0;
+        auto current=cost(best);
+        // Other trees may use space released earlier in the sweep.
+        // Always keep a complete witness and the existing deadline.
+        const int sweeps=refine ? 16:3;
+        const size_t limit=refine ? 512:96;
+        for (int pass=0;pass<sweeps && !grid.expired() && tried<limit;++pass) {
+            if (refine) {
+                // The memoized path depends on the edge costs of this sweep.
+                attempts.clear();
+                grid.via_cost=(pass%4)*6;
+                grid.upper_cost=pass%2 ? 12:4;
+                if (pass) shuffle_job(order);
+            }
+            for (const auto& item:order) {
+                if (grid.expired() || tried>=limit) break;
+                ++tried;
+                auto trial=best;
+                trial.genes[item.second]=0;
+                if (refine && pass>=4) {
+                    // Reopen neighbors whose spacing halos overlap, even for fully connected trees.
+                    const auto& halo=entry(best.genes[item.second]).keepout;
+                    std::vector<size_t> peers;
+                    for (size_t i:net_ids) if (i!=item.second) {
+                        const auto& other=entry(best.genes[i]).keepout;
+                        for (size_t k=0;k<halo.size();++k) if (halo[k]&other[k]) {
+                            peers.push_back(i);
+                            break;
+                        }
+                    }
+                    shuffle_job(peers);
+                    for (size_t k=0;k<std::min(peers.size(),size_t(1+pass%3));++k)
+                        trial.genes[peers[k]]=0;
+                }
+                reroute(trial);
+                if (trial.fitness<2 || trial.genes==best.genes) continue;
+                auto after=cost(trial);
+                if (after<current) {
+                    current=after;
+                    best=std::move(trial);
+                    ++changed;
+                }
+            }
+            std::reverse(order.begin(),order.end());
+        }
+        search_log("shorten tried=",tried," changed=",changed);
+        return changed!=0;
+    }
+
+    Candidate transfer_forest(const std::vector<NetRoute>& prior,placement::RouteConflict* trace) {
         Candidate witness{std::vector<size_t>(jobs.size())};
         auto tracks=grid;
         auto cuts=compulsory;
@@ -893,7 +1122,7 @@ public:
                 return r.connected && r.name==job.name && (r.pin.z>=0)==job.external;
             });
             if (old==prior.end()) continue;
-            if (!connected_on_placement(*old,job)) continue;
+            if (!connected_on_placement(*old,job) || !donor_geometry_ok(grid,*old)) continue;
             auto tree=describe_tree(i,*old);
             bool conflict=false;
             for (size_t k=0;k<tree.occupied.size();++k)
@@ -901,6 +1130,7 @@ public:
             if (grid.cpo_pairs) for (auto [a,b]:*grid.cpo_pairs)
                 conflict |= Tracks::has(tree.occupied,a) && Tracks::has(tree.occupied,b);
             if (conflict || !inherit(tracks,cuts,tree,i)) continue;
+            if (trace) trace->donor_indices.push_back(size_t(old-prior.begin()));
             auto [id,fresh]=intern(i,*old);
             if (fresh) pool.push_back(std::move(tree));
             witness.genes[i]=id;
@@ -908,20 +1138,142 @@ public:
         score(witness);
         return witness;
     }
+    void stitch(Candidate& member,const std::vector<NetRoute>& prior) {
+        std::map<std::string,std::vector<const NetRoute*>> pieces;
+        for (const auto& route:prior) if (route.connected && route.pin.z>=0)
+            pieces[route.name].push_back(&route);
+        if (std::none_of(pieces.begin(),pieces.end(),[](const auto& e){return e.second.size()>1;})) return;
+        Tracks tracks=grid;
+        CutRows rows=compulsory;
+        for (size_t i:net_ids) if (auto id=member.genes[i]) {
+            occupy(tracks,id);
+            record_cut_route(rows,entry(id).route,i);
+        }
+        size_t cross=0,joined=0,legal=0,badgeo=0,split=0,badpin=0;
+        auto cross_order=net_ids;
+        std::stable_sort(cross_order.begin(),cross_order.end(),[&](size_t a,size_t b) {
+            return jobs[a].contacts.size()>jobs[b].contacts.size();
+        });
+        for (size_t i:cross_order) if (!member.genes[i] && !tracks.expired()) {
+            auto& parts=pieces[jobs[i].name];
+            if (parts.size()<2 || std::any_of(parts.begin(),parts.end(),[&](auto p){return !donor_geometry_ok(grid,*p);})) continue;
+            ++cross;
+            auto trial=tracks;
+            for (size_t k=0;k<trial.blocked.size();++k) trial.blocked[k]|=compulsory_keepouts[i][k];
+            auto path=join_subtrees(trial,jobs[i],parts);
+            if (!path) continue;
+            ++joined;
+            if (!donor_geometry_ok(grid,*path)) {++badgeo;continue;}
+            if (!connected_on_placement(*path,jobs[i])) {++split;continue;}
+            auto tree=describe_tree(i,*path);
+            bool conflict=false;
+            if (grid.cpo_pairs) for (auto [a,b]:*grid.cpo_pairs)
+                conflict |= Tracks::has(tree.occupied,a) && Tracks::has(tree.occupied,b);
+            if (jobs[i].external) {
+                bool found=false;
+                for (const auto* root:parts) {
+                    tree.route.pin=path->pin=root->pin;
+                    auto copy=tracks;
+                    if (copy.accept_pin_access(*path,tree.occupied)) {found=true;break;}
+                }
+                if (!found) {++badpin;continue;}
+            }
+            if (conflict || !inherit(tracks,rows,tree,i)) continue;
+            member.genes[i]=store(i,std::move(*path));
+            ++legal;
+        }
+        search_log("hierarchy-stitch cross=",cross," joined=",joined," legal=",legal," badgeo=",badgeo," split=",split," badpin=",badpin);
+        score(member);
+    }
     std::vector<NetRoute> run(bool probe,bool* exhausted,n7::RouteEffort effort,placement::RouteConflict* conflict,const std::vector<NetRoute>* prior) {
         if (jobs.empty()) return {};
         const bool deep=effort==n7::RouteEffort::Deep;
         const bool local=effort==n7::RouteEffort::Local;
+
+        // Mix upper-metal costs from the first independent population.
+        // Inherited forests and repair passes keep their original guide.
+        price_upper=grid.physical_rows && grid.levels>=6 && !prior && !local && !deep;
         const auto budget=n7::route_budget(effort);
         const size_t population_size=grid.physical_rows ? budget.population : probe ? 48:1000;
         const int max_generations=grid.physical_rows ? budget.generations : probe ? 1:5000;
-        unsigned threads=route_threads(population_size);
+
         std::optional<Candidate> witness;
-        if (prior) witness=transfer_forest(*prior);
+        // Forest replay uses physical-row masks and cut tables. The
+        // single-row channel representation does not have those tables.
+        if (prior && grid.physical_rows) {
+            auto* trace=grid.capture_donors ? conflict:nullptr;
+            witness=transfer_forest(*prior,trace);
+            if (trace) trace->donor_deadline=grid.expired();
+        }
         std::vector<size_t> unbound;
         if (witness) for (auto i:net_ids) if (!witness->genes[i]) unbound.push_back(i);
         if (conflict && witness) conflict->inherited=jobs.size()-unbound.size();
+        if (effort==n7::RouteEffort::Replay) {
+            if (conflict && witness) describe_conflicts(*witness,*conflict);
+            return {};
+        }
+        const bool connect=effort==n7::RouteEffort::Connect;
+        if (witness && prior && (connect || local || effort==n7::RouteEffort::Screen || effort==n7::RouteEffort::Assemble)) {
+            stitch(*witness,*prior);
+            unbound.erase(std::remove_if(unbound.begin(),unbound.end(),
+                          [&](size_t i){return witness->genes[i]!=0;}),unbound.end());
+        }
+        if ((connect || effort==n7::RouteEffort::Assemble) && witness) {
+            Candidate elite=*witness;
+            for (int round=0;round<(connect ? 1:3) && elite.fitness<2 && !grid.expired();++round) {
+                auto candidate=*witness;
+                reroute(candidate);
+                if (candidate.fitness>elite.fitness) elite=std::move(candidate);
+            }
+            if (!connect && elite.fitness<2 && !grid.expired()) exchange_trees(elite,grid.deadline);
+            std::vector<NetRoute> results;
+            for (auto i:net_ids) {
+                if (elite.genes[i]) results.push_back(entry(elite.genes[i]).route);
+                else results.push_back({jobs[i].name,{},{},{0,0,-1},false});
+            }
+            return results;
+        }
+        // A stale or empty history must use the same independent starts
+        // as a cold search, including all the local repair slots.
+        if (unbound.size()==jobs.size()) witness.reset();
+        const bool escape=grid.physical_rows && grid.levels>3 && escape_mode()==EscapeMode::Explore;
+        if (effort==n7::RouteEffort::Shorten || effort==n7::RouteEffort::Refine) {
+            if (!witness || !unbound.empty() || witness->fitness<2 || !shorten(*witness,effort==n7::RouteEffort::Refine)) return {};
+            std::vector<NetRoute> routes;
+            for (auto i:net_ids) routes.push_back(entry(witness->genes[i]).route);
+            return routes;
+        }
+        std::optional<Candidate> negotiated;
+        if (effort==n7::RouteEffort::Compete && !grid.expired()) {
+            auto trial=grid;
+            trial.deadline=std::min(grid.deadline,Config::Clock::now()+std::chrono::milliseconds(160));
+            auto forest=pathfinder(std::move(trial),jobs,master_seed,NegotiationMode::Donor);
+            if (!forest.empty() && !grid.expired()) {
+                auto member=transfer_forest(forest,nullptr);
+                const auto inherited=std::count_if(member.genes.begin(),member.genes.end(),[](auto x){return x!=0;});
+                if (inherited) negotiated=std::move(member);
+                search_log("global-seed jobs=",jobs.size()," inherited=",inherited);
+            }
+        }
+        const bool exchange=grid.physical_rows>=4 && grid.devices_layout &&
+                            !exhausted && !local && effort!=n7::RouteEffort::Compete;
+        const auto begin=Config::Clock::now();
+        if (exchange && witness && !unbound.empty() && begin<grid.deadline && (deep || unbound.size()>=2)) {
+            auto candidate=*witness;
+            reroute(candidate);
+            if (candidate.fitness<2 && candidate.fitness>=witness->fitness)
+                exchange_trees(candidate,std::min(grid.deadline,begin+std::chrono::milliseconds(deep ? 7500:2800)));
+            if (candidate.fitness>witness->fitness) witness=std::move(candidate);
+        }
+        const unsigned threads=route_threads(population_size);
         auto population=evaluate(0,population_size,threads,[&](Population& worker,size_t slot) {
+            if (negotiated && slot%4==3) {
+                auto member=*negotiated;
+                worker.reroute(member);
+                return member;
+            }
+            if (escape && local && witness && slot>=2 && slot%4==2 && !unbound.empty())
+                return worker.reopen_exits(*witness,unbound[(slot/4)%unbound.size()]);
             if (local && witness && slot>=2 && !unbound.empty())
                 return worker.reopen_landing(*witness,unbound[(slot-2)%unbound.size()],(slot-2)/unbound.size());
             if (witness && 2*slot<population_size) {
@@ -933,7 +1285,10 @@ public:
             worker.reroute(member);
             return member;
         });
+        if (negotiated) population.push_back(std::move(*negotiated));
         if (witness) population.push_back(std::move(*witness));
+
+        // No completed seed and no reusable tree: report each job as open.
         if (population.empty()) population.push_back({std::vector<size_t>(jobs.size())});
         // An exploration probe with over a third of its nets still open in
         // *every* seed gets an order restart before spending effort on children.
@@ -950,7 +1305,14 @@ public:
             std::vector<double> cumulative;
             double sum=0;
             for (const auto& member:population) cumulative.push_back(sum+=member.fitness);
-            auto offspring=evaluate(generation,population_size,threads,[&](Population& worker,size_t) {
+            auto offspring=evaluate(generation,population_size,threads,[&](Population& worker,size_t slot) {
+                if (escape && slot%4==2) {
+                    const auto& elite=population.front();
+                    std::vector<size_t> missing;
+                    for (auto i:net_ids) if (!elite.genes[i]) missing.push_back(i);
+                    if (!missing.empty())
+                        return worker.reopen_exits(elite,missing[(generation-1+slot/4)%missing.size()]);
+                }
                 auto select=[&]() -> const Candidate& {
                     auto it=std::lower_bound(cumulative.begin(),cumulative.end(),worker.uniform()*sum);
                     return population[static_cast<size_t>(it-cumulative.begin())];
@@ -971,22 +1333,22 @@ public:
                               std::make_move_iterator(offspring.end()));
             std::stable_sort(population.begin(),population.end(),
                              [](const Candidate& a,const Candidate& b){return a.fitness>b.fitness;});
-            population.resize(population_size);
+            population.resize(std::min(population.size(),population_size));
             double average=0;
             for (const auto& c:population) average+=c.fitness;
-            average/=population_size;
+            average/=population.size();
             const double best=population.front().fitness;
             if (!probe) search_log("Best fitness: ",best,", Average fitness: ",average);
             plateau=best>previous_best ? 0 : plateau+1;
             previous_best=best;
             if (deep && !exhausted && plateau>=8) break;
-            if (exhausted && generation==max_generations) *exhausted=true;
+            if (exhausted && generation==max_generations && offspring.size()==population_size) *exhausted=true;
             if (((!exhausted && !deep) || std::all_of(population.front().genes.begin(),population.front().genes.end(),
                                           [](auto id){return id!=0;})) &&
                 (best>=2 || std::abs(best-average)<1e-6)) break;
             mutation_probability=std::pow(10.0,2*(average/best-1));
         }
-        if (grid.physical_rows) std::stable_sort(population.begin(),population.end(),[](const Candidate& a,const Candidate& b) {return a.fitness>b.fitness;});
+        if (grid.physical_rows || grid.expired()) std::stable_sort(population.begin(),population.end(),[](const Candidate& a,const Candidate& b) {return a.fitness>b.fitness;});
         if (!local && grid.physical_rows && population.front().fitness<2 && !grid.expired()) {
             // Preserve the greedy lineage (including its learned cut prices).
             // Rebuild from fresh orders only after it leaves an open/illegal tree.
@@ -1015,6 +1377,9 @@ public:
             }
         }
         if (!local && grid.physical_rows && population.front().fitness<2) finish_pairs(population);
+        if (grid.physical_rows && population.front().fitness<2 && !grid.expired())
+            if (const char* mode=std::getenv("STDGEN_JOINT_RELEASE");mode && std::string_view(mode)=="1")
+                finish_release(population);
         if (grid.physical_rows)
             search_log("incremental-cuts intercepts=",cut_intercepts," directed_rips=",cut_rips,
                        " tree_retries=",tree_retries," held_swaps=",held_swaps," joint_calls=",joint_calls,
