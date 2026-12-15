@@ -24,6 +24,8 @@ def process(base):
     if not (base/'selected').exists():
         run.run_job(base);save(base)
     if not (base/'selected').exists():raise RuntimeError('No verified placement: '+str(base))
+    from repair import repair
+    repair(base)
     finish(base)
     d=Path((base/'selected').read_text())
     run.drc(d.parent,d/'routed')

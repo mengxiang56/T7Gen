@@ -69,9 +69,20 @@ def measure_all(lib, workers):
         if complete.is_file():
             selected = (base/'selected').read_text()
             meta = json.loads((complete.parent/'job.json').read_text())
-            if meta['path'] != selected or 'routed_physical' not in json.loads(complete.read_text()):
+            extra = json.loads(complete.read_text())
+            if 'routed_physical' not in extra:
                 raise ValueError(f'Inconsistent completed fixture {base}')
-            return
+            if meta['path'] == selected and meta['placed_gate'] and meta['filled_gate'] and extra['routed_gate']:
+                return
+            # An interrupted replay may have switched selection. Never accept stale measurements.
+            if meta['path'] != selected and meta['placed_gate']:
+                raise ValueError(f'Inconsistent completed fixture {base}')
+            # Both measurement stages have independent short-cuts keyed on
+            # path. Retire their completion flags together before replay, so
+            # a restart cannot combine a new job with an old routed report.
+            complete.replace(complete.with_name('rejected-three.json'))
+            job = complete.parent/'job.json'
+            job.replace(job.with_name('rejected-job.json'))
         lib.process(base)
         analyze.analyze_job(base)
         print('MEASURED', tag, flush=True)
