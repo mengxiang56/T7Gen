@@ -3,15 +3,19 @@
 MGen 是 **TSMC 7nm（H240/P57、两鳍 SVT）** 专用的标准单元与融合大单元版图生成器，面向 MAC 阵列等高频算术和时序融合块，从晶体管网表（CDL）通用生成 GDSII/LEF，并提供全库邻居物理验收（**MDRC**）。历史工艺的生成与回归通路已从活跃工程中移除。
 
 - 架构、模块边界与算法扩展点见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 大单元分区布线的实测范围和后续计划见 [192 / 384 / 768 管同源融合方案](docs/FUSION_ROADMAP.md)
 - 正式全库邻居验收（MDRC）见 [docs/MDRC.md](docs/MDRC.md)
 - 工程协作与方向红线见 [AGENTS.md](AGENTS.md)
+- 当前研发基线、实物索引和跨会话恢复见 [研发状态](docs/research/STATE.md) 与 [台账手册](docs/research/README.md)
 - 历史交接文档与实验产物归档于 [archive/](archive)（仅作追溯）
 
 ---
 
 ## 快速构建与安装
 
-环境要求：Linux x86-64、CMake ≥ 3.16、支持 C++17 的 GCC（含 PBDS `libstdc++`）及 Z3 开发头文件（仓库本地 `libs/libz3.so.4.13` 默认自动接入）。
+环境要求包括 Linux x86-64、CMake ≥ 3.16、支持 C++17 的 GCC（含 PBDS `libstdc++`）、OpenSSL Crypto 开发包（用于候选 SHA-256）及 Z3 开发头文件（仓库本地 `libs/libz3.so.4.13` 默认自动接入）。
+
+[研究用候选快照与重验](docs/research/SNAPSHOT.md) 默认关闭。使用安装版可执行 `python3 -B tests/unit/h240_snapshot.py` 核验往返与拒绝条件。
 
 ```bash
 # 1. Release 零警告编译（含全部 5 个 H240 C++ 单元测试目标）
@@ -50,6 +54,79 @@ python3 tools/evaluate_rows.py <out_dir> --pdk /home/mengxiang/7nm
 # H240 正式全库 1,122 邻居验收（MDRC）
 bash qualification/h240/run_h240_fixture.sh --full-library "$N7_ROOT" "$GDS" "$LEF" "$OUT"
 ```
+
+### 连续栅极多点接入
+
+可在 JSON 的 `para` 中设置整数 `H240_GATE_TAP_ROWS`，取值为 0 至 `NUM_ROWS`。默认 0 保持原有的整段共用接入。设成 2 时，一根横跨四个有效器件行的信号栅保持连续，布线器分别在下两行和上两行各选至少一个接点。设成 1 时要求每个有效行都有接入。配置控制分组，不指定实际接点数或位置。单行单元不受影响。
+
+这是可选的布线约束。建议用同一批种子分别生成默认和多点版，核验 GDS、LEF、上层线长和寄生延迟。要求更多接点可能增加面积或导致布线失败，生成器不会自动降低本次要求。详见[验证记录](docs/research/handoffs/2026-12-13-mtap.md)。
+
+### 尝试较大的多行组合单元
+
+使用自动宽度、`H240_GLOBAL_PLACER=sa`、`H240_SAT_FALLBACK=false`。在 2、4、6、8 行的合适网表上，生成器同时尝试按扩散连通关系分组、双行预布线、整图拼接和重布。密集的两行和四行网表还可以在同一双行带中横向拼接两个子块。行数由 `NUM_ROWS` 给定。同样的网表可能在两行超时、四行或六行出图。比较面积时要把实印 CPP 乘以行数。
+
+以下是复测大单元时用过的一组可选参数。布局并行度和每个布局的路由线程数分别为 8 和 3，子块求解也会使用线程。源漏分配、联动修复和首解后压紧由生成器自动调度。默认主搜索预算仍为 3,600 秒。
+
+```bash
+STDGEN_SEED=1 STDGEN_LAYOUT_WORKERS=8 STDGEN_ROUTE_THREADS=3 \
+./bin/MGen config.json 0
+```
+
+`partition-pair` 是子块成绩，`tile-reuse` 显示整图实际复用的线数。整图缺网清零后还要过几何和引脚检查，核对实际生成的 GDS、LEF 和独立回读。详见[架构说明](docs/ARCHITECTURE.md)。
+
+多行 SA 自动宽度模式在整图通过后保留首解，用原预算的剩余时间再试缩宽。日志 `layout-best` 表示实际发布，`refine` 只表示已筛选的候选。固定宽度、固定器件、独立 SAT 兜底、Pathfinder 和多候选导出不执行该压紧操作。无需配置面积或行均衡开关。搜索会等待仍在生成的候选，可能用满主预算。
+
+跨种子比较时固定网表、工艺、线程和合计搜索预算，各次运行使用独立输出目录。用同一 CDL 重新回读，保留最优实印面积和布线取舍。
+
+```bash
+python3 tools/h240_readback.py run1/cell.gds2 cell.cdl --compare run2/cell.gds2 run3/cell.gds2 --out comparison.json
+```
+
+`best` 是通过回读的首选 GDS 路径，`geometry_frontier` 是面积、M1 和上层金属的非支配候选。另行核对 LEF 和 MDRC。
+
+### 复测和回读
+
+`tools/row_sweep.py` 默认保留配置指定的候选和精修方式。需要枚举备选与宽度中间结果时加 `--mode enumerate`。每次运行先写 `run.json`，结束后核对 `generation.json`、实印宽度和产物。初筛、反馈和 Deep 的最佳记录分别列出，空任务不计。布局变化可能改变任务分母。
+
+安装 Python 的 `klayout` 和 `networkx` 后可独立复查平铺 GDS 和原 CDL。按实际配置填写金属上限，支持 2、3、4。可用原库 GDS 对浮空位置逐点归因，保留未豁免的严格计数。
+
+```bash
+python3 tools/h240_readback.py "$GDS" "$CDL" --rows 4 --max-metal-layer 2 \
+  --fill-library "$H240_BASE_GDS" --out readback.json
+python3 -B tests/unit/h240_sweeps.py
+python3 -B tests/unit/h240_readback_check.py
+MGEN_TEST_H240_KIT="$N7_ROOT" python3 -B tests/unit/h240_lef_interface.py
+```
+
+默认退出码反映电气回读，`--require-strict` 还要求零浮空。工具合并同名电源并核对体端标记，未提取完整衬底。正式 MDRC 使用待测单元自己的 GDS 和 LEF，按 [MDRC 手册](docs/MDRC.md) 独立验收。
+
+### 让分区使用融合前的实例关系
+
+可选配置 `paths.h240FusionMap` 指向一个 JSON 文件，路径相对于启动目录。下例说明一个四管网表如何标记两个原实例。
+
+```json
+{"cell":"TOP","instances":[{"devices":["MN0","MP0"]},{"devices":["MN1","MP1"]}]}
+```
+
+`cell` 须匹配所选子电路。每个有效器件名必须且只能出现一次，区分大小写。大于两鳍的管子按读取后的指名列全，例如四鳍 `MN0` 列为 `MN0` 和 `MN0_1`。空组、漏列、重复或未知名字会报错。连接、体端、栅极和信号端口均从 CDL 读取，无需原单元的 GDS、尺寸或引脚坐标。
+
+此映射给多行自动宽度搜索提供分区起点。双行子块求解时，可将共享输入或存在驱动关系的不同实例片段拼成新的互补通路。压缩已通版图时，可同时打开两三行中的短区段，按目标宽度重新分配器件列。实例归属影响搜索顺序，整图仍按原 CDL 生成。省略映射时，分区和压缩仍可使用网表拓扑。
+
+建议在 4、6、8 行、至少 64 管、SA、M2、关闭独立 SAT 兜底的融合任务上比较有无映射的最佳结果。对同一网表、行数和预算使用相同的多组种子，比较实际导出的 GDS 和配套 LEF。
+
+### 为自定义融合单元导出 LEF
+
+同时生成 GDS 与 LEF 时，在配置的 `paths` 里设置 `h240LefKit` 指向含有 `standard_cells` 的目录。融合单元还可用 `h240PoweredVerilog` 指定带电源和体端的接口文件。路径相对于启动目录。导出器按选中的 CDL 子电路核对模块名、端口集合和实印几何，使用接口里的端口方向。使用普通标量端口列表，在模块体内分别声明 `input`、`output` 和 `inout`。未提供接口文件时从原库读取方向。
+
+已有 GDS 时，也可以单独导出 LEF。
+
+```bash
+python3 bin/h240_lef/prepare_routed_fixture.py "$N7_ROOT" "$GDS" "$OUT" \
+  --cdl cell.cdl --powered-verilog interface_pwr.v
+test -s "$OUT/generated-macro.lef"
+```
+
+GDS 写出、晶体管网表回读、LEF 导出和 MDRC 各自有独立的通过条件，详见[架构说明](docs/ARCHITECTURE.md)和[验收说明](docs/MDRC.md)。
 
 ---
 

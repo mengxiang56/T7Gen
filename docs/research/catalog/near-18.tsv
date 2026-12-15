@@ -1,0 +1,5 @@
+run	case	rows	cpp	trial	phase	jobs	missing	nets	log_line
+run-bcf2850db7f852c059b9d042	/home/mengxiang/StdGen/research_data/work/01a26d16/E26-nofit/large	8	18	15	route-result	54	4	I9,W10,W5,W8	7247
+run-e12eeb36c437e21c0c37c68c	compact-review/paired/192-1-1	8	18	49	route-result	54	4	W10,W4,W9,X1_net5	8849
+run-e12eeb36c437e21c0c37c68c	compact-review/paired/192-1-1	8	18	54	route-result	54	4	I9,W5,W8,X7_net10	9981
+run-e12eeb36c437e21c0c37c68c	compact-review/paired/192-1-1	8	18	55	route-result	54	4	W10,W5,W7,W8	11338
