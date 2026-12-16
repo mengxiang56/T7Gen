@@ -3,7 +3,7 @@
 T7Gen 是 **TSMC 7nm（H240/P57、两鳍 SVT）** 专用的标准单元与融合大单元版图生成器，面向 MAC 阵列等高频算术和时序融合块，从晶体管网表（CDL）通用生成 GDSII/LEF，并提供全库邻居物理验收（**T7DRC**）。历史工艺的生成与回归通路已从活跃工程中移除。
 
 - 架构、模块边界与算法扩展点见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 大单元分区布线的实测范围和后续计划见 [192 / 384 / 768 管同源融合方案](docs/FUSION_ROADMAP.md)
+- 192、384、768 管融合单元的原库面积和比较方法见[同源网表与融合粒度](docs/research/knowledge/evaluation.md#同源网表与融合粒度)
 - 正式全库邻居验收（T7DRC）见 [docs/T7DRC.md](docs/T7DRC.md)
 - 工程协作与方向红线见 [AGENTS.md](AGENTS.md)
 - 当前研发基线、实物索引和跨会话恢复见 [研发状态](docs/research/STATE.md) 与 [台账手册](docs/research/README.md)
