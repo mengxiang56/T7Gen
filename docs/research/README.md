@@ -10,6 +10,20 @@
 
 数据目录已被 Git 忽略，含工艺与网表实物，不要上传。Git 拉取只会取得文档、工具、种子任务与固定索引。新目录首次打开只装载种子任务，不包含历史运行，命令会提示缺库。应从最近备份恢复或指向原库，**不得将新目录当作最新交接状态**。备份见[V15 交接](handoffs/2026-12-13-v15.md)、[全网协同交接](handoffs/2026-12-13-coopt.md)、[回放交接](handoffs/2026-12-13-replay.md)和[首次迁移](handoffs/2026-12-13.md)。Python 3.10+，历史实物导入另需项目现有的 klayout.db 和 networkx。只读查询与台账测试不依赖生成器。
 
+## 旧提交号查询
+
+2026-12-16 重写了 Git 历史，移除了 `archive/` 和 `reconstruction/results/`。旧交接、原始补丁和实验台账保留采集时的提交号。用[提交映射表](catalog/git-commit-map.tsv)查找对应源码。下面的命令接受唯一的旧提交号前缀，若找不到或不唯一就停止。
+
+```bash
+old=ce8d7a0
+rev=$(awk -v old="$old" 'NR>1 && index($1,old)==1 {id=$2; n++} END {if(n!=1) exit 1; print id}' docs/research/catalog/git-commit-map.tsv) &&
+git show --no-patch --oneline "$rev"
+```
+
+`history` 行对应分支或标签可达的提交。`reflog` 行仅在原主机操作记录中可达，常规克隆不携带这条记录。清理前的 `d7af2c0` 对应 `5bb8f1d`，R10 的 `ce8d7a0` 对应 `309ade7`，也可用原标签 `milestone/h240-r10-20261215`。
+
+只换算 Git 提交号。运行 ID、实验指纹、二进制及输入文件的 SHA-256 保持原值。重验快照按[工作文件恢复步骤](#恢复压缩的工作文件)取回原程序和输入。旧报告中的 `git show bd78146:archive/…` 等命令仅适用于清理前的仓库副本。可用 `python3 -B tools/research/memory.py show Q26-git-filter-1216 --history` 查询本机回滚备份及核验记录。
+
 ## 查询与核验
 
 以下命令在项目根目录执行。用 `--help` 查看参数。ID 以前缀 R 表示研究任务、H- 表示历史实验族，run- 表示一次导入记录。新增的 ID 可自动生成。每份记录的 `files` 是本地归档的绝对路径，文件名包含完整哈希，日志统一为 gzip。

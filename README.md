@@ -7,7 +7,7 @@ T7Gen 是 **TSMC 7nm（H240/P57、两鳍 SVT）** 专用的标准单元与融合
 - 正式全库邻居验收（T7DRC）见 [docs/T7DRC.md](docs/T7DRC.md)
 - 工程协作与方向红线见 [AGENTS.md](AGENTS.md)
 - 当前研发基线、实物索引和跨会话恢复见 [研发状态](docs/research/STATE.md) 与 [台账手册](docs/research/README.md)
-- 早期交接和实验资料仅在本机 `archive/` 留存。清理前曾纳入 Git 的文件可用 `git ls-tree -r bd78146 -- archive/` 查询。
+- 早期交接和部分实验资料保留在本机 `archive/`。查询历史源码时，先按[旧提交号查询方法](docs/research/README.md#旧提交号查询)换算版本。
 
 ---
 

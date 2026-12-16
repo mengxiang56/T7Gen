@@ -33,6 +33,7 @@ cmake-build-*/
 
 # Historical experiments and reports are local only.
 /archive/
+/reconstruction/results/
 
 # Shared local research ledger and generated physical evidence
 /research_data/

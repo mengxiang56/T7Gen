@@ -1,5 +1,9 @@
 # T7Gen 研发交接入口
 
+## 2026-12-16 · Git 历史清理
+
+Q26-git-filter-1216 已从历史中移除两个旧实验目录。清理前主线 `d7af2c0` 对应 `5bb8f1d`，两者的源码树完全相同。旧交接引用的提交号见[版本映射与查询](README.md#旧提交号查询)。E26-git-replay-1216 在切换前、切换后、清除旧对象后分别用原版程序复验 V15、R09、R10 各一份快照，三轮的阶段、CPP、任务总数、继承数和缺网数一致。[运行 ID 和预期结果](handoffs/2026-12-16-compression.md#范围与复核)
+
 ## 2026-12-16 · T7Gen 与 T7DRC
 
 Q26-t7rename、E26-t7rename。当前安装版 `bin/T7Gen` 为 `050cc157`，默认主搜索预算 3600 秒。[接口与兼容](DECISIONS.md#2026-12-16--t7gen-与-t7drc) · [全库验收](../T7DRC.md) · [原版快照恢复](handoffs/2026-12-16-compression.md)
