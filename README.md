@@ -167,8 +167,8 @@ GDS 写出、晶体管网表回读、LEF 导出和 T7DRC 各自有独立的通�
 |---|---|
 | `src/` | C++17 生成器核心源码（`io/`、`placement/`、`routing/`、`tech/tsmc7/`） |
 | `runtime/` | 运行时随二进制部署的 `h240_lef/` Python 模块 |
-| `qualification/h240/` | 正式 T7DRC 全库邻居验收流水线（`reconstruction/tsmc7/run_h240_fixture.sh` 保留为兼容转发入口） |
+| `qualification/h240/` | 正式 T7DRC 全库邻居验收，统一由 [run_h240_fixture.sh](qualification/h240/run_h240_fixture.sh) 启动 |
 | `tools/` | 行数扫描、原库对照、LVS 评估、电气回读与研发记忆管理 |
-| `tests/` | 5 个 H240 C++ 单元测试及 H240 NAND2 冒烟夹具 |
+| `tests/` | 5 个 H240 C++ 单元测试及 [H240 NAND2 冒烟夹具](tests/fixtures/h240_nand2/) |
 | `docs/` | 当前有效的架构说明与 T7DRC 手册 |
 | `archive/` | 本机可选的历史资料，Git 忽略。部分重复实物使用硬链接，修改前先复制到独立目录 |

@@ -10,7 +10,7 @@
 
 ## 2. T7DRC 术语与验收口径
 
-**T7DRC** 专指本项目的 H240 全库邻居验收流程。用户说“给某颗单元跑 T7DRC”时，以该单元的 GDS 和 LEF 为待测输入，使用 `qualification/h240/run_h240_fixture.sh --full-library`（兼容入口 `reconstruction/tsmc7/run_h240_fixture.sh --full-library`）。用户说“给原库单元跑 T7DRC”时，待测输入取自原厂库。
+**T7DRC** 专指本项目的 H240 全库邻居验收流程。用户说“给某颗单元跑 T7DRC”时，以该单元的 GDS 和 LEF 为待测输入，统一使用 `qualification/h240/run_h240_fixture.sh --full-library`。用户说“给原库单元跑 T7DRC”时，待测输入取自原厂库。
 
 判断某颗单元是否跑完 T7DRC，要核对该次运行的待测输入（`run.json`）、全库覆盖表（`coverage-1122.csv`）、归因表（`final-attribution.csv`）、端帽对照（`endcap-controls.csv`）和最终报告（`summary.json`）。以 T7DRC 的运行记录回答验收问题。[运行与结果判读](docs/T7DRC.md)
 

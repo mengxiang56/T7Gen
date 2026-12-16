@@ -23,15 +23,13 @@ T7Gen/
 ├── tools/                        # 行数扫描、原库对照、LVS 评估、电气回读与研发记忆管理
 ├── tests/
 │   ├── unit/                     # 5 个 H240 C++ 单元测试源码与夹具数据
-│   └── fixtures/                 # H240 NAND2 冒烟夹具
+│   └── fixtures/h240_nand2/      # H240 NAND2 冒烟夹具
 ├── third_party/                  # nlohmann/json
 ├── docs/                         # 当前真源架构文档与 T7DRC 手册
 ├── archive/                      # 本机可选，Git 忽略，构建与当前回放无需此目录
 │   ├── docs/                     # 历史交接文档与旧 README（仅追溯）
 │   └── results/                  # 历史实验数据与报告（仅追溯）
-├── reconstruction/tsmc7/
-│   └── run_h240_fixture.sh       # 兼容转发包装脚本（转发至 qualification/h240/run_h240_fixture.sh）
-├── reverse/                      # 原版 StdGen 逆向资料与 NAND2 示例（本地保留）
+├── reverse/                      # 原版 StdGen 逆向资料（仅本机保留，Git 忽略）
 ├── StdGen / libs/                # 原版可执行文件与随附 Z3 4.13.1（本地保留，git 忽略）
 └── bin/ / lib/                   # 本地安装产物（git 忽略；默认安装共享 Z3）
 ```

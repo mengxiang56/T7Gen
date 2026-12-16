@@ -16,12 +16,6 @@
 bash qualification/h240/run_h240_fixture.sh --full-library "$N7_ROOT" "$GDS" "$LEF" "$OUT"
 ```
 
-兼容入口（转发至上述脚本，行为完全一致）：
-
-```bash
-bash reconstruction/tsmc7/run_h240_fixture.sh --full-library "$N7_ROOT" "$GDS" "$LEF" "$OUT"
-```
-
 - 测试**自生成单元**时，`$GDS` 与 `$LEF` 取自 T7Gen 输出；
 - 测试**原库单元**时，`$GDS` 与 `$LEF` 均取自原厂库视图。
 
@@ -35,7 +29,7 @@ bash reconstruction/tsmc7/run_h240_fixture.sh --full-library "$N7_ROOT" "$GDS" "
 
 ## 配置文件与实现位置
 
-- 主入口：[qualification/h240/run_h240_fixture.sh](../qualification/h240/run_h240_fixture.sh)
+- 统一入口 [qualification/h240/run_h240_fixture.sh](../qualification/h240/run_h240_fixture.sh)
 - 调度与汇总：[qualification/h240/full_catalog.py](../qualification/h240/full_catalog.py)、[qualification/h240/catalog_flow/](../qualification/h240/catalog_flow)
 - 统一运行参数：[qualification/h240/catalog_config.json](../qualification/h240/catalog_config.json)（控制每图用例数、并行夹具数、Innovus 核数及 Pegasus 进程/线程数）
 - Tap 专项清单：[qualification/h240/catalog_tap_cases.json](../qualification/h240/catalog_tap_cases.json)
