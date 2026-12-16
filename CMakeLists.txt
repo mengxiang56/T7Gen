@@ -109,16 +109,48 @@ add_custom_command(TARGET stdgen-rebuilt POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:stdgen-rebuilt>" "$<TARGET_FILE_DIR:stdgen-rebuilt>/StdGen")
 if(DEFINED solver_dir)
   set_target_properties(stdgen-rebuilt PROPERTIES INSTALL_RPATH "$ORIGIN/../lib/stdgen")
-  install(CODE "
-    file(REAL_PATH \"\${CMAKE_INSTALL_PREFIX}\" _install_real)
-    file(REAL_PATH \"${CMAKE_CURRENT_SOURCE_DIR}\" _source_real)
-    file(MAKE_DIRECTORY \"\${CMAKE_INSTALL_PREFIX}/lib/stdgen\")
-    if(_install_real STREQUAL _source_real)
-      file(CREATE_LINK \"../../libs/libz3.so.4.13\" \"\${CMAKE_INSTALL_PREFIX}/lib/stdgen/libz3.so.4.13\" SYMBOLIC)
-    else()
-      file(INSTALL DESTINATION \"\${CMAKE_INSTALL_PREFIX}/lib/stdgen\" TYPE FILE FILES \"${shipped_solver}\")
+  # Only expose the solver, never add the directory containing the old
+  # libstdc++ to RUNPATH. A full install shares Z3 across experiment prefixes.
+  get_filename_component(shared_solver "${shipped_solver}" REALPATH)
+  string(CONFIGURE [=[
+    set(dir "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/stdgen")
+    set(link "${dir}/libz3.so.4.13")
+    set(target "@shared_solver@")
+    if(NOT EXISTS "${target}")
+      message(FATAL_ERROR "Missing shared Z3: ${target}")
     endif()
-  " COMPONENT Solver)
+    get_filename_component(prefix "${CMAKE_INSTALL_PREFIX}" REALPATH)
+    if(prefix STREQUAL "@CMAKE_CURRENT_SOURCE_DIR@")
+      set(target "../../libs/libz3.so.4.13")
+    endif()
+    if(EXISTS "${link}" AND NOT IS_SYMLINK "${link}")
+      # Upgrade an old full install only if it is an exact duplicate.
+      file(SHA256 "@shared_solver@" original_hash)
+      file(SHA256 "${link}" installed_hash)
+      if(NOT original_hash STREQUAL installed_hash)
+        message(FATAL_ERROR "Refusing to replace a different Z3 at ${link}")
+      endif()
+    endif()
+    if(IS_SYMLINK "${link}")
+      file(READ_SYMLINK "${link}" previous_target)
+    endif()
+    if(NOT target STREQUAL previous_target)
+      file(MAKE_DIRECTORY "${dir}")
+      file(CREATE_LINK "${target}" "${link}" SYMBOLIC)
+    endif()
+  ]=] install_solver @ONLY)
+  install(CODE "${install_solver}" COMPONENT Solver)
+
+  # A self-contained solver is opt-in. Never install a file through a link
+  # from a previous shared installation.
+  install(CODE [[
+    if(CMAKE_INSTALL_COMPONENT STREQUAL "BundledSolver" AND
+       IS_SYMLINK "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/stdgen/libz3.so.4.13")
+      message(FATAL_ERROR "Install BundledSolver into a fresh Runtime prefix")
+    endif()
+  ]] COMPONENT BundledSolver)
+  install(FILES "${shared_solver}" DESTINATION lib/stdgen RENAME libz3.so.4.13
+          COMPONENT BundledSolver EXCLUDE_FROM_ALL)
 endif()
 install(TARGETS stdgen-rebuilt RUNTIME DESTINATION bin COMPONENT Runtime)
 install(PROGRAMS

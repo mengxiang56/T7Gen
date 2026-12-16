@@ -1,5 +1,9 @@
 # MGen 研发交接入口
 
+## 2026-12-16 · Z3 共享安装
+
+Q26-z3-install-1216、E26-z3-install。现用 `build/` 已更新安装规则，默认实验前缀共享项目 Z3。交付到已有兼容库的机器时选 Runtime，只有显式选择 BundledSolver 才复制库。[安装说明](../../README.md#z3-共享与交付) · [实测与回放边界](DECISIONS.md#2026-12-16--z3-共享安装)
+
 ## 2026-12-16 · 历史实验工作目录压缩
 
 Q26-pack-1216 已归档部分历史日志和快照。**枚举旧快照、重放或运行依赖明文的脚本前，先按运行 ID 或原路径执行 `python3 -B tools/research/memory.py restore`。** 台账查询和导入支持压缩日志。E26-pack-replay 已验证 V15、R09、R10 的三组配对回放。[恢复命令、样本和备份位置](handoffs/2026-12-16-compression.md)

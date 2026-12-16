@@ -57,6 +57,8 @@ python3 -B tools/research/memory.py restore run-55ca1ba3b50908d76cfad936
 
 ## 每轮工作协议
 
+本机实验在当前源码重新配置的构建目录执行 `cmake --install <build> --prefix <实验前缀>`，默认共享 Z3。复制已有实验树时保留符号链接，例如 `cp -a` 或 `shutil.copytree(src, dst, symlinks=True)`。复制后检查相对链接是否仍有效，必要时从当前构建目录重装 Solver 组件。不要直接沿用历史构建目录的旧安装规则。复现时同时核对原程序 SHA-256 和实际加载的 Z3 版本。[交付和系统库选择](../../README.md#z3-共享与交付)
+
 先核对当前授权、源码差量、机器上真实进程和资源占用。每个 Agent 使用不同的对话 ID 加角色后缀。下面的占位符仅示范，不直接运行。修改时填 show 返回的实际 rev，不能猜测版本。
 
 ```bash

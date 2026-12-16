@@ -35,7 +35,7 @@ StdGen/
 │   └── run_h240_fixture.sh       # 兼容转发包装脚本（转发至 qualification/h240/run_h240_fixture.sh）
 ├── reverse/                      # 原版 StdGen 逆向资料与 NAND2 示例（本地保留）
 ├── StdGen / libs/                # 原版可执行文件与随附 Z3 4.13.1（本地保留，git 忽略）
-└── bin/ / lib/                   # 本地安装产物（git 忽略；仓库内安装软链至 libs/libz3.so.4.13）
+└── bin/ / lib/                   # 本地安装产物（git 忽略；默认安装共享 Z3）
 ```
 
 ---

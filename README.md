@@ -28,6 +28,29 @@ cmake --build build --parallel 4 --target stdgen-rebuilt \
 cmake --install build --prefix .
 ```
 
+### Z3 共享与交付
+
+使用项目提供的 Z3 时，在仓库根安装保留相对链接。安装到实验目录会链接到本机已有的 Z3 实体文件，移动实验目录后仍可在同机使用。重复安装遇到旧版普通文件时，仅在 SHA-256 一致时将其换成链接。已有构建目录需要先运行上面的 CMake 配置步骤以更新安装规则。
+
+|用途|安装方式|
+|---|---|
+|本机实验|执行 `cmake --install build --prefix "$experiment_dir"`，直接共享项目库。|
+|目标机器已有兼容库|在全新目录执行 `cmake --install build --prefix "$package_dir" --component Runtime`。交付目录只含程序、别名与 Python 运行时。|
+|目标机器需要随包提供 Z3|先执行上面的 Runtime 安装，再执行 `cmake --install build --prefix "$package_dir" --component BundledSolver`。只有这一步复制项目库。|
+
+Linux 动态加载器会查找二进制记录的库名。用 `ldd "$package_dir/bin/MGen"` 在目标机检查实际解析路径。默认项目版本需要 `libz3.so.4.13`。若目标库位于非系统目录，可在目标机的 `lib/stdgen/` 下为它建链接，或者仅为本次运行设置 `LD_LIBRARY_PATH`。不要把整个仓库的 `libs/` 加入搜索路径，其中还有旧版 C++ 运行库。
+
+如果目标环境提供另一套 Z3 开发库，可在匹配的构建环境中显式指定头文件与动态库，使用独立构建目录。例如下列命令适用于本机的 Debian 系列 x86-64 系统库路径。
+
+```bash
+cmake -S . -B build/system-z3 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-Werror \
+  -DZ3_INCLUDE_DIR=/usr/include -DZ3_LIBRARY=/usr/lib/x86_64-linux-gnu/libz3.so
+cmake --build build/system-z3 --parallel 4 --target stdgen-rebuilt
+cmake --install build/system-z3 --prefix "$package_dir" --component Runtime
+```
+
+切换库版本要重新验证。不要给不同 ABI 的库强行改名。使用项目库的安装回归可运行 `python3 -B tests/unit/h240_z3_install.py build`，测试会在临时目录验证共享、无库部署、显式复制和旧副本迁移。
+
 ---
 
 ## 运行回归与验证
