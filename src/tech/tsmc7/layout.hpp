@@ -7,7 +7,7 @@
 #include <set>
 #include <stdexcept>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 template<class Writer>
 void draw_od(Writer& g,const std::map<int,std::string>& n,const std::map<int,std::string>& upper) {
     // One OD rectangle per diffusion-sharing run. Every island terminates

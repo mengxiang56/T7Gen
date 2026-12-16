@@ -1,7 +1,7 @@
 #pragma once
 #include "core.hpp"
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 // Each producer owns its frontier and publishes width-ranked batches.
 // The consumer exclusively owns all routing callbacks.
 using Publish=std::function<void(std::vector<Placement>)>;

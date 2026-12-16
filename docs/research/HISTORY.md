@@ -6,7 +6,7 @@
 
 - Gemini 项目资料来自本机 antigravity/brain 的 30b555e2 和 3178979b 两个目录。归档 70 个非空任务、报告及路线图条目，包括重复副本。旧阶段的工艺、开关和目标可能已经失效。
 - 从本机 2026 年 6–12 月会话目录按工作目录、已知线程和技术关键词筛选。12 月 106 份 GPT 日志、313 条相关最终回复，11 月另 1 份、8 条，作为线索。只保存线程标识与主题计数 `R00/thread_topics.json`、`R00/nov_topics.json`，不复制私聊正文、授权信息或内部过程。关键词筛选会漏项，损坏行跳过。以可核对的脚本、报告、拓扑与运行文件支持下列结论。
-- 主要运行根为本机 `~/.codex/visualizations/2026/12/11/01a26541-8515-7172-82bf-3b0eb094125a`。另检查了 `~/StdGen-worktrees` 的早期研究，以及 12 月 12 日的 01a2683a、01a26848、01a26858 三个平行线程交接物。收录范围见固定索引，非穷尽的聊天、外部目录和商业库副本。正式 MDRC 另以实际运行目录为准。
+- 主要运行根为本机 `~/.codex/visualizations/2026/12/11/01a26541-8515-7172-82bf-3b0eb094125a`。另检查了 `~/StdGen-worktrees` 的早期研究，以及 12 月 12 日的 01a2683a、01a26848、01a26858 三个平行线程交接物。收录范围见固定索引，非穷尽的聊天、外部目录和商业库副本。正式 T7DRC 另以实际运行目录为准。
 - 收录 **3255 份运行包**，含不同预算、复测、重复导出和不同层上限。2418 份正常退出并通过当前电气回读及 LEF 基本检查，496 非零退出，341 缺配套 LEF。另有 14 份独立实物。112208 条 trial 级部分连通记录仅用作定位。不要用这些数量计算总体出图率。
 - [静态证据表](catalog/sources.tsv) 包括 1217 个来源键，涵盖脚本、对照表、日志摘要、分支差量与工作区代码。R00/git 和 R00/workspace 区分提交与本轮之前已存在的未提交源码。运行原件按 show 的 files 取，未保存的历史二进制不能凭摘要重构。
 
@@ -17,7 +17,7 @@
 |阶段|得到的证据与取舍|来源键或章节|
 |---|---|---|
 |更早的 TSMC7 阶段|11 月交接已有保留同宽备选、区分生成与物理验收的经验。旧版 19 颗样本的预算、单体和阵列口径已停用。|R00/nov_topics.json 和 archive/docs/MGen-HANDOFF-legacy.md，仅追溯|
-|Gemini 早期重构|从 StdGen 工程审计、工艺专用化、CPO.R.7、外部接缝调整到模块拆分。P0/P1/P2 任务推进 SA、接点与 SAT。早期 P03/P08 进入布线只说明突破拼接阶段。|H-lastnet/Gemini/30b555e2/ 下的 t7_fusion_roadmap.md、step3a_report.md、step3b_report.md、p1_report.md、p2_report.md|
+|Gemini 早期重构|从 StdGen 工程审计、工艺专用化、CPO.R.7、外部接缝调整到模块拆分。P0/P1/P2 任务推进 SA 布局与接点求解。早期 P03/P08 进入布线只说明突破拼接阶段。|H-lastnet/Gemini/30b555e2/ 下的 t7_fusion_roadmap.md、step3a_report.md、step3b_report.md、p1_report.md、p2_report.md|
 |物理边界和布线反馈|383bf48 端点和双 MP，f1326d6 移除指定外接缝，a20b2ec 扩散路径，fd654b4 OD 与局部连线，482314e 冲突反馈，f8ee0db 对角 VIA0 与 CM0，252c9a9 局部 OD、切口和调度。早期锁图失败含生成模型差距，不能一律归为搜索时间不足。|R00/git/ 下相应 patch；H-lastnet/prior/foundry-route-gap/REPORT.md|
 |早期盲测与负结果|纯静态组合 11/18。Phase 1 开发集 11→14/18、预留 2→3/6。Phase 2 电气 21→20/29，归档 fe03770。仅按信号流排序，严格 19→19/29、电气 21→21/29。20 条观察到的开路都涉及多块，单网能连不意味着同时可连。|H-lastnet/prior/ 下的 comb-suite-analysis、iter-phase1-verify、iter-phase2-verify、iter-stage-flow-verify、stage-flow-why|
 |Gemini 最后任务|六颗近解上的冻结坐标布线、接点引导移动、匹配随机移动均未闭合。四组 28 次记录、4288 次试布。生产组延长到 1800 秒电气 2→4/10，严格仍 1/10。P 与 P0 的候选共享每颗对应组的预算。8/10 条开路有封死接点组，3 条至少关联两个阻挡者。只覆盖冻结父解。|H-lastnet/GEMINI_TASK.txt、H-lastnet/PROTOCOL.md、H-lastnet/LASTNET_REPORT.md、H-lastnet/analysis/decision.md|

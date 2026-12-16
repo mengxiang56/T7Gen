@@ -9,7 +9,7 @@
 #include <unordered_map>
 #include <ext/pb_ds/priority_queue.hpp>
 
-namespace stdgen::routing_detail {
+namespace t7gen::routing_detail {
 
 namespace {
 bool window_open(const std::vector<size_t>& blockers,const Tracks::Bits& used) {
@@ -699,7 +699,7 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
                         return n.z==cut.z && tracks.geometry_conflict(n,cut,n7::NetRelation::Same);
                     });
                     if (conflict!=new_cuts.end()) {
-                        if ((tracks.failures || tracks.diagnostics) && !observed_pair) observed_pair=std::make_pair(*conflict,cut);
+                        if (tracks.failures && !observed_pair) observed_pair=std::make_pair(*conflict,cut);
                         for (auto n:{cut,*conflict}) {
                             auto next=exclusions[i];
                             next.insert(n);
@@ -769,16 +769,6 @@ std::optional<NetRoute> route_tree(const Tracks& tracks,const Job& job,
             }
         }
         if (!path) {
-            if (tracks.diagnostics) {
-                auto& f=tracks.diagnostics->nets[job.name];
-                if (observed_pair) for (auto n:{observed_pair->first,observed_pair->second}) {
-                    f.include(n); f.cut_rows.insert(n.track/12);
-                }
-                if (check) for (auto [owner,n]:check->blockers) {
-                    f.include(n); f.cut_rows.insert(n.track/12);
-                    if (owner!=check->owner) f.blockers.insert(owner);
-                }
-            }
             if (tracks.failures) tracks.failures->add(job.name,i,j,tracks.expired() ? "deadline" :
                 check && !check->blockers.empty() ? "row-cut-domain" :
                 observed_pair ? "same-branch-cut" : obstacle,observed_pair);
@@ -1156,4 +1146,4 @@ std::optional<PairSolution> joint_cut_routes(const Tracks& background,const CutR
     return std::nullopt;
 }
 
-} // namespace stdgen::routing_detail
+} // namespace t7gen::routing_detail

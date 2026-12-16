@@ -2,7 +2,7 @@
 #include "tech/tsmc7/cuts.hpp"
 #include "tech/tsmc7/pin_access.hpp"
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Place an alternative M2 pin on a free M1 column of the same connected M0 segment.
 inline std::vector<H240PinLanding> pin_landings(const Placement& p,const std::vector<NetRoute>& routes) {
     const int w=width(p);

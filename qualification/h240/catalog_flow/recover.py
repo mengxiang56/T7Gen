@@ -38,7 +38,7 @@ def recover(d):
                 (nd/n).write_text(''.join(s for s in (d/n).read_text().splitlines(True) if retained(s)))
             cells=re.findall(r'^\s*(\S+) (q_\d+_\d+)\s*\(\s*\);',(nd/'placement-probes.v').read_text(),re.M)
             macros={m[1]:describe(m[2])['pins'] for m in MACRO.finditer((nd.parent/'cell-library.lef').read_text())}
-            ver,nets=connect(cells,macros,False)
+            ver,nets=connect(cells,macros,False,top=fixture_top(d.parent))
             (nd/'probe.v').write_text(ver);(nd/'plan.json').write_text(json.dumps(nets))
             slots=json.loads((d/'released-fillers.json').read_text())
             (nd/'released-fillers.json').write_text(json.dumps({k:v for k,v in slots.items() if retained(k)}))
@@ -58,7 +58,7 @@ def recover(d):
                 from flow.finalfix import fix_flanks as fix
                 try:text,changes['guard']=fix(text,placed.copy(),geo,target)
                 except ValueError as e:changes['guard_note']=str(e)
-            missing_log=m['router_drc'] and 'STDGEN_ROUTE_MARKERS ' not in (d/'fixture.log').read_text()
+            missing_log=m['router_drc'] and not re.search(r'^(?:T7GEN|STDGEN)_ROUTE_MARKERS ',(d/'fixture.log').read_text(),re.M)
             if not any(changes.get(k) for k in ('od','tap','guard')) and not missing_log:
                 if changes:(d/'unresolved-environment.json').write_text(json.dumps(changes))
                 return d

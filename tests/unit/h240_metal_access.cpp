@@ -5,8 +5,8 @@
 #include "tech/tsmc7/block_order.hpp"
 #include <stdexcept>
 
-using namespace stdgen;
-using namespace stdgen::n7;
+using namespace t7gen;
+using namespace t7gen::n7;
 
 static void require(bool ok,const char* message) {
     if (!ok) throw std::runtime_error(message);

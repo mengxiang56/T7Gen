@@ -10,6 +10,7 @@ import klayout.db as db
 from check_fixture_result import VOLTAGE_NOTICE
 from compare_drc import markers
 from fixture_drc_input import flatten
+from fixture_names import fixture_top
 from qualify_cell import table
 from surround import ORIENT, read_def
 
@@ -53,7 +54,7 @@ def verify_stream(path,positions):
     layout=db.Layout()
     layout.read(str(path))
     top=layout.top_cell()
-    if top.name!='MGEN_CONTEXT' or abs(layout.dbu-.0005)>1e-12:
+    if top.name!=fixture_top(path.parent.parent) or abs(layout.dbu-.0005)>1e-12:
         raise ValueError(f'unexpected stream at {path}')
     expected=Counter(value for key,value in positions.items() if key.startswith(('q_','ENDCAP_','WELLTAP_')))
     masters={value[0] for value in expected}
@@ -98,7 +99,8 @@ def report(work,manifest):
     name=manifest['target']
     first = work/manifest['cases'][0]['job']/'placed/checks/context'
     original_deck = json.loads((first/'invocation.json').read_text())['original_sha256']
-    units, _ = result(first, 'MGEN_CONTEXT', original_deck)
+    context = fixture_top(work)
+    units, _ = result(first, context, original_deck)
     if units % 2000:
         raise ValueError('unsupported result grid')
     scale = units // 2000
@@ -121,7 +123,7 @@ def report(work,manifest):
         label=case['job']
         job=work/label
         if label not in cache:
-            u,placed=result(job/'placed/checks/context','MGEN_CONTEXT',original_deck)
+            u,placed=result(job/'placed/checks/context',context,original_deck)
             if u!=units: raise ValueError('inconsistent DRC database units')
             cache[label]=[(rule,bbox(shape),n) for (rule,shape),n in placed.items() if rule!=VOLTAGE_NOTICE],placed
             insts,_=read_def(job/'fixture.def',allow_unplaced_probes=True)
@@ -228,7 +230,7 @@ def report(work,manifest):
             row['status']='window markers only on seam'
         if confirmed: row['status']='confirmed M1 seam violation'
         if case['pin']:
-            u,routed=result(job/'routed/checks/context','MGEN_CONTEXT',original_deck)
+            u,routed=result(job/'routed/checks/context',context,original_deck)
             if u!=units: raise ValueError('inconsistent routed units')
             added=routed-placed
             for (rule,shape),n in sorted(added.items()):
@@ -317,4 +319,4 @@ if __name__=='__main__':
         for label in (a.work/'jobs').read_text().splitlines():
             job=a.work/label
             for stage in (['placed','routed'] if label.startswith('access-') else ['placed']):
-                flatten(job/(stage+'.gds'),job/stage/'context.gds')
+                flatten(job/(stage+'.gds'),job/stage/'context.gds',top_name=fixture_top(a.work))

@@ -6,7 +6,7 @@
 #include <tuple>
 #include <vector>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // H240 120a geometry, in half nm. A matched pair of rail landings shares
 // a single BVG across a row boundary; an unmatched landing stays a square.
 struct GateVia {

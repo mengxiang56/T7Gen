@@ -10,7 +10,7 @@
 #include <iostream>
 #include "tech/tsmc7/dual_trails.hpp"
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Expand a boundary named in an unsatisfiable contact core. A new OD
 // break needs two PODEs; an existing gap needs just one more site.
 static void move_suffix(Placement& p,int x,int amount) {

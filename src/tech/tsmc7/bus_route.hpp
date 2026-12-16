@@ -4,7 +4,7 @@
 #include <set>
 #include <climits>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // On a long repeated structure many gates of one net can share one M0
 // track. Assign by net, not by finger. A continuous M1 spine joins all
 // occupied tracks of that net; a single-track internal net needs no via.

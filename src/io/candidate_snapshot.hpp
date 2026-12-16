@@ -2,7 +2,7 @@
 #include "core.hpp"
 #include "tech/tsmc7/multirow.hpp"
 
-namespace stdgen {
+namespace t7gen {
 // Immutable for the lifetime of one CLI invocation. Workers only publish
 // complete, content-addressed records and never consult them during search.
 class CandidateSnapshots {

@@ -2,7 +2,7 @@
 #include "core.hpp"
 #include <set>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 using BlockAlternatives = std::vector<std::vector<Placement>>;
 using PackingKey = std::vector<int>;
 

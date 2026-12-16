@@ -6,7 +6,7 @@
 #include <numeric>
 #include <tuple>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 struct Partial {
     std::vector<int> assignment, widths;

@@ -7,7 +7,7 @@
 #include <numeric>
 #include <limits>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 namespace {
 using Clock=std::chrono::steady_clock;
 using Box=Rectangle;

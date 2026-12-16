@@ -5,7 +5,7 @@
 #include <set>
 #include <tuple>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Enumerate matching PMOS/NMOS diffusion trails at a given site budget.
 // At a break, both rows reserve two PODE sites. At shared diffusion, both
 // oriented terminal nets must agree with the preceding right diffusion.

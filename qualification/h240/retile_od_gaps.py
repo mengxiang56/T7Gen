@@ -4,6 +4,7 @@ import re
 
 import klayout.db as db
 
+from fixture_names import fixture_top
 from qualification_report import bbox, result
 
 # Equivalent-width patterns verified with the H8/P57 physical library.
@@ -153,7 +154,7 @@ def continuous_small_fillers(text, placed, library, left, right, row, used, targ
 
 def retile(def_text, placed, library, checks, target=None):
     record = json.loads((checks / 'invocation.json').read_text())
-    units, markers = result(checks, 'MGEN_CONTEXT', record['original_sha256'])
+    units, markers = result(checks, fixture_top(checks.parents[3]), record['original_sha256'])
     if units != 20000:
         raise ValueError('unexpected Calibre grid')
     edges = set()

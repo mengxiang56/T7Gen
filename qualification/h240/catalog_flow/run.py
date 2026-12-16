@@ -14,6 +14,7 @@ SRC=Path(__file__).resolve().parent.parent
 from catalog_settings import CatalogSettings
 from configure_fixture_fill import configure
 from fixture_drc_input import flatten
+from fixture_names import fixture_top
 from library_integration_result import audit
 from library_placement_checks import TapFlanks
 from route_neighbor_library import prepare
@@ -34,25 +35,27 @@ def eda(directory,args,log,accepted=(0,)):
 def drc(g,folder):
     q=folder/'checks/context'
     if not (q/'invocation.json').is_file():
-        eda(g,['python3',g/'check_layout.py',KIT,folder,folder/'checks','MGEN_CONTEXT','--only','context','--context-top','MGEN_CONTEXT'],folder/'calibre.log',(0,1))
+        top=fixture_top(g)
+        eda(g,['python3',g/'check_layout.py',KIT,folder,folder/'checks',top,'--only','context','--context-top',top],folder/'calibre.log',(0,1))
     inv=json.loads((q/'invocation.json').read_text())
     assert inv['original_sha256']==DECK and (q/'DRC_RES.db').is_file()
 def run_job(d):
     g=d.parent
     try:
+        top=fixture_top(g)
         if (d/'complete').is_file():return
         if not (d/'routed.gds').exists():
             lst=g/(d.name+'.jobs');lst.write_text(d.name+'\n')
             eda(g,['bash',g/'qualification_eda.sh','innovus',lst.name],g/(d.name+'.worker'))
-        if not (d/'routed/context.gds').exists():flatten(d/'routed.gds',d/'routed/context.gds')
-        if not (d/'placed/context.gds').exists():flatten(d/'placed.gds',d/'placed/context.gds')
+        if not (d/'routed/context.gds').exists():flatten(d/'routed.gds',d/'routed/context.gds',top_name=top)
+        if not (d/'placed/context.gds').exists():flatten(d/'placed.gds',d/'placed/context.gds',top_name=top)
         drc(g,d/'placed')
         f=d/'filled';fw=f/'pegasus';fw.mkdir(parents=True,exist_ok=True)
         if not (fw/'BEOL.gds').is_file():
             if not (fw/'context.gds').exists():(fw/'context.gds').symlink_to(d/'routed/context.gds')
-            configure(KIT/'rules/techfiles/Dummy_BEOL_Pegasus_7nm_001.13a',fw/'fill.pvl',d/'routed.def',use_pr_boundary=True)
+            configure(KIT/'rules/techfiles/Dummy_BEOL_Pegasus_7nm_001.13a',fw/'fill.pvl',d/'routed.def',use_pr_boundary=True,top=top)
             eda(fw,CatalogSettings.load().fill_command(),fw/'fill.log')
-        if not (f/'context.gds').exists():flatten(d/'routed/context.gds',f/'context.gds',fw/'BEOL.gds')
+        if not (f/'context.gds').exists():flatten(d/'routed/context.gds',f/'context.gds',fw/'BEOL.gds',top_name=top)
         drc(g,f)
         data=audit(d,f,fw,TapFlanks(g/'leaves.gds'),(g/'top').read_text().strip(),DECK)
         (d/'library-integration.json').write_text(json.dumps(data)+'\n')

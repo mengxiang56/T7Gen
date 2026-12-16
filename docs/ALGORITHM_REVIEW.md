@@ -1,6 +1,6 @@
-# MGen 算法审查与实验分工
+# T7Gen 算法审查与实验分工
 
-2026-12-12。MGen 从晶体管网表生成 H240/P57 两鳍 SVT 标准单元和融合大单元。目标是保持电气等价和可制造性，减少占地和布线代价，最终在 MAC 阵列及算术、时序融合块中验证时序与面积收益。项目目标、规则和验收以 [README](../README.md)、[架构](ARCHITECTURE.md)、[融合路线图](FUSION_ROADMAP.md)、[MDRC](MDRC.md) 和当前源码为准。
+2026-12-12。T7Gen 从晶体管网表生成 H240/P57 两鳍 SVT 标准单元和融合大单元。目标是保持电气等价和可制造性，减少占地和布线代价，最终在 MAC 阵列及算术、时序融合块中验证时序与面积收益。项目目标、规则和验收以 [README](../README.md)、[架构](ARCHITECTURE.md)、[融合路线图](FUSION_ROADMAP.md)、[T7DRC](T7DRC.md) 和当前源码为准。
 
 本文区分三类证据。**运行结果**来自已有的安装版 `1fe22d99fd5b`。**源码审查**基于 `main` 的 `252c9a9` 加当时未提交改动，关键文件 SHA-256 前缀为 `partition_tiles.cpp da5de949f152`、`multirow.cpp 91a72a59178f`、`producer_schedule.cpp 6bf42121711d`、`search.cpp 2df9c859a852`。**离线实验**只比较拓扑、几何或单个算法阶段。工作区正在更新，复跑前核对函数和版本。
 
@@ -14,16 +14,15 @@
 | P0 | B · 实印几何，`od_budget.hpp`、`diffusion_seams.cpp` | 提供只读的无 FILL3 宽度区间与左右填充计数，再试固定目标宽度下的功能岛间距重排 | 同面积下浮空是否减少，严格通过数是否增加。过不了区间的候选转给 A 做迁移 |
 | P0 | C · 首解后精修，`producer_schedule.cpp`、`multirow.cpp` | 保存已验证整图，给首解来源和其他来源多次有界改进机会，失败回到原解 | 比较首解、最终解、首解后实际试过的宽度与耗时。先单测调度，再接 A、B |
 | P1 | D · 布线，`search.cpp`、`native_rows.cpp`、`route_feedback.cpp` | 测试已有反馈开关，记录每条复用失败原因及全连后的引脚拒绝，再试跨组树片段和局部锚点 | 固定相同候选及预算，比较从缺 1–3 网到整图通过的比例、引脚/金属拒绝数和内存 |
-| 独立修正 | E · SAT 一致性，`worker.py`、`sat_router.cpp` | 用原生 VIA0 判定做差分测试，再统一偏移域编码 | 对角双孔 9 组偏移、同网/异网、覆盖不足、成组孔和冻结窗口逐项一致 |
-| P2 | F · 大规模扩展，`row_assignment.cpp`、`trail_cones.cpp` 和独立分层候选生成器 | 双排序束搜索、局部同构缓存、可递归拼合，分别实验 | 384 管有可复查的局部复用和整图收敛后，再扩展到 768 管 |
+| P2 | E · 大规模扩展，`row_assignment.cpp`、`trail_cones.cpp` 和独立分层候选生成器 | 双排序束搜索、局部同构缓存、可递归拼合，分别实验 | 384 管有可复查的局部复用和整图收敛后，再扩展到 768 管 |
 
-A、B、C 可并行。B 先给 A 一份按行、极性返回的纯数据结果。C 负责整图快照和提交，D 负责路树重验与失败证据。E 单独提交并附规则单测。下文的阈值、配额和消融方案均为实验建议。
+A、B、C 可并行。B 先给 A 一份按行、极性返回的纯数据结果。C 负责整图快照和提交，D 负责路树重验与失败证据。下文的阈值、配额和消融方案均为实验建议。
 
 ## 二、192 管的证据与可行空间
 
 ### 1. 六份运行里，宽度在哪里丢失
 
-核对了安装版与输入 SHA-256、每次运行的配置、日志、器件行表、GDS 和已有独立回读报告的对应关系。六次均为 8 行、自动宽度、M2 封顶、模拟退火（SA）布局、种群布线、关闭独立 SAT，240 秒上限，布局并行 8、每布局路由线程 3，开启 escape 和 joint feedback。四组均为 44/44/52/52 管的排列，切 8 条信号，四组排名第一的候选均缺 0 网。整图六次均由分区路径出图，回读 192 管且电气同构，严格零浮空 0/6。路线图记载已导出 LEF、未跑全库 MDRC。
+核对了安装版与输入 SHA-256、每次运行的配置、日志、器件行表、GDS 和已有独立回读报告的对应关系。六次均为 8 行、自动宽度、M2 封顶、模拟退火（SA）布局、种群布线，240 秒上限，布局并行 8、每布局路由线程 3，开启 escape 和 joint feedback。四组均为 44/44/52/52 管的排列，切 8 条信号，四组排名第一的候选均缺 0 网。整图六次均由分区路径出图，回读 192 管且电气同构，严格零浮空 0/6。路线图记载已导出 LEF、未跑全库 T7DRC。
 
 | 种子 | 各组 `min_cpp` 的最大值 | 分区候选进入整图的最小 CPP | 最终 CPP | 行·CPP | 浮空位置 | 首次 access accepted / 进程结束（秒） |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -90,7 +89,7 @@ A、B、C 可并行。B 先给 A 一份按行、极性返回的纯数据结果�
 
 | 环节 | 实际做法和适用范围 | 主要入口 |
 |---|---|---|
-| 输入和运行预算 | 解析 CDL 子电路、续行和参数，拆分多鳍指，校验两鳍 SVT、体端和供电。单行、多行分派，主预算默认 3,600 秒，独立 SAT 另有时间账 | [main](../src/io/main.cpp#L148) · [read_cdl](../src/placement/placement.cpp#L82) · [validate_n7](../src/io/gds.cpp#L147) |
+| 输入和运行预算 | 解析 CDL 子电路、续行和参数，拆分多鳍指，校验两鳍 SVT、体端和供电。单行、多行分派，主预算默认 3,600 秒 | [main](../src/io/main.cpp#L148) · [read_cdl](../src/placement/placement.cpp#L82) · [validate_n7](../src/io/gds.cpp#L147) |
 | 分块 | 单行在非电源 S/D 图上遍历分量。多行按全网栅负载区别纯扩散网，用并查集合并等价指和可配对驱动，识别交叉选通，单侧超过 8 管时按共栅和扩散亲和度拆包 | [单行分块](../src/placement/placement_blocks.cpp#L35) · [多行分块](../src/placement/h240_blocks.cpp#L74) |
 | 局部摆位 | 多行大块优先有界 Euler 式 DFS，按宽度、分栅、断口、共享和跨度保留不同端面。小块及回退走 Z3 Optimize，用阻断子句排除已试决策。局部接点用 QF_BV 联合检查 MD 状态、CM0 与落点，超时单列 | [决策入口](../src/placement/single_block.cpp#L282) · [DFS](../src/placement/euler_block.cpp#L70) · [接点](../src/tech/tsmc7/block_contacts.cpp#L11) |
 | 单行拼接与布线 | 子集 DP 状态含已放块集合、末块及方向，按宽度再线长择优。超过 14 块先按输入顺序每 8 块聚合。补充岛序、双扩散路径、翻转和断口，按宽度及边缘类别试通道约束、主干和种群布线。通道用 Z3 有限域联合选 M0 切口、M1 竖线和接点，可选 M2 主干。实印复核后压缝、对齐窄 M2 | [拼接](../src/placement/placement_blocks.cpp#L538) · [DP](../src/tech/tsmc7/block_order.hpp#L13) · [单行搜索](../src/routing/single_row_search.cpp#L217) · [通道](../src/tech/tsmc7/channel_solver.cpp#L26) |
@@ -99,9 +98,8 @@ A、B、C 可并行。B 先给 A 一份按行、极性返回的纯数据结果�
 | 双行分区 | 非电源 S/D 分量作为原子，退火平衡 N/P、切网连接度和跨度。双行独立试布，跨组网临时作端口。工作区还可横向配对。束宽 256 比较轮换顺序、位移、镜像和翻转，短名单在目标网格回放整网 | [分区代价](../src/placement/partition_tiles.cpp#L38) · [拼合](../src/placement/partition_tiles.cpp#L325) |
 | 接点与寻路 | 合并连续 PO/MD 对应的等势端组。Kruskal 以端组中心和虚拟端口生成初始树序，动态多端生长时考虑可用接点、距离和主干。多源 A* 式搜索用配对堆，检查引脚延伸和切口，冲突时重试禁用集 | [端组](../src/routing/native_rows.cpp#L233) · [MST](../src/routing/jobs_grid.cpp#L31) · [寻路](../src/routing/net_route.cpp#L133) |
 | 全局重布和反馈 | 默认种群以整网树为基因，按接入稀缺度、缺网和成本选择，交叉、变异、冲突涨价、释放阻挡网、重启和重组。PathFinder 可选。局部反馈调整接点、翻转、平移或交换，重验可继承整网 | [种群](../src/routing/search.cpp#L1108) · [反馈](../src/placement/route_feedback.cpp#L285) · [调度](../src/tech/tsmc7/multirow.cpp#L630) |
-| SAT 与局部修复 | 可选 M2 种群兜底。位向量表示资源归属，异或流编码端组根连通，按模型惰性补奇环、连通和实印长度约束。窗口冻结外部整网，C++ 回读模型复验 | [窗口](../src/routing/window_repair.cpp#L85) · [流](../runtime/h240_sat/parity.py#L6) · [细化](../runtime/h240_sat/worker.py#L263) · [解码](../src/tech/tsmc7/sat_router.cpp#L133) |
 | 物理实现 | CM0 与 VIA0 偏移有限域冲突回溯，成组孔图检查，VG/VD 冲突图二着色与求解回退，OD、CPO.R.7、轨道、供电、金属和实印连通复核。多行信号引脚需至少两个接入位置，必要时用 Z3 修整 M1 | [切口](../src/tech/tsmc7/cuts.hpp#L94) · [着色](../src/tech/tsmc7/gate_coloring.hpp#L35) · [引脚](../src/tech/tsmc7/row_access.cpp#L317) · [整图检查](../src/tech/tsmc7/multirow.cpp#L456) |
-| 输出与验收 | GDS 使用临时文件发布，LEF 从实印标签和几何生成宏，检查名称、端口方向、M2 相位和边型。行扫描按几何指纹去重，LVS 核验输入及分行供电。MDRC 编排全库夹具，统计三阶段覆盖、归因及端帽对照 | [GDS](../src/io/gds.cpp#L187) · [LEF](../runtime/h240_lef/prepare_routed_fixture.py#L126) · [LVS](../tools/evaluate_rows.py#L21) · [MDRC](MDRC.md) |
+| 输出与验收 | GDS 使用临时文件发布，LEF 从实印标签和几何生成宏，检查名称、端口方向、M2 相位和边型。行扫描按几何指纹去重，LVS 核验输入及分行供电。T7DRC 编排全库夹具，统计三阶段覆盖、归因及端帽对照 | [GDS](../src/io/gds.cpp#L187) · [LEF](../runtime/h240_lef/prepare_routed_fixture.py#L126) · [LVS](../tools/evaluate_rows.py#L21) · [T7DRC](T7DRC.md) |
 
 ## 四、按模块实施的实验
 
@@ -141,9 +139,9 @@ t 只估算组负载，不能当作宽度。保留低切网与低峰值两种分
 
 **先区分失败类型。** 安装版种子 3 的 `native.log` 第 10697、10719–10721 行，`feedback-63-0-4` 继承 49 条，54 项全部连通，M1 线端间距失败，随后引脚求解返回 `unknown`。后来通过的是另一候选 `deep-61-3-stem`。[Deep](../src/tech/tsmc7/multirow.cpp#L44) 可重试部分此类候选，但 [局部反馈](../src/placement/route_feedback.cpp#L285) 在缺网为零时退出。让金属和引脚检查返回涉事网、矩形、可换落点，专门释放相关线段。超时或 `unknown` 单独记账。
 
-**先测已有开关。** 工作区 [反馈排序](../src/placement/route_feedback.cpp#L62) 和 [局部修复](../src/tech/tsmc7/multirow.cpp#L630) 已支持 `STDGEN_FEEDBACK_REPLAY=1` 与 `STDGEN_FEEDBACK_SIDE_STEP=1`。前者在目标网格回放，后者允许缺网数相同、缺网集合与各网涉及的端组数相同且被封死端组更少时绕行一步。先做两开关的四种组合。若频繁遇到阻挡网变化但封死数相同，再保留 2–3 个不同冲突集合，禁止在相同状态间循环。
+**先测已有开关。** 工作区 [反馈排序](../src/placement/route_feedback.cpp#L62) 和 [局部修复](../src/tech/tsmc7/multirow.cpp#L630) 已支持 `T7GEN_FEEDBACK_REPLAY=1` 与 `T7GEN_FEEDBACK_SIDE_STEP=1`。前者在目标网格回放，后者允许缺网数相同、缺网集合与各网涉及的端组数相同且被封死端组更少时绕行一步。先做两开关的四种组合。若频繁遇到阻挡网变化但封死数相同，再保留 2–3 个不同冲突集合，禁止在相同状态间循环。
 
-另将 `STDGEN_JOINT_RELEASE=1` 作为独立对照。[联合释放](../src/routing/search.cpp#L729) 已能在剩 1–2 网时试探通道、释放多个占用者并重布，失败回滚。记录 `joint-release` 的目标网成功、整体提交和回滚次数，避免把临时接通误记为整图改善。
+另将 `T7GEN_JOINT_RELEASE=1` 作为独立对照。[联合释放](../src/routing/search.cpp#L729) 已能在剩 1–2 网时试探通道、释放多个占用者并重布，失败回滚。记录 `joint-release` 的目标网成功、整体提交和回滚次数，避免把临时接通误记为整图改善。
 
 **可先验证一个小问题。** [初代个体按槽位汇总](../src/routing/search.cpp#L1040)，第一轮 escape 在首次按适应度排序前就把 [队首当作最优个体](../src/routing/search.cpp#L1165)。做一个最优个体位于非首槽或追加供体的单测，比较仅在每代开始时取一次最大适应度个体和现有策略。保留其余抽样顺序，单独判断首次释放出口的收益。
 
@@ -153,17 +151,9 @@ t 只估算组负载，不能当作宽度。保留低切网与低峰值两种分
 2. 对反复失败的跨组网，列出可行接点和跨缝通道。先用带容量的最小费用流或匹配做排序，再按冲突关系选择互容方案。把经重验的局部树收缩为可撤销的锚点，重接跨缝部分，遇阻逐级解冻。最终统一验端口、掩模、间距及整网连通。可参考 [NVCell 2 的引脚密度和动态引脚分配](https://research.nvidia.com/publication/2023-03_nvcell-2-routability-driven-standard-cell-layout-advanced-nodes-lattice-graph) 及 [BonnCell 的 Steiner 树组合优化](https://www.or.uni-bonn.de/~hougardy/paper/7nmBonnCell_OR_Report.pdf)。
 3. [多行寻路](../src/routing/net_route.cpp#L132) 对每节点保留单一最低代价，终点的 [引脚检查](../src/routing/net_route.cpp#L579) 却依赖整条路径，目标集合中心距离也未必是到最近可用点的下界。对重复失败的网才试每节点多标签，区分进入方向、近端切口和引脚可延展性。用小图无启发搜索做对照，统计多找回的路径、耗时和峰值内存。
 
-### E · SAT 与原生几何的差分测试
+### E · 384 / 768 管如何扩展
 
-**发现一组可复现的编码差异。** 两个属于不同网的方形 VIA0，列和轨道分别为 (2,2)、(4,4)，M1 充分覆盖，两个横向偏移各取 `{0, −5, +5}`，坐标单位为 0.5 nm。零偏移时边距 `dx=74, dy=40`。[Python 编码](../runtime/h240_sat/worker.py#L150) 在该对角情形采用半径 100，`74²+40²=7076 < 10000`，禁止同时选中。离线编译调用 [native_via_pair_ok](../src/tech/tsmc7/cuts.hpp#L32) 并对照 Python 判式，九组偏移 C++ 全允许，Python 全禁止。[原生规则](../src/tech/tsmc7/physical_tracks.hpp#L124)、[SAT 解码](../src/tech/tsmc7/sat_router.cpp#L208) 和 [边界单测](../tests/unit/native_tracks.cpp#L1651) 可相互核对。这个差异可能导致 SAT 漏解，只验证了双孔约束，未证明整个实例可解。六次 192 管基线关闭了 SAT。
-
-建议先加跨语言差分单测，再由 C++ 按实际 M1 包围、同网或异网关系生成 3×3 兼容表供 worker 使用。保留未知归属、包围不足、成组孔和 T0 约束，检查冻结偏移、跨行、边界前后半纳米及原有冲突表。物理约束修正独立提交。
-
-**局部求解另做实验。** [窗口入口](../src/routing/native_rows.cpp#L444) 依赖 SAT 兜底开关，要求缺 1–3 网或已全连但仍有切口异常，当前分区入口要求关闭同一开关。直接打开会同时改变布局来源。建议新增独立、受主预算约束的局部调用，只处理少数缺网和阻挡网。[冻结窗口](../src/routing/window_repair.cpp#L134) 仍沿用整图坐标和任务，[奇偶流](../runtime/h240_sat/parity.py#L14) 的位宽还依赖全体端组。逐步改成有边界锚点和规则影响范围的局部图，验证冻结区不变，合回全图复核。可参考 [SP&R 的局部化、对称性消除和动态引脚分配](https://cseweb.ucsd.edu/classes/fa23/cse248-a/papers/cells/SMT-Based.pdf)。
-
-### F · 384 / 768 管如何扩展
-
-**先明确哪些入口会被调用。** 在 SA、种群路由、自动宽度、关闭 SAT 兜底时，审查版本有两条分区路径。令 R 为物理行数，N 为器件数，g 为分组数。
+**先明确哪些入口会被调用。** 在 SA、种群路由、自动宽度时，审查版本有两条分区路径。令 R 为物理行数，N 为器件数，g 为分组数。
 
 | 路径 | 入口条件 | 三档样本 |
 |---|---|---|
@@ -203,6 +193,6 @@ t 只估算组负载，不能当作宽度。保留低切网与低峰值两种分
 
 每轮按来源、行数、实印 CPP 统计生成、预检、回放、提交、整图试布、全连、引脚及实印通过、回读电气、严格零浮空、LEF 的分子和分母。区分空任务、不可行、超时和未知。按种子配对列成功数、共同成功样本的面积差、首解及最终耗时、M1/M2 长度、过孔、引脚接入数和峰值内存。线程累计秒与实际耗时分开。仅在相同负载、提取寄生和时序分析条件下报告频率收益。
 
-调度实验直接使用安装版 `./bin/MGen` 或 [row_sweep 的 configured 模式](../tools/row_sweep.py#L72)。`enumerate` 会打开备选输出，从而关闭 [常规精修](../src/tech/tsmc7/multirow.cpp#L933)。先冻结当前工作区版本作为对照，再逐项改动，避免把其他并行开发的收益计入本次实验。
+调度实验直接使用安装版 `./bin/T7Gen` 或 [row_sweep 的 configured 模式](../tools/row_sweep.py#L72)。`enumerate` 会打开备选输出，从而关闭 [常规精修](../src/tech/tsmc7/multirow.cpp#L933)。先冻结当前工作区版本作为对照，再逐项改动，避免把其他并行开发的收益计入本次实验。
 
-所有生成决策只依赖拓扑、工艺和几何。改动 `src/` 或 CMake 后执行 [README 构建回归](../README.md)，Release 加 `-Wall -Wextra -Wpedantic` 零警告编译、全部五个 H240 C++ 测试通过、`cmake --install <build> --prefix .` 后用本地安装版冒烟，保持默认主预算 3,600 秒。正式 [MDRC](MDRC.md) 使用本次待测 GDS 和 LEF 运行 `qualification/h240/run_h240_fixture.sh --full-library`，核对 `run.json`、`coverage-1122.csv`、`final-attribution.csv`、`endcap-controls.csv`、`summary.json`。本次审查没有新跑整图生成或 MDRC。
+所有生成决策只依赖拓扑、工艺和几何。改动 `src/` 或 CMake 后执行 [README 构建回归](../README.md)，Release 加 `-Wall -Wextra -Wpedantic` 零警告编译、全部五个 H240 C++ 测试通过、`cmake --install <build> --prefix .` 后用本地安装版冒烟，保持默认主预算 3,600 秒。正式 [T7DRC](T7DRC.md) 使用本次待测 GDS 和 LEF 运行 `qualification/h240/run_h240_fixture.sh --full-library`，核对 `run.json`、`coverage-1122.csv`、`final-attribution.csv`、`endcap-controls.csv`、`summary.json`。本次审查没有新跑整图生成或 T7DRC。

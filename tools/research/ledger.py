@@ -19,10 +19,10 @@ STATES = {"task": "planned running blocked paused done cancelled".split(),
 
 
 def default_home():
-    path = os.getenv("MGEN_RESEARCH_HOME")
+    path = os.getenv("T7GEN_RESEARCH_HOME", os.getenv("MGEN_RESEARCH_HOME"))
     if path:
         if not Path(path).is_absolute():
-            raise ValueError("MGEN_RESEARCH_HOME must be absolute")
+            raise ValueError("T7GEN_RESEARCH_HOME must be absolute")
         return Path(path)
     git = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=ROOT,
                          text=True, capture_output=True)

@@ -1,7 +1,7 @@
 #pragma once
 #include "core.hpp"
 #include <string_view>
-namespace stdgen::placement::paired {
+namespace t7gen::placement::paired {
 using Ends = std::array<std::string_view,2>;
 
 // Each column keeps its original gate pair. Only the two cut ends change

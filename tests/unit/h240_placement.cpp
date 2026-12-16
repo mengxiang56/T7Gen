@@ -28,7 +28,7 @@
 #include "placement/area_seeds.hpp"
 #include <iostream>
 
-using namespace stdgen;
+using namespace t7gen;
 namespace {
 void require(bool ok,const char* message) {
     if (!ok) throw std::logic_error(message);
@@ -908,7 +908,7 @@ void sa_packing() {
     PlacementFeedback feedback{std::chrono::steady_clock::time_point::max(),{}};
     auto run=[&](const std::set<placement::PackingKey>& seen) {
         return placement::sa_candidates(cell,blocks,{0,0,0,1},cfg,feedback,
-                                        std::stoul(std::getenv("STDGEN_SEED")),4,seen);
+                                        std::stoul(std::getenv("T7GEN_SEED")),4,seen);
     };
     auto pool=run({}), repeat=run({});
     require(!pool.empty() && pool.size()==repeat.size(),"unstable SA archive");
@@ -938,7 +938,7 @@ void sa_packing() {
     }
     for (const auto& c2:run(seen)) require(!seen.count(c2.key),"resubmitted mirror or previous packing");
     cfg.negotiated_routing=false;
-    const unsigned seed=std::stoul(std::getenv("STDGEN_SEED"));
+    const unsigned seed=std::stoul(std::getenv("T7GEN_SEED"));
     const auto base=placement::sa_candidates(cell,blocks,{0,0,0,1},cfg,feedback,seed,2,{});
     const auto alternative=placement::sa_candidates(cell,blocks,{0,0,0,1},cfg,feedback,seed,1,
                                                      {base.at(0).key},true);
@@ -978,8 +978,7 @@ void multirow_sa_dispatch() {
     require(fanout.size()==1 && fanout[0].fanout_cost<base[1].fanout_cost,
             "three-row fanout search finds a distinct lower-demand packing");
 
-    for (bool sat:{false,true}) {
-        cfg.sat_fallback=sat;
+    {
         PlacementFeedback feedback{deadline,{}};
         std::set<placement::PackingKey> submitted;
         auto batch=placement::sa_layouts(cell,blocks,rows,cfg,feedback,2,submitted);
@@ -1002,7 +1001,6 @@ void multirow_sa_dispatch() {
         require(remaining.size()>1 && submitted.size()==2,"singleton packing retains its phases");
         require(placement::sa_layouts(cell,blocks,rows,cfg,feedback,2,submitted).empty(),"order quota exhausted");
     }
-    cfg.sat_fallback=false;
     cfg.negotiated_routing=true;
     std::set<placement::PackingKey> submitted;
     auto layouts=placement::sa_layouts(cell,blocks,rows,cfg,budget,2,submitted);
@@ -2065,13 +2063,13 @@ void paired_route_feedback() {
     PlacementFeedback feedback{std::chrono::steady_clock::time_point::max(),{}};
     placement::RouteConflict witness{1,{{"branch1",0,6,n7::global_track(1,4),1,true,{"g"}}}};
     std::optional<std::string> saved;
-    if (auto old=std::getenv("STDGEN_JOINT_FEEDBACK")) saved=old;
-    setenv("STDGEN_JOINT_FEEDBACK","0",1);
+    if (auto old=std::getenv("T7GEN_JOINT_FEEDBACK")) saved=old;
+    setenv("T7GEN_JOINT_FEEDBACK","0",1);
     auto baseline=feedback.repair_candidates(cell,cfg,p,witness,{},feedback.deadline);
-    setenv("STDGEN_JOINT_FEEDBACK","1",1);
+    setenv("T7GEN_JOINT_FEEDBACK","1",1);
     auto candidates=feedback.repair_candidates(cell,cfg,p,witness,{},feedback.deadline);
-    if (saved) setenv("STDGEN_JOINT_FEEDBACK",saved->c_str(),1);
-    else unsetenv("STDGEN_JOINT_FEEDBACK");
+    if (saved) setenv("T7GEN_JOINT_FEEDBACK",saved->c_str(),1);
+    else unsetenv("T7GEN_JOINT_FEEDBACK");
     require(!baseline.empty() && candidates.size()>baseline.size() &&
             candidates.front().demand==baseline.front().demand,"paired search displaced incumbent choice");
     auto devices=[](const Placement& q) {
@@ -2105,7 +2103,7 @@ int main() {
     route_feedback_loop();
     contact_feedback_candidates();
     paired_route_feedback();
-    setenv("STDGEN_SEED","1",1);
+    setenv("T7GEN_SEED","1",1);
     area_seeds();
     cone_reuse();
     tile_partition();

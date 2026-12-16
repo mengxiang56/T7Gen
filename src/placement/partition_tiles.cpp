@@ -22,7 +22,7 @@
 #include <set>
 #include <string_view>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 using Clock=Config::Clock;
 bool tiles::stopped(const PlacementFeedback& feedback) {
     return Clock::now()>=feedback.deadline || (feedback.cancelled && feedback.cancelled());
@@ -328,7 +328,7 @@ std::vector<Profile> tile_pool(const Cell& cell,Config cfg,const PlacementFeedba
     auto assess=[&](Profile& tile,n7::RouteEffort effort,int ms) {
         if (stopped(budget)) return;
         auto until=std::min(budget.deadline,Clock::now()+std::chrono::milliseconds(ms));
-        auto nets=n7::route_whole(cell,tile.p,cfg,seed,until,nullptr,nullptr,nullptr,{},nullptr,effort);
+        auto nets=n7::route_whole(cell,tile.p,cfg,seed,until,{},effort);
         size_t missed=nets.empty() ? cell.devices.size():std::count_if(nets.begin(),nets.end(),
                                      [](const NetRoute& n){return !n.connected;});
         if (tile.p.route_seeds && tile.missing<missed) return;
@@ -540,7 +540,7 @@ bool combine(const Cell& cell,const Config& cfg,const PlacementFeedback& budget,
         auto test=p;
         test.plan_contacts=test.extend_pode=true;
         RouteConflict conflict;
-        n7::route_whole(cell,test,cfg,0,budget.deadline,nullptr,nullptr,nullptr,{},nullptr,
+        n7::route_whole(cell,test,cfg,0,budget.deadline,{},
             n7::RouteEffort::Replay,nullptr,&conflict,p.route_seeds.get());
         ranked.emplace(cost-2000*int(conflict.inherited),std::move(p));
     }
@@ -567,7 +567,7 @@ bool combine(const Cell& cell,const Config& cfg,const PlacementFeedback& budget,
 
 void partition_tiles(const Cell& cell,const Config& cfg,const PlacementFeedback& budget,const Publish& publish) {
     using namespace tiles;
-    if (cfg.rows<2 || cfg.rows%2 || cfg.negotiated_routing || cfg.sat_fallback || cfg.fixed_width_nm ||
+    if (cfg.rows<2 || cfg.rows%2 || cfg.negotiated_routing || cfg.fixed_width_nm ||
         cell.devices.size()<64 || stopped(budget)) return;
     const bool grid=cell.devices.size()>size_t(cfg.rows)*40;
     // Split wide bands horizontally until each leaf fits the ordinary
@@ -576,7 +576,7 @@ void partition_tiles(const Cell& cell,const Config& cfg,const PlacementFeedback&
     if (grid && !hierarchical && cell.devices.size()>size_t(cfg.rows)*80) return;
     if (hierarchical && cell.devices.size()>size_t(cfg.rows)*160) return;
     unsigned seed=1;
-    if (const char* env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
+    if (const char* env=std::getenv("T7GEN_SEED")) seed=std::stoul(env);
     auto parts=cfg.rows>=4 ? fusion_tiles(cell,cfg.rows/2,seed,budget) : std::vector<Cell>{};
     if (cfg.rows>=4 && (parts.empty() || cfg.rows>4)) {
         auto cones=cone_tiles(cell,cfg.rows/2,seed,budget);

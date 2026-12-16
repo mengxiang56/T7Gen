@@ -4,16 +4,18 @@
 
 ## 已实现的阶段回放（2026-12-13，schema 2）
 
-在实验包目录执行。每次使用独立目录，`MGEN_BIN` 指向采集时的同一可执行文件，`RECORD` 取日志中 `snapshot ... file=` 的完整文件名。快照含器件、网名及工艺数据，随实验归档到本机台账。导入包后另用 `memory.py attach` 存快照和二进制，见[本轮交接](handoffs/2026-12-13-replay.md)。
+以下命令适用于 T7Gen。回放更名前的归档时，使用采集版程序及其原始环境变量，见[历史示例](handoffs/2026-12-16-compression.md)。
+
+在实验包目录执行。每次使用独立目录，`T7GEN_BIN` 指向采集时的同一可执行文件，`RECORD` 取日志中 `snapshot ... file=` 的完整文件名。快照含器件、网名及工艺数据，随实验归档到本机台账。导入包后另用 `memory.py attach` 存快照和二进制，见[本轮交接](handoffs/2026-12-13-replay.md)。
 
 ```bash
-STDGEN_SEED=1 STDGEN_LAYOUT_WORKERS=1 STDGEN_ROUTE_THREADS=1 MGEN_SNAPSHOT_DIR=snapshots "$MGEN_BIN" config.json 0
-MGEN_RECHECK="snapshots/$RECORD" "$MGEN_BIN" config.json 0
-STDGEN_ROUTE_THREADS=1 MGEN_RECHECK="snapshots/$RECORD" MGEN_RETRY_MS=5000 MGEN_SNAPSHOT_DIR=retry "$MGEN_BIN" config.json 0
+T7GEN_SEED=1 T7GEN_LAYOUT_WORKERS=1 T7GEN_ROUTE_THREADS=1 T7GEN_SNAPSHOT_DIR=snapshots "$T7GEN_BIN" config.json 0
+T7GEN_RECHECK="snapshots/$RECORD" "$T7GEN_BIN" config.json 0
+T7GEN_ROUTE_THREADS=1 T7GEN_RECHECK="snapshots/$RECORD" T7GEN_RETRY_MS=5000 T7GEN_SNAPSHOT_DIR=retry "$T7GEN_BIN" config.json 0
 ```
 
 - 关闭时跳过记录。开启后每份 JSON 自包含，文件名是内容 SHA-256，临时文件同步后通过硬链接发布。同名对象逐字节核对。只取完整的 `.json`。遇 `snapshot incomplete` 时查日志，不能把缺失记录当作搜索失败。配置、CDL 按原始字节核对，另验程序、单元序号、工艺、层数和单位。构建来源、资源与计时见实验计划及附件。
-- 单行记录最终候选，重画并比较几何。多行限自动布局的 population、关闭独立 SAT，记录有路由结果的 screen、feedback、deep。核对原器件及方向、实印宽度、器件矩形、端子域、生成树、障碍、CPO 对、强制切口、路树分支、占用、缺网、接点阻挡与切口见证的最终占用者。输入与输出路树分列。树坐标为路由器内部 x/y/z/col，y 除 18 得轨号，实印矩形单位 0.5 nm。截止时按当时采纳的供体索引复查，避免额外时间改变继承数量。
+- 单行记录最终候选，重画并比较几何。多行限自动布局的 population，记录有路由结果的 screen、feedback、deep。核对原器件及方向、实印宽度、器件矩形、端子域、生成树、障碍、CPO 对、强制切口、路树分支、占用、缺网、接点阻挡与切口见证的最终占用者。输入与输出路树分列。树坐标为路由器内部 x/y/z/col，y 除 18 得轨号，实印矩形单位 0.5 nm。截止时按当时采纳的供体索引复查，避免额外时间改变继承数量。
 - 重验成功返回 0。多行可设 1–45000 毫秒，在总截止时间内将重验通过的森林送给同一 Deep 实现，写带父哈希的子快照。续试只生成研究记录。单次重验成功不构成成品入围，成品仍需正常生成、GDS 回读和 LEF。
 - E26-v2 388 份通过。早期 E26-capture、E26-pair 等使用各自归档程序，旧格式没有继承子集，部分反馈重验失败，见各自 verification.json。R05 未结部分包括拼接前所有来源的排名轨迹、采样限额、工作量和随机流、单行失败过程。已用 Linux prlimit 限制单文件为 512 字节，验证进程在发布前中断时不产生残缺 JSON，残片不能通过回放，重试可正常发布。历史 trial 49/54/55 仍只有日志。
 

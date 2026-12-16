@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <set>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 // Keep an entire tree only if every landing moves by the same amount.
 // A shift may invalidate a via, pin or boundary pad even in that case.
@@ -153,7 +153,7 @@ static void project_cold_start(const Cell& cell,const Config& cfg,Placement& p,
     auto moved=n7::relocate_trees(*in,*donors);
     if (!moved || Config::Clock::now()>=end) return;
     RouteConflict replay;
-    n7::route_whole(cell,p,cfg,0,end,nullptr,nullptr,nullptr,in,nullptr,
+    n7::route_whole(cell,p,cfg,0,end,in,
                     n7::RouteEffort::Replay,nullptr,&replay,donors.get());
     if (!replay.inherited || Config::Clock::now()>=end) return;
     for (const auto& site:replay.sites) if (site.sealed) return;
@@ -205,7 +205,7 @@ std::vector<Placement> refinement_batch(const Cell& cell,const Config& cfg,const
             if (n7::relocate_trees(*in,*donors)) p.route_seeds=std::move(donors);
         }
         RouteConflict replay;
-        n7::route_whole(cell,p,cfg,0,end,nullptr,nullptr,nullptr,in,nullptr,
+        n7::route_whole(cell,p,cfg,0,end,in,
                         n7::RouteEffort::Replay,nullptr,&replay,p.route_seeds.get());
         auto demand=n7::repair_demand(*in,*p.route_seeds);
         // Compare global cut load and access scarcity together. A candidate
@@ -241,4 +241,4 @@ std::vector<Placement> refinement_batch(const Cell& cell,const Config& cfg,const
                " inherited=",order.empty()?0:-std::get<2>(order.front().first));
     return result;
 }
-} // namespace stdgen::placement
+} // namespace t7gen::placement

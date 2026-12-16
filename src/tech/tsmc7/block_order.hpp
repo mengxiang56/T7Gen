@@ -6,7 +6,7 @@
 #include <tuple>
 #include <set>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // For a fixed set of one-row block layouts the cost of adding a block
 // depends only on the placed subset, its right boundary and orientation.
 // Wire span is the integral of the number of signal nets crossing each cut.

@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SOLVER = ROOT / 'libs/libz3.so.4.13'
-LIB = Path('lib/stdgen') / SOLVER.name
+LIB = Path('lib/t7gen') / SOLVER.name
 
 
 def sha256(path):
@@ -22,7 +22,7 @@ def sha256(path):
 
 def check(build, work):
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(('LD_', 'STDGEN_', 'MGEN_', 'DESTDIR'))}
+           if not k.startswith(('LD_', 'T7GEN_', 'STDGEN_', 'MGEN_', 'DESTDIR'))}
 
     def install(prefix, component=None, reject=None):
         cmd = ['cmake', '--install', build, '--prefix', prefix]
@@ -35,10 +35,13 @@ def check(build, work):
             assert result.returncode == 0, result.stderr
 
     def smoke(prefix, library, search=None):
-        variables = dict(env, STDGEN_SEED='1')
+        variables = dict(env, T7GEN_SEED='1')
         if search:
             variables['LD_LIBRARY_PATH'] = str(search)
-        binary = prefix/'bin/MGen'
+        binary = prefix/'bin/T7Gen'
+        for alias in ('MGen', 'StdGen', 'stdgen-rebuilt'):
+            assert (binary.parent/alias).samefile(binary)
+        assert (binary.parent/'h240_lef/prepare_routed_fixture.py').is_file()
         deps = subprocess.check_output(['ldd', binary], text=True, env=variables)
         line, = [line for line in deps.splitlines() if SOLVER.name in line]
         resolved = line.split('=>', 1)[1].rsplit(' (', 1)[0].strip()
@@ -48,7 +51,7 @@ def check(build, work):
                 shutil.copyfile(ROOT/'tests/fixtures/h240_nand2'/name, Path(d)/name)
             subprocess.run([binary, 'nand2.json', '0'], cwd=d, env=variables, check=True,
                            stdout=subprocess.DEVNULL, timeout=180)
-            assert (Path(d)/'MGEN_NAND2.gds2').stat().st_size > 0
+            assert (Path(d)/'T7GEN_NAND2.gds2').stat().st_size > 0
 
     original = sha256(SOLVER)
     shared = work/'experiment A'

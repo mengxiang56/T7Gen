@@ -5,7 +5,7 @@
 #include <string_view>
 #include <tuple>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 struct SignalCounts { int signals,crossings; };
 // Count inter-row signals once per net, including when multiple
 // fingers span more than two rows. Supply rails do not need handoff.

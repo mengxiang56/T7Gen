@@ -66,14 +66,12 @@ feedback-route trial=81 variant=3 step=1 option=0 prior_missing=1 prior_jobs=25 
         result = self.parse("""route-result trial=1 variant=0 jobs=1 disconnected=2
 route-result trial=2 variant=4 jobs=3 disconnected=2 deep-route trial=1 variant=3 seconds=1e-4 jobs=2 disconnected=0
 access rejected deep-1-3 predicate=blocked
-1.7 access accepted sat-2-4
-async-sat-result status=0 seconds=0.1
+1.7 access accepted native-2-4-stem
 """)
         self.assertEqual(result["malformed"], 1)
         self.assertEqual(result["best"]["stage"], "deep")
         self.assertEqual(result["full_hits"], 1)
-        self.assertEqual(result["sat_solved"], 1)
-        self.assertEqual(result["access_accepted"][0]["id"], "sat-2-4")
+        self.assertEqual(result["access_accepted"][0]["id"], "native-2-4-stem")
         self.assertEqual(result["first_access_wall_s"], 1.7)
         self.assertEqual(result["access_accepted"][0]["trial"], 2)
         self.assertEqual(result["access_rejects"], 1)
@@ -94,9 +92,9 @@ async-sat-result status=0 seconds=0.1
         generator.chmod(0o700)
         cdl = self.root / "source.cdl"
         cdl.write_text(".subckt x a\n.ends x\n")
-        worker = self.root / "h240_sat" / "worker.py"
-        worker.parent.mkdir()
-        worker.write_text("# test")
+        exporter = self.root / "h240_lef" / "prepare_routed_fixture.py"
+        exporter.parent.mkdir()
+        exporter.write_text("# test")
         cfg = dict(para=dict(H240_FIXED_WIDTH_NM=228), paths=dict(cdlPath="../source.cdl"))
         for mode in ("configured", "enumerate"):
             root = self.root / mode
@@ -109,8 +107,8 @@ async-sat-result status=0 seconds=0.1
             self.assertEqual(launch["config_sha256"], sha256(run / "config.json"))
             self.assertEqual(launch["generator_sha256"], sha256(generator))
             self.assertEqual(launch["cdl_sha256"], sha256(cdl))
-            self.assertEqual(launch["runtime_sha256"]["h240_sat/worker.py"], sha256(worker))
-            self.assertEqual(launch["environment"]["STDGEN_SEED"], "3")
+            self.assertEqual(launch["runtime_sha256"]["h240_lef/prepare_routed_fixture.py"], sha256(exporter))
+            self.assertEqual(launch["environment"]["T7GEN_SEED"], "3")
             para = json.loads((run / "config.json").read_text())["para"]
             for key in ("H240_ROUTE_ALTERNATIVES", "H240_KEEP_WIDTH_STEPS"):
                 self.assertEqual(para.get(key), 1 if mode == "enumerate" else None)

@@ -1,7 +1,7 @@
 #pragma once
 #include "tech/tsmc7/layout.hpp"
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 inline std::pair<int,int> od_edge_setbacks(const RowGeometry& g,int w,int bottom) {
     int left=w,right=w;
     for (const auto& b:g.boxes) if (b.layer==6 && b.mask==0 && b.bottom==bottom) {

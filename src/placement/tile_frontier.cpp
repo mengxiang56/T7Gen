@@ -9,7 +9,7 @@
 #include <random>
 #include <string_view>
 
-namespace stdgen::placement::tiles {
+namespace t7gen::placement::tiles {
 using Clock=Config::Clock;
 // At each physical seam, preserve a small frontier of *routed* partial
 // stacks. A net is an interface pin exactly while its other users lie
@@ -81,7 +81,7 @@ static void repair_frontier(const Cell& active,const Config& local,std::vector<P
         tasks.push_back(std::async(std::launch::async,[&,candidate=&item,start=seed++](){
             auto& p=candidate->p;
             auto end=std::min(budget.deadline,Clock::now()+std::chrono::milliseconds(1400+int(active.devices.size())*3));
-            auto routes=n7::route_whole(active,p,local,start,end,nullptr,nullptr,nullptr,{},nullptr,
+            auto routes=n7::route_whole(active,p,local,start,end,{},
                                           n7::RouteEffort::Assemble,nullptr,nullptr,p.route_seeds.get());
             if (routes.empty()) return;
             auto missed=size_t(std::count_if(routes.begin(),routes.end(),[](auto& r){return !r.connected;}));
@@ -195,8 +195,7 @@ void grow_stack(const Cell& cell,const Config& cfg,const std::vector<Cell>& part
                 auto& p=probe.p;
                 auto deadline=std::min(budget.deadline,Clock::now()+std::chrono::milliseconds(
                     broad ? 180+int(active.devices.size()) : (i+1==n?800:160)+2*int(active.devices.size())));
-                auto routes=n7::route_whole(active,p,local,start,deadline,nullptr,nullptr,nullptr,
-                                probe.inputs,nullptr,broad ? n7::RouteEffort::Connect:n7::RouteEffort::Assemble,nullptr,nullptr,p.route_seeds.get());
+                auto routes=n7::route_whole(active,p,local,start,deadline,probe.inputs,broad ? n7::RouteEffort::Connect:n7::RouteEffort::Assemble,nullptr,nullptr,p.route_seeds.get());
                 size_t missed=routes.empty() ? active.devices.size():size_t(std::count_if(routes.begin(),routes.end(),
                     [](const auto& r){return !r.connected;}));
                 if (!routes.empty()) p.route_seeds=std::make_shared<const std::vector<NetRoute>>(std::move(routes));
@@ -465,7 +464,7 @@ void grow_columns(const Cell& cell,const Config& cfg,const std::vector<Cell>& pa
             if (stopped(budget)) return;
             tests.push_back(std::async(std::launch::async,[&,p=std::move(p),start=seed++]() mutable {
                 auto deadline=std::min(budget.deadline,Clock::now()+std::chrono::milliseconds(repeated ? 1200+3*active.devices.size():240+active.devices.size()));
-                auto routes=n7::route_whole(active,p,cfg,start,deadline,nullptr,nullptr,nullptr,{},nullptr,
+                auto routes=n7::route_whole(active,p,cfg,start,deadline,{},
                                             n7::RouteEffort::Connect,nullptr,nullptr,p.route_seeds.get());
                 size_t missed=routes.empty()?active.devices.size():size_t(std::count_if(routes.begin(),routes.end(),[](auto& r){return !r.connected;}));
                 if (!routes.empty()) p.route_seeds=std::make_shared<const std::vector<NetRoute>>(std::move(routes));
@@ -495,4 +494,4 @@ void grow_columns(const Cell& cell,const Config& cfg,const std::vector<Cell>& pa
     publish(std::move(out));
 }
 
-} // namespace stdgen::placement::tiles
+} // namespace t7gen::placement::tiles

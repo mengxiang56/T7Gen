@@ -11,7 +11,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Optional journal for automatic native row searches. A completed, disconnected
 // population attempt can be skipped. Connected candidates always run live gates.
 class SearchCheckpoint {
@@ -40,7 +40,7 @@ class SearchCheckpoint {
     static Point point(const Json& p) {return {p.at(0),p.at(1),p.at(2),p.at(3)};}
 public:
     SearchCheckpoint(const Cell& cell,const Config& cfg) {
-        const auto* dir=std::getenv("STDGEN_SEARCH_CHECKPOINT");
+        const auto* dir=std::getenv("T7GEN_SEARCH_CHECKPOINT");
         if (!dir || !*dir) return;
         if (cfg.negotiated_routing || !cfg.fixed_devices.empty())
             throw std::runtime_error("search checkpoint requires automatic population placement");
@@ -52,12 +52,9 @@ public:
         auto binary=std::filesystem::read_symlink("/proc/self/exe");
         bind(root/"generator",contents(binary));
         bind(root/"netlist.cdl",contents(cfg.cdl));
-        if (cfg.sat_fallback)
-            for (auto& e:std::filesystem::directory_iterator(binary.parent_path()/"h240_sat"))
-                if (e.path().extension()==".py") bind(root/e.path().filename(),contents(e.path()));
-        bind(root/"settings.json",Json({{"version",1},{"rows",cfg.rows},{"cap",cfg.max_metal_layer},
+        bind(root/"settings.json",Json({{"version",2},{"rows",cfg.rows},{"cap",cfg.max_metal_layer},
             {"width",cfg.fixed_width_nm},{"static_m0",cfg.static_m0_protection},
-            {"library",cfg.library_neighbors},{"sat",cfg.sat_fallback}}).dump());
+            {"library",cfg.library_neighbors}}).dump());
     }
     ~SearchCheckpoint() {if (lock_fd>=0) close(lock_fd);}
     Path layout(const Placement& p) {
@@ -132,15 +129,6 @@ public:
                   {"nets",encode_routes(nets)}};
         rec["disconnected"]=std::count_if(nets.begin(),nets.end(),[](const auto& net){return !net.connected;});
         publish(file,rec.dump());
-    }
-    static Path sat_file(const Path& dir,const Placement& p) {
-        return dir.empty()?Path{}:dir/(mode(p)+"-sat.json");
-    }
-    static bool proved_unsat(const Path& path) {
-        return !path.empty() && std::filesystem::exists(path) && Json::parse(contents(path)).at("unsat")==true;
-    }
-    static void sat_result(const Path& file,bool unsat,int status,double seconds,const std::string& detail) {
-        if (!file.empty()) publish(file,Json({{"unsat",unsat},{"status",status},{"seconds",seconds},{"detail",detail}}).dump());
     }
 };
 }

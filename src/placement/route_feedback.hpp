@@ -3,9 +3,9 @@
 #include <atomic>
 #include <memory>
 
-namespace stdgen::n7 {struct RowRouteInputs;}
+namespace t7gen::n7 {struct RowRouteInputs;}
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 
 // Columns are on the router's half-CPP grid. Track numbers are global,
 // including the mirror of each odd row. Names are electrical identities.

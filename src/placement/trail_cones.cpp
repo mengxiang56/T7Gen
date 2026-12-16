@@ -6,7 +6,7 @@
 #include <queue>
 #include <set>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 std::vector<int> repeated_port_cones(const Cell& cell) {
     // Bipartite graph. Parallel incidences retain multiplicity and D/S
     // exchange does not change an edge label. Ignore rail and body hubs.

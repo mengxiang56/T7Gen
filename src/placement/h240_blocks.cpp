@@ -6,7 +6,7 @@
 #include <set>
 #include <tuple>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 constexpr size_t side_limit=8;
 bool signal(const std::string& net) {

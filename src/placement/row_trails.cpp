@@ -8,7 +8,7 @@
 #include <numeric>
 #include <random>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 using Clock=std::chrono::steady_clock;
 struct Edge { int drain,gate,source,cone; };
@@ -318,7 +318,7 @@ std::vector<Placement> row_trail_candidates(const Cell& cell,const Config& cfg,c
     Graph graph(cell);
     if (graph.sides[0].empty() || graph.sides[1].empty()) return {};
     unsigned seed=1;
-    if (const char* env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
+    if (const char* env=std::getenv("T7GEN_SEED")) seed=std::stoul(env);
     std::mt19937 rng(seed);
     for (int i=0;i<samples;++i) {
         if (stop()) return {};
@@ -359,7 +359,7 @@ std::vector<Placement> row_trail_candidates(const Cell& cell,const Config& cfg,c
             contour.extend_pode=true;
             bool rejected=false;
             auto inputs=n7::prepare_row_route(cell,contour,cfg,rejected);
-            for (int r=0;!inputs && !cfg.sat_fallback && r<cfg.rows;++r) {
+            for (int r=0;!inputs && r<cfg.rows;++r) {
                 contour.signal_bridge_row=r;
                 inputs=n7::prepare_row_route(cell,contour,cfg,rejected);
             }

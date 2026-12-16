@@ -8,7 +8,7 @@
 #include <set>
 #include <thread>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 std::optional<Placement> service_producers(const PlacementFeedback& feedback,const std::vector<Producer>& producers,
                                            const Contract& contract) {
     using Clock=Config::Clock;
@@ -23,7 +23,6 @@ std::optional<Placement> service_producers(const PlacementFeedback& feedback,con
             for (const auto& batch:ready) width=std::min(width,batch.layouts[batch.cursor].width);
             return width;
         }
-        bool finish_seeds=false;
         Clock::duration consumed{};
         bool done=false;
     };
@@ -54,13 +53,6 @@ std::optional<Placement> service_producers(const PlacementFeedback& feedback,con
             try {
                 PlacementFeedback budget{deadline,{}};
                 budget.cancelled=cancelled;
-                if (feedback.finish_seed_batch) budget.finish_seed_batch=[&,i]() -> std::optional<Placement> {
-                    std::unique_lock lock(mutex);
-                    lanes[i].finish_seeds=true;
-                    wake.notify_all();
-                    wake.wait_until(lock,deadline,[&]{return cancelled() || !lanes[i].finish_seeds;});
-                    return {};
-                };
                 producers[i](budget,[&](std::vector<Placement> batch) {
                     if (batch.empty()) return;
                     std::stable_sort(batch.begin(),batch.end(),[](const auto& a,const auto& b){return a.width<b.width;});
@@ -116,28 +108,13 @@ std::optional<Placement> service_producers(const PlacementFeedback& feedback,con
                                 wake.notify_all();
                             }
                         }
-                        ready=ready || !lane.ready.empty() || lane.finish_seeds;
+                        ready=ready || !lane.ready.empty();
                         done=done && lane.done;
                     }
                     return ready || done;
                 });
                 if (error) std::rethrow_exception(error);
                 if (cancelled()) break;
-                auto finished=std::find_if(lanes.begin(),lanes.end(),[](const auto& lane){
-                    return lane.finish_seeds && lane.ready.empty();
-                });
-                if (finished!=lanes.end()) {
-                    const bool pending=!accepted;
-                    if (pending) {
-                        lock.unlock();
-                        accepted=feedback.finish_seed_batch();
-                        lock.lock();
-                    }
-                    finished->finish_seeds=false;
-                    wake.notify_all();
-                    if (pending && accepted) break;
-                    continue;
-                }
                 bool ready=false;
                 // Reserve a service wave for the least-served ready producer
                 // per worker-width cycle. Other waves prefer smaller contours.

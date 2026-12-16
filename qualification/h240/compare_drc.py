@@ -1,4 +1,4 @@
-"""Compare Calibre ASCII markers from the N7 control and MGen on the same grid."""
+"""Compare Calibre ASCII markers from the N7 control and T7Gen on the same grid."""
 from collections import Counter, defaultdict
 import re
 import klayout.db as db

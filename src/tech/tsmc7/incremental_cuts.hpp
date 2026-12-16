@@ -2,7 +2,7 @@
 #include "tech/tsmc7/cuts.hpp"
 #include <array>
 #include <cstdint>
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 inline std::vector<CutSite> cut_conflict(const CutRow& row,int width) {
     struct Memo {
         std::vector<int> key;

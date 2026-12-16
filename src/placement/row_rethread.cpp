@@ -6,7 +6,7 @@
 #include <map>
 #include <set>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 using namespace paired;
 using Clock=Config::Clock;

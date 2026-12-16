@@ -7,7 +7,7 @@
 #include <random>
 #include <set>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 using Nets=std::set<std::string>;
 struct Cone {

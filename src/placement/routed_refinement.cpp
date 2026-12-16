@@ -8,7 +8,7 @@
 #include <map>
 #include <set>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 using Clock=Config::Clock;
 using namespace std::chrono_literals;
@@ -56,7 +56,7 @@ void refine_routed(const Cell& cell,const Config& cfg,const PlacementFeedback& f
         if (!inputs || n7::compulsory_cut_failure(*inputs,evidence)) return;
         RouteConflict result;
         const auto* prior=effort==RouteEffort::Compete ? nullptr:p.route_seeds.get();
-        auto routes=n7::route_whole(cell,p,cfg,trial_seed,end,nullptr,nullptr,nullptr,inputs,nullptr,
+        auto routes=n7::route_whole(cell,p,cfg,trial_seed,end,inputs,
                                     effort,nullptr,&result,prior);
         if (!routes.empty() && !result.missing) publish(p,routes,trial_seed);
     };

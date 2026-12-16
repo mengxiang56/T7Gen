@@ -5,7 +5,7 @@
 #include <array>
 #include <set>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Enclose the landings on a legal M1 interval inside this row.
 inline std::pair<int,int> m1_interval(int lo,int hi,int via_lo,int via_hi,int min_length=240) {
     int first=std::max(0,std::min(lo-60,via_lo-80));

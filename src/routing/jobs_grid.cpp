@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace stdgen::routing_detail {
+namespace t7gen::routing_detail {
 
 Row row_columns(const std::vector<Placed>& devices) {
     Row columns;
@@ -392,4 +392,4 @@ int distance(Node a,Node b) {
     return std::abs(a.col-b.col)+3*std::abs(a.track-b.track)+5*std::abs(level(a)-level(b));
 }
 
-} // namespace stdgen::routing_detail
+} // namespace t7gen::routing_detail

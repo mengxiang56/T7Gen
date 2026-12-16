@@ -8,6 +8,7 @@ from pathlib import Path
 
 import klayout.db as db
 
+from fixture_names import fixture_top
 from qualification_report import result
 from routed_neighbor_report import Index, positions
 from library_placement_checks import TapFlanks
@@ -54,7 +55,7 @@ def scan(folder):
                     final_def.read_text(), re.M):
                 if int(step) == 114:
                     row_spans[site, int(ly)].append((int(lx), int(lx)+int(count)*114))
-            _, hits = result(d/'filled/checks/context', 'MGEN_CONTEXT', job['deck_sha256'])
+            _, hits = result(d/'filled/checks/context', fixture_top(d.parent), job['deck_sha256'])
             index = Index(hits)
             # Every inclusive rectangle touching a grid boundary enters both adjoining searches.
             grid = defaultdict(list)

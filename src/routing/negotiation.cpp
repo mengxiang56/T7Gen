@@ -7,7 +7,7 @@
 #include <random>
 #include <set>
 
-namespace stdgen::routing_detail {
+namespace t7gen::routing_detail {
 NegotiatedRoute::NegotiatedRoute(NetRoute path,const Tracks& grid):route(std::move(path)) {
     std::set<Node> vertices;
     for (const auto& [a,b]:route->edges)
@@ -108,7 +108,7 @@ static std::vector<NetRoute> negotiate(Tracks grid,const std::vector<Job>& jobs,
         anchors=compulsory_anchors(jobs);
         for (auto [n,i]:anchors) record_cut_node(compulsory,n,i);
     }
-    const bool trace=std::getenv("STDGEN_TRACE_PATHFINDER")!=nullptr;
+    const bool trace=std::getenv("T7GEN_TRACE_PATHFINDER")!=nullptr;
     const size_t count=jobs.size();
     NegotiationCosts costs(grid.node_count());
     grid.negotiation=&costs;
@@ -209,7 +209,7 @@ std::vector<NetRoute> pathfinder(Tracks grid,const std::vector<Job>& jobs,unsign
 }
 }
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 std::optional<std::chrono::milliseconds> contention_budget(
         const Placement& p,const Config& cfg,const RowRouteInputs& inputs,
         Config::Clock::time_point until,const std::atomic<bool>* cancel) {

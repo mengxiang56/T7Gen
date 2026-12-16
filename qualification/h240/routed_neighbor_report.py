@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import klayout.db as db
+from fixture_names import fixture_top
 from qualification_report import bbox,global_window,result,verify_stream,VOLTAGE_NOTICE
 from qualify_cell import table
 from surround import read_def
@@ -94,7 +95,7 @@ def audit(label,original,routed,sources,out,limit=None):
             run=json.loads((p/'invocation.json').read_text())
             if run['configured_sha256']!=reference['configured_sha256']:raise ValueError('rule configuration changed '+j)
             if 'TOTAL DRC RuleChecks Executed:   7277' not in (p/'DRC.rep').read_text():raise ValueError('rule count '+j)
-            units,records[stage]=result(p,'MGEN_CONTEXT',reference['original_sha256'])
+            units,records[stage]=result(p,fixture_top(routed),reference['original_sha256'])
             if units!=20000:raise ValueError('wrong marker units')
         pre,post=records['placed'],records['routed']
         added=post-pre;removed=pre-post

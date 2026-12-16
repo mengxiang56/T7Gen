@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit a flat MGen H240 GDS against its CDL using KLayout and NetworkX.
+"""Audit a flat T7Gen H240 GDS against its CDL using KLayout and NetworkX.
 
 This diagnostic covers signal devices and routing through M4 (default cap M2).
 It joins labelled supply rails and checks body labels. It does not extract
@@ -219,7 +219,7 @@ def row_packing(active_sites, rows, cpp):
     for site in active_sites:
         col, rem = divmod(round(2 * site["x_nm"]) - 171, 114)
         if rem or not 0 <= col < cpp - 2 or not 0 <= site["row"] < rows:
-            return None  # Not a regular MGen site grid. Preserve electrical readback.
+            return None  # Not a regular T7Gen site grid. Preserve electrical readback.
         bands[site["row"]][site["pol"] == "p"].append(col)
     result = []
     for row, pair in enumerate(bands):

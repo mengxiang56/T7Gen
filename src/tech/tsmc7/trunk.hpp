@@ -6,7 +6,7 @@
 #include <numeric>
 #include <set>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Each signal chooses an M1 column and horizontal M0 branches to reachable
 // terminals. An internal signal confined to one M0 track needs no M1.
 // Choose contact sites, compatible tracks and trunks jointly across nets.

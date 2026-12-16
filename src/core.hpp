@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace stdgen {
+namespace t7gen {
 class CandidateSnapshots;
 struct Config {
     std::filesystem::path cdl, output;
@@ -31,9 +31,7 @@ struct Config {
     int fixed_width_nm = 0;
     bool static_m0_protection = true;
     bool negotiated_routing = true;
-    bool sat_fallback = false;
     int gate_tap_rows = 0; // maximum active rows per signal PO landing group, zero keeps full sharing
-    int sat_seconds = 180, sat_top_k = 3;
     std::string global_placer = "sa";
     std::string h240_lef_kit{}, fixed_devices{}, fixed_cpo{};
     std::string h240_powered_verilog{};
@@ -123,7 +121,6 @@ namespace placement { struct RouteConflict; struct RepairCandidate; }
 struct PlacementFeedback {
     std::chrono::steady_clock::time_point deadline;
     std::function<bool(const Placement&)> try_route;
-    std::function<std::optional<Placement>()> finish_seed_batch{};
     std::function<std::optional<Placement>(const std::vector<Placement>&)> try_route_batch{};
     std::function<bool()> cancelled{};
     size_t batch_workers=1;

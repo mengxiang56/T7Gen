@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on a workstation with the H240 kit, Calibre, Innovus, Pegasus and Python KLayout.
+# Run T7DRC on a workstation with the H240 kit, Calibre, Innovus, Pegasus and Python KLayout.
 set -euo pipefail
 src=$(cd -- "$(dirname -- "$0")" && pwd)
 if [[ ${1:-} == --full-library ]]; then
@@ -66,6 +66,6 @@ if [[ ${1:-} == --qualify ]]; then
     python3 "$src/qualification_report.py" verdict .
     exit $?
 fi
-echo "Usage: $src/run_h240_fixture.sh --full-library PDK_ROOT GDS LEF OUTPUT [--plan-only|--resume]" >&2
+echo "T7DRC Usage: $src/run_h240_fixture.sh --full-library PDK_ROOT GDS LEF OUTPUT [--plan-only|--resume]" >&2
 echo "       $src/run_h240_fixture.sh --qualify PDK_ROOT GDS LEF NEW_OUTPUT [--neighbor NAME ...]" >&2
 exit 2

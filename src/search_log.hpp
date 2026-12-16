@@ -4,7 +4,7 @@
 #include <mutex>
 #include <sstream>
 
-namespace stdgen {
+namespace t7gen {
 // Format off-lock so placement and router workers share only the final write.
 inline void write_search_line(const std::string& line) {
     static std::mutex log_mu;

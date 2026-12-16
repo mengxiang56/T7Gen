@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <set>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Coordinates in half nm. Col 0 is the first source/drain contact;
 // odd columns are gates, even columns carry M1 and VIA0.
 inline bool local_short(const Fet& fet) { return fet.source==fet.drain && fet.drain==fet.gate; }

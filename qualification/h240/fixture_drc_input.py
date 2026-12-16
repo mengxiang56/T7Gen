@@ -5,9 +5,9 @@ from pathlib import Path
 
 import klayout.db as db
 
+from fixture_names import TOP
 from surround import ORIENT, read_def
 
-TOP = 'MGEN_CONTEXT'
 DUMMY_METAL = {(180, 252), (180, 253), (180, 258), (180, 259),
                (31, 252), (31, 253), (31, 258), (31, 259),
                (32, 252), (32, 253), (32, 258), (32, 259),

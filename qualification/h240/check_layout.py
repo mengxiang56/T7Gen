@@ -98,7 +98,7 @@ if __name__ == '__main__':
         p.add_argument(arg,type=Path)
     p.add_argument('top')
     p.add_argument('--only', choices=['lvs','context'], required=True)
-    p.add_argument('--context-top',default='MGEN_CONTEXT')
+    p.add_argument('--context-top',default='T7GEN_CONTEXT')
     p.add_argument('--lvs-port-model', choices=['physical','physical-no-joins','body','library-supplies'],default='physical',
                    help='explicit isolated-macro port assumption; physical disables named joins')
     a=p.parse_args()

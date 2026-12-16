@@ -5,7 +5,7 @@
 #include <set>
 #include <tuple>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 using Clock=Config::Clock;
 using Band=std::vector<Placed>;

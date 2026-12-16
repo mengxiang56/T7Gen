@@ -3,7 +3,7 @@
 #include <map>
 #include <stdexcept>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 inline bool rail(const std::string& net) { return net=="VDD" || net=="VSS"; }
 
 inline std::map<int,std::string> stripe(const std::vector<Placed>& devices) {

@@ -8,10 +8,13 @@ Q26-pack-1216，E26-pack-replay。基线 `ce8d7a0`，安装版 `ce5e6f51`。生�
 
 ```bash
 run_dir=$(python3 -B tools/research/memory.py restore run-55ca1ba3b50908d76cfad936) || exit 1
-generator="$PWD/bin/MGen"
+generator=$(mktemp -d)/T7Gen
+install -m 755 "$(python3 -B tools/research/memory.py evidence E26-Jgate/MGen)" "$generator" || exit 1
+echo "ce5e6f513a631726fa4c2a4da380cdbd80e8523ada636bb4ec8d17b43fda5bdf  $generator" | sha256sum -c - || exit 1
+solver="$PWD/lib/t7gen"
 record=01d90cd0a743695dd41accd30fb24031fa0125d287751f022ac6c366c4c323c0.json
 (cd "$run_dir" && STDGEN_SEED=4 STDGEN_LAYOUT_WORKERS=1 STDGEN_ROUTE_THREADS=1 \
-  STDGEN_ASYNC_SAT_WORKERS=0 MGEN_RECHECK="snapshots/$record" "$generator" config.json 0)
+  LD_LIBRARY_PATH="$solver" MGEN_RECHECK="snapshots/$record" "$generator" config.json 0)
 ```
 
 上例要求生成器仍为 `ce5e6f51`，原程序可查 `E26-Jgate/MGen`。其他版本应按各自归档二进制和输入恢复。复用旧批次目录前先恢复该批次，新运行使用独立目录。[操作手册](../README.md#恢复压缩的工作文件)

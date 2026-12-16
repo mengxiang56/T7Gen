@@ -9,7 +9,7 @@
 #include <random>
 #include <tuple>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 using Clock = std::chrono::steady_clock;
 struct Block {
@@ -569,10 +569,10 @@ std::vector<PackedCandidate> sa_candidates(const Cell& cell,const BlockAlternati
         auto contour=c.layout;
         if (fanout_contacts) {
             contour.plan_contacts=true;
-            contour.extend_pode=!cfg.sat_fallback;
+            contour.extend_pode=true;
         }
         auto inputs=n7::prepare_row_route(cell,contour,cfg,c.double_mp);
-        for (int r=0;!inputs && fanout_contacts && !first_stripe && !cfg.sat_fallback && r<cfg.rows;++r) {
+        for (int r=0;!inputs && fanout_contacts && !first_stripe && r<cfg.rows;++r) {
             contour.signal_bridge_row=r;
             inputs=n7::prepare_row_route(cell,contour,cfg,c.double_mp);
         }
@@ -655,7 +655,7 @@ std::vector<Placement> sa_layouts(const Cell& cell,const BlockAlternatives& alte
         const std::vector<int>& rows,const Config& cfg,const PlacementFeedback& feedback,
         unsigned order_limit,std::set<PackingKey>& submitted,bool fanout_first,unsigned visit) {
     unsigned seed=1;
-    if (auto env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
+    if (auto env=std::getenv("T7GEN_SEED")) seed=std::stoul(env);
     if (submitted.size()>=order_limit) return {};
     const unsigned quota=order_limit-submitted.size();
     const unsigned search_seed=seed+submitted.size()+visit;

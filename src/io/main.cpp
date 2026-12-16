@@ -29,8 +29,27 @@
 #include <string_view>
 
 namespace {
+// Import legacy CLI settings once, before starting workers. An explicit
+// T7GEN_ setting (including an empty one) always takes precedence.
+void import_legacy_environment() {
+    std::map<std::string,std::string> settings;
+    for (auto it=environ; *it; ++it) {
+        const std::string_view entry(*it);
+        const auto equal=entry.find('=');
+        if (equal==entry.npos) continue;
+        for (std::string_view prefix:{"MGEN_","STDGEN_"}) {
+            if (entry.substr(0,prefix.size())==prefix)
+                settings.emplace("T7GEN_"+std::string(entry.substr(prefix.size(),equal-prefix.size())),
+                                 entry.substr(equal+1));
+        }
+    }
+    for (const auto& item:settings)
+        if (setenv(item.first.c_str(),item.second.c_str(),0)!=0)
+            throw std::runtime_error("cannot import "+item.first);
+}
+
 constexpr auto nm_limit = std::numeric_limits<std::int32_t>::max()/4;
-constexpr int cpp_nm = stdgen::n7::pitch/2;
+constexpr int cpp_nm = t7gen::n7::pitch/2;
 
 template<class T>
 T field(const nlohmann::json& root, const char* group, const char* key, T fallback) {
@@ -41,7 +60,7 @@ T field(const nlohmann::json& root, const char* group, const char* key, T fallba
 
 // Only device ownership comes from the sidecar. All nets and terminal
 // roles, including signals internalized by fusion, come from the CDL.
-void read_instances(stdgen::Cell& cell,const std::string& path) {
+void read_instances(t7gen::Cell& cell,const std::string& path) {
     std::ifstream stream(path);
     if (!stream) throw std::runtime_error("cannot open fusion map: "+path);
     nlohmann::json map;
@@ -65,12 +84,12 @@ void read_instances(stdgen::Cell& cell,const std::string& path) {
     if (!unused.empty()) throw std::runtime_error("unassigned fusion device: "+unused.begin()->first);
 }
 
-stdgen::Config load_config(const char* path) {
+t7gen::Config load_config(const char* path) {
     std::ifstream input(path);
     if (!input) throw std::runtime_error(std::string("cannot open JSON configuration: ") + path);
     nlohmann::json root;
     input >> root;
-    stdgen::Config c;
+    t7gen::Config c;
     const auto technology = root.value("technology", std::string(c.technology));
     if (technology != c.technology)
         throw std::runtime_error("unknown technology: " + technology);
@@ -83,7 +102,7 @@ stdgen::Config load_config(const char* path) {
     if (!tap_rows.is_number_integer() || tap_rows<0 || tap_rows>c.rows)
         throw std::runtime_error("H240_GATE_TAP_ROWS must be an integer from 0 to NUM_ROWS");
     c.gate_tap_rows=tap_rows.get<int>();
-    if (std::int64_t(c.rows)*(stdgen::n7::height/2) > nm_limit)
+    if (std::int64_t(c.rows)*(t7gen::n7::height/2) > nm_limit)
         throw std::runtime_error("cell height exceeds 32-bit GDS database coordinates");
     const auto cpp=integer("CPP"), lg=integer("LG");
     if ((cpp && cpp!=cpp_nm) || (lg && lg!=8))
@@ -121,16 +140,6 @@ stdgen::Config load_config(const char* path) {
         c.fixed_cpo=field(root,"paths","h240FixedCpo",std::string{});
         if (!c.fixed_cpo.empty() && c.fixed_devices.empty())
             throw std::runtime_error("fixed CPO requires explicit fixed devices");
-        c.sat_fallback=field(root,"para","H240_SAT_FALLBACK",false);
-        auto bounded=[&](const char* key,int initial,int limit) {
-            auto v=field(root,"para",key,nlohmann::json(initial));
-            if (!v.is_number_integer() || v<1 || v>limit) throw std::runtime_error(std::string("invalid ")+key);
-            return v.get<int>();
-        };
-        c.sat_seconds=bounded("H240_SAT_SECONDS",180,1800);
-        c.sat_top_k=bounded("H240_SAT_TOP_K",3,32);
-        if (c.sat_fallback && (c.negotiated_routing || c.max_metal_layer!=2))
-            throw std::runtime_error("H240 SAT fallback requires population with M2 cap");
         if (root.at("para").contains("H240_FIXED_WIDTH_NM")) {
             const auto& width=root.at("para").at("H240_FIXED_WIDTH_NM");
             if (!width.is_number_integer() || width<114 || width>1000000 || width.get<int>()%57)
@@ -146,7 +155,7 @@ stdgen::Config load_config(const char* path) {
     return c;
 }
 
-void export_macro(const stdgen::Cell& cell,const stdgen::Config& cfg) {
+void export_macro(const t7gen::Cell& cell,const t7gen::Config& cfg) {
     namespace fs=std::filesystem;
     const auto stem=fs::absolute(cfg.output.string()+cell.name);
     auto dir=stem.string()+".abstract";
@@ -169,7 +178,7 @@ void export_macro(const stdgen::Cell& cell,const stdgen::Config& cfg) {
     fs::copy_file(fs::path(dir)/"generated-macro.lef",stem.string()+".lef",fs::copy_options::overwrite_existing);
 }
 
-void print_layout(const stdgen::Placement& layout) {
+void print_layout(const t7gen::Placement& layout) {
     std::vector<std::vector<std::string>> sites(2,
         std::vector<std::string>(layout.width + 1, "<blank>"));
     std::size_t field_width = 7;
@@ -191,7 +200,8 @@ void print_layout(const stdgen::Placement& layout) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 3) throw std::runtime_error("usage: MGen CONFIG.json CELL_INDEX");
+        if (argc != 3) throw std::runtime_error("usage: T7Gen CONFIG.json CELL_INDEX");
+        import_legacy_environment();
         const std::string_view argument(argv[2]);
         std::size_t index{};
         const char* end = argument.data() + argument.size();
@@ -202,7 +212,7 @@ int main(int argc, char** argv) {
         auto cfg = load_config(argv[1]);
         // Retain the process watchdog for input and for non-cooperative backends.
         std::signal(SIGALRM,[](int) {
-            constexpr char message[]="MGen: cell generation wall-clock budget expired\n";
+            constexpr char message[]="T7Gen: cell generation wall-clock budget expired\n";
             (void)!write(STDERR_FILENO,message,sizeof(message)-1);
             _exit(124);
         });
@@ -210,18 +220,18 @@ int main(int argc, char** argv) {
         // Allow cooperative search to unwind and publish its verified result.
         alarm(cfg.seconds ? cfg.seconds+1 : 0);
         std::cout << cfg.cdl.string() << "\noutput at " << cfg.output.string() << '\n';
-        auto cells = stdgen::read_cdl(cfg.cdl);
+        auto cells = t7gen::read_cdl(cfg.cdl);
         if (index >= cells.size())
             throw std::runtime_error("cell index outside input netlist");
         auto& cell = cells[index];
         if (cell.name.empty() || std::filesystem::path(cell.name).filename() != cell.name)
             throw std::runtime_error("invalid cell name for GDS file");
         std::cout << cell.name << '\n';
-        stdgen::validate_n7(cell);
+        t7gen::validate_n7(cell);
         if (!cfg.fusion_map.empty()) read_instances(cell,cfg.fusion_map);
-        std::optional<stdgen::CandidateSnapshots> snapshots;
-        const auto* capture=std::getenv("MGEN_SNAPSHOT_DIR");
-        const auto* replay=std::getenv("MGEN_RECHECK");
+        std::optional<t7gen::CandidateSnapshots> snapshots;
+        const auto* capture=std::getenv("T7GEN_SNAPSHOT_DIR");
+        const auto* replay=std::getenv("T7GEN_RECHECK");
         if ((capture && *capture) || (replay && *replay)) {
             snapshots.emplace(cfg,argv[1],index);
             cfg.snapshots=&*snapshots;
@@ -235,31 +245,28 @@ int main(int argc, char** argv) {
         const auto parent=std::filesystem::path(cfg.output.string()+cell.name+".gds2").parent_path();
         if (!parent.empty()) std::filesystem::create_directories(parent);
         if (cfg.rows>1) {
-            // Allow all independent SAT attempts in the outer watchdog.
-            if (cfg.sat_fallback && cfg.seconds)
-                alarm(cfg.seconds + cfg.sat_top_k * (cfg.sat_seconds + 1) + 1);
-            stdgen::n7::generate_native_rows(cell,cfg);
+            t7gen::n7::generate_native_rows(cell,cfg);
             if (!cfg.h240_lef_kit.empty()) export_macro(cell,cfg);
             return 0;
         }
-        std::vector<stdgen::NetRoute> routes;
-        std::vector<stdgen::H240Candidate> candidates;
+        std::vector<t7gen::NetRoute> routes;
+        std::vector<t7gen::H240Candidate> candidates;
         auto* alternatives=cfg.emit_route_alternatives ? &candidates : nullptr;
-        stdgen::Placement layout{{},{},0};
+        t7gen::Placement layout{{},{},0};
         bool routed=false;
-        std::optional<stdgen::n7::RowGeometry> single_geometry;
+        std::optional<t7gen::n7::RowGeometry> single_geometry;
         // Probe continuous, aligned stacks before an expensive whole-block
         // solve. Only an electrically routed, physically checked order wins.
         if (!alternatives && !cfg.fixed_width_nm && cell.devices.size()>24) {
             auto probe=cfg;
-            const auto now=stdgen::Config::Clock::now();
+            const auto now=t7gen::Config::Clock::now();
             probe.deadline=now+std::chrono::seconds(15);
             if (cfg.seconds) probe.deadline=std::min(probe.deadline,now+(cfg.deadline-now)/8);
-            auto stacks=stdgen::placement::stack_trail_candidates(cell,probe,{probe.deadline,{}});
+            auto stacks=t7gen::placement::stack_trail_candidates(cell,probe,{probe.deadline,{}});
             if (!stacks.empty()) {
                 layout=stacks.front();
                 std::cout<<"H240 stack trails: "<<stacks.size()<<" orders\n";
-                single_geometry=stdgen::route_single_row_blocks(cell,probe,stacks,layout,routes);
+                single_geometry=t7gen::route_single_row_blocks(cell,probe,stacks,layout,routes);
                 routed=bool(single_geometry);
             }
         }
@@ -270,36 +277,36 @@ int main(int argc, char** argv) {
             if ((cell.devices.size()/2ULL+2)*cpp_nm+128 > nm_limit)
                 throw std::runtime_error("cell width exceeds 32-bit GDS database coordinates");
             for (bool rail_start:{false,true}) {
-                auto compact=stdgen::n7::paired_diffusion(cell,rail_start);
+                auto compact=t7gen::n7::paired_diffusion(cell,rail_start);
                 if (!compact) continue;
                 layout=std::move(*compact);
-                std::cout<<"H240 paired diffusion: "<<stdgen::n7::width(layout)/2<<" nm\n";
+                std::cout<<"H240 paired diffusion: "<<t7gen::n7::width(layout)/2<<" nm\n";
                 auto probe=cfg;
                 if (cfg.seconds) {
-                    const auto now=stdgen::Config::Clock::now();
+                    const auto now=t7gen::Config::Clock::now();
                     probe.deadline=now+(cfg.deadline-now)/4;
                 }
-                routes=stdgen::route_h240(cell,layout,probe,alternatives,true);
+                routes=t7gen::route_h240(cell,layout,probe,alternatives,true);
                 routed=!routes.empty();
                 if (routed) break;
             }
         }
         if (!routed && cfg.complex_channel && cell.devices.size()>24 &&
-            stdgen::n7::diffusion_lower_bound(cell)>(int(cell.devices.size()/2)+2)*stdgen::n7::pitch) {
-            routed=stdgen::n7::search_channel(cell,cfg,layout,routes,cfg.save_width_steps ? &width_steps : nullptr);
-            if (routed && alternatives) alternatives->push_back({layout,routes,int(stdgen::n7::TopMetal(routes,stdgen::n7::width(layout)).bars.size())});
+            t7gen::n7::diffusion_lower_bound(cell)>(int(cell.devices.size()/2)+2)*t7gen::n7::pitch) {
+            routed=t7gen::n7::search_channel(cell,cfg,layout,routes,cfg.save_width_steps ? &width_steps : nullptr);
+            if (routed && alternatives) alternatives->push_back({layout,routes,int(t7gen::n7::TopMetal(routes,t7gen::n7::width(layout)).bars.size())});
         }
-        std::vector<stdgen::Placement> block_orders;
-        stdgen::PlacementFeedback budget{cfg.deadline,{}};
-        if (!routed) layout=stdgen::place(cell,cfg,&budget,alternatives ? nullptr : &block_orders);
+        std::vector<t7gen::Placement> block_orders;
+        t7gen::PlacementFeedback budget{cfg.deadline,{}};
+        if (!routed) layout=t7gen::place(cell,cfg,&budget,alternatives ? nullptr : &block_orders);
         const auto x_extent = (layout.width / 2LL + 2) * cpp_nm + 128;
         if (x_extent > nm_limit)
             throw std::runtime_error("cell width exceeds 32-bit GDS database coordinates");
         if (!block_orders.empty())
-            single_geometry=stdgen::route_single_row_blocks(cell,cfg,block_orders,layout,routes);
+            single_geometry=t7gen::route_single_row_blocks(cell,cfg,block_orders,layout,routes);
         if (!routed && !single_geometry) {
             auto* verified=block_orders.empty() ? nullptr : &single_geometry.emplace();
-            routes=stdgen::route_h240(cell,layout,cfg,alternatives,false,verified);
+            routes=t7gen::route_h240(cell,layout,cfg,alternatives,false,verified);
         }
         for (const auto* devices : {&layout.n, &layout.p}) {
             std::set<std::pair<int,int>> occupied;
@@ -326,38 +333,38 @@ int main(int argc, char** argv) {
         if (cfg.snapshots)
             cfg.snapshots->observe(cell,cfg,layout,"single",0,0,0,routes,nullptr);
         if (failed) return 255;
-        if (single_geometry) stdgen::n7::write_rows(output,cell,*single_geometry);
-        else stdgen::write_n7(output,cell,layout,routes);
+        if (single_geometry) t7gen::n7::write_rows(output,cell,*single_geometry);
+        else t7gen::write_n7(output,cell,layout,routes);
         if (cfg.emit_route_alternatives) {
             auto prefix=cfg.output.string()+cell.name;
             // Publish the list only after writing every named file.
             std::string manifest;
             for (size_t i=0;i<candidates.size();++i) {
                 auto& c=candidates[i];
-                int sites=stdgen::n7::width(c.placement)/stdgen::n7::pitch;
+                int sites=t7gen::n7::width(c.placement)/t7gen::n7::pitch;
                 std::string id=i ? "w"+std::to_string(sites)+"-"+std::to_string(i) : "primary";
                 auto emit=[&](const std::string& label,bool written=false) {
                     std::string suffix=label=="primary" ? "" : "."+label;
-                    if (!written) stdgen::write_n7(prefix+suffix+".gds2",cell,c.placement,c.routes);
+                    if (!written) t7gen::write_n7(prefix+suffix+".gds2",cell,c.placement,c.routes);
                     manifest+=std::to_string(sites)+" "+label+" "+std::to_string(c.jumps)+"\n";
                 };
                 emit(id,i==0);
                 if (c.jumps==1) {
-                    auto pins=stdgen::n7::pin_landings(c.placement,c.routes);
+                    auto pins=t7gen::n7::pin_landings(c.placement,c.routes);
                     for (size_t j=0;j<pins.size();++j) {
                         c.placement.pin_landing=pins[j];
                         emit(id+".m2pin-"+std::to_string(j+1));
                     }
                     c.placement.pin_landing={};
                 }
-                if (c.placement.metal_style!=stdgen::H240MetalStyle::Compact) {
-                    c.placement.metal_style=stdgen::H240MetalStyle::Compact;
+                if (c.placement.metal_style!=t7gen::H240MetalStyle::Compact) {
+                    c.placement.metal_style=t7gen::H240MetalStyle::Compact;
                     emit(i ? id+".compact" : "compact");
                 }
-                c.placement.metal_style=stdgen::H240MetalStyle::ExtendedPins;
+                c.placement.metal_style=t7gen::H240MetalStyle::ExtendedPins;
                 emit(i ? id+".extended" : "extended");
                 if (c.jumps==1) {
-                    c.placement.metal_style=stdgen::H240MetalStyle::Compact;
+                    c.placement.metal_style=t7gen::H240MetalStyle::Compact;
                     const std::pair<int,const char*> tracks[]={
                         {200,".lower"},{280,".upper"},{120,".outer-lower"},{360,".outer-upper"}};
                     for (auto [center,suffix]:tracks) {
@@ -375,7 +382,7 @@ int main(int argc, char** argv) {
         if (!cfg.h240_lef_kit.empty()) export_macro(cell,cfg);
         return 0;
     } catch (const std::exception& e) {
-        std::cerr << "MGen: " << e.what() << '\n';
+        std::cerr << "T7Gen: " << e.what() << '\n';
         return 1;
     }
 }

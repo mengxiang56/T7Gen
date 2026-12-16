@@ -3,16 +3,16 @@
 #include <stdexcept>
 #include <random>
 
-using stdgen::n7::GateContext;
-using stdgen::n7::GateSites;
-using stdgen::n7::GateVia;
+using t7gen::n7::GateContext;
+using t7gen::n7::GateSites;
+using t7gen::n7::GateVia;
 
 static void require(bool condition, const char* description) {
     if (!condition) throw std::runtime_error(description);
 }
 
 int main() {
-    using namespace stdgen::n7;
+    using namespace t7gen::n7;
     // Compare the spatial sweep with exhaustive two-coloring on small layouts.
     std::mt19937 rng(27);
     for (int trial=0;trial<250;++trial) {
@@ -37,7 +37,7 @@ int main() {
 
     // The ND4D2 witness passes the self/two-tap model. A logic neighbor
     // with a noncontiguous rail landing pattern closes a VG odd cycle.
-    GateContext released(stdgen::Placement{});
+    GateContext released(t7gen::Placement{});
     released.w=1140;
     released.rails={{456,34,20,20},{114,446,20,20},{342,446,20,20},
                     {570,446,20,20},{798,446,20,20},{1026,446,20,20}};
@@ -48,7 +48,7 @@ int main() {
 
     // Two extracted uncolored contact patterns. Identical rail populations on
     // both rows in the first example, staggered power contacts in the second.
-    GateContext a(stdgen::Placement{});
+    GateContext a(t7gen::Placement{});
     a.w=1140;
     for (int cx=114;cx<=1026;cx+=228)
         for (int cy:{34,446}) a.rails.push_back({cx,cy,20,20});
@@ -58,13 +58,13 @@ int main() {
     std::vector<GateVia> original_md;
     for (auto [c,t]:md) original_md.push_back({x(c),y(t),16,16});
     require(!assign_gates(a,gates,original_md).valid,"fixed diffusion family exhausts this contact pattern");
-    stdgen::Placement changed;
+    t7gen::Placement changed;
     require(try_md_family(a,gates,md,changed),"mixed square via families preserve the metal tree");
     require(std::find(md.begin(),md.end(),changed.diffusion_vg_site)!=md.end(),"migration uses a real MD landing");
     for (size_t i=0;i<gates.size();++i) gates[i].second=i%2 ? 4 : 6;
     require(a.valid(gates),"alternating legal contacts");
 
-    GateContext b(stdgen::Placement{});
+    GateContext b(t7gen::Placement{});
     b.w=1596;
     for (int cx=114;cx<=1482;cx+=456) b.rails.push_back({cx,34,20,20});
     for (int cx=228;cx<=1368;cx+=228) b.rails.push_back({cx,446,20,20});

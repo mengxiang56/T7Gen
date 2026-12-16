@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // The M0 grating becomes a set of wires only after cutting it between owners.
 // Use the same cut plan to rank router candidates and to stream their polygons.
 struct Cut { int track, center; };

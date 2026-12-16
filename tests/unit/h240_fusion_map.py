@@ -1,4 +1,4 @@
-"""Check MGen's optional device ownership file before and after expansion."""
+"""Check T7Gen's optional device ownership file before and after expansion."""
 from pathlib import Path
 import json
 import subprocess
@@ -18,7 +18,7 @@ def check(binary):
         (work / "nand2.cdl").write_bytes((fixture / "nand2.cdl").read_bytes())
         (work / "config.json").write_text(json.dumps(config))
 
-        def run(groups, error="", cell="MGEN_NAND2"):
+        def run(groups, error="", cell="T7GEN_NAND2"):
             ownership = {"cell": cell, "instances": [{"devices": x} for x in groups]}
             (work / "ownership.json").write_text(json.dumps(ownership))
             result = subprocess.run([binary, "config.json", "0"], cwd=work,
@@ -26,7 +26,7 @@ def check(binary):
             if error:
                 assert result.returncode and error in result.stderr, result
             else:
-                assert result.returncode == 0 and (work / "MGEN_NAND2.gds2").is_file(), result
+                assert result.returncode == 0 and (work / "T7GEN_NAND2.gds2").is_file(), result
 
         run([group, other], "selected cell", "different")
         run([group, []], "invalid fusion instance")

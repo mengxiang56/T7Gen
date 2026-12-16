@@ -12,25 +12,28 @@ sys.path.insert(0, str(ROOT / 'runtime' / 'h240_lef'))
 from prepare_routed_fixture import logical_interface
 
 
+KIT = os.getenv('T7GEN_TEST_H240_KIT', os.getenv('MGEN_TEST_H240_KIT'))
+
+
 class CustomInterface(unittest.TestCase):
-    @unittest.skipUnless(os.getenv('MGEN_TEST_H240_KIT'), 'requires installed MGen and H240 kit')
+    @unittest.skipUnless(KIT, 'requires installed T7Gen and H240 kit')
     def test_export_from_selected_record(self):
         fixture = ROOT / 'tests' / 'fixtures' / 'h240_nand2'
         cfg = json.loads((fixture / 'nand2.json').read_text())
         cfg['paths'].update(cdlPath=str(fixture / 'nand2.cdl'),
-                            h240LefKit=str(Path(os.environ['MGEN_TEST_H240_KIT']).resolve()),
+                            h240LefKit=str(Path(KIT).resolve()),
                             h240PoweredVerilog='powered ports.v')
-        module = ('module MGEN_NAND2 (A1, A2, ZN, VDD, VSS, VPP, VBB);\n'
+        module = ('module T7GEN_NAND2 (A1, A2, ZN, VDD, VSS, VPP, VBB);\n'
                   'input A1, A2; output ZN; inout VDD, VSS, VPP, VBB;\nendmodule\n')
         for good in (True, False):
             with self.subTest(good=good), tempfile.TemporaryDirectory() as directory:
                 d = Path(directory)
                 (d / 'cell.json').write_text(json.dumps(cfg))
                 (d / 'powered ports.v').write_text(module if good else module.replace('ZN', 'Q'))
-                p = subprocess.run([ROOT / 'bin' / 'MGen', 'cell.json', '0'], cwd=d,
+                p = subprocess.run([ROOT / 'bin' / 'T7Gen', 'cell.json', '0'], cwd=d,
                                    capture_output=True, text=True, timeout=30)
-                self.assertTrue((d / 'MGEN_NAND2.gds2').is_file(), p.stderr)
-                lef = d / 'MGEN_NAND2.lef'
+                self.assertTrue((d / 'T7GEN_NAND2.gds2').is_file(), p.stderr)
+                lef = d / 'T7GEN_NAND2.lef'
                 if good:
                     self.assertEqual(p.returncode, 0, p.stderr)
                     self.assertRegex(lef.read_text(), r'PIN ZN\s+DIRECTION OUTPUT')
@@ -54,7 +57,7 @@ class CustomInterface(unittest.TestCase):
                 return logical_interface(root, 'mac_slice', cdl, powered_verilog=verilog)
 
             self.assertEqual(read(module), {'a': 'INPUT', 'z': 'OUTPUT', 'VDD': 'INOUT', 'VSS': 'INOUT'})
-            # MGen passes the ordered ports of the selected CDL record directly.
+            # T7Gen passes the ordered ports of the selected CDL record directly.
             self.assertEqual(list(logical_interface(root, 'mac_slice', None,
                              ['z', 'a', 'VSS', 'VDD'], verilog).items()),
                              [('z', 'OUTPUT'), ('a', 'INPUT'), ('VSS', 'INOUT'), ('VDD', 'INOUT')])

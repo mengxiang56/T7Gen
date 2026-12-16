@@ -4,7 +4,7 @@
 #include <optional>
 #include <tuple>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Search continuous diffusion on both rows at once. Electrically identical
 // fingers share one counter; each emitted gate still owns a distinct CDL MOS.
 inline std::optional<Placement> paired_diffusion(const Cell& cell,bool rail_start=false) {

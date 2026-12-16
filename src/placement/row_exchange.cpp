@@ -8,7 +8,7 @@
 #include <limits>
 #include <set>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 using Clock = Config::Clock;
 using namespace paired;

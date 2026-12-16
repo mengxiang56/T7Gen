@@ -1,7 +1,7 @@
 #include "tech/tsmc7/single_row_geometry.hpp"
 #include "tech/tsmc7/native_contacts.hpp"
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // A routed port can expose multiple electrically connected stripes. Record
 // their net while the single-row writer still knows which tree owns them.
 struct PinGeometry : RowGeometry {

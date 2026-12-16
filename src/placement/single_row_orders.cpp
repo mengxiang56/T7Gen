@@ -11,7 +11,7 @@
 #include <map>
 #include <random>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 struct Finger {int index,left,gate,right; bool flipped,strapped;};
 using Trail=std::vector<Finger>;

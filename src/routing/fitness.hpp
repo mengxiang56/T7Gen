@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cstddef>
 
-namespace stdgen::routing_detail {
+namespace t7gen::routing_detail {
 // These are graph costs, not nanometres. A VIA1 transition consists
 // of two edges through a cut. Do not penalize VIA0 taps or pin stems.
 inline int upper_edge_cost(int a,int b,bool internal) {
@@ -27,4 +27,4 @@ inline double forest_fitness(std::size_t total,std::size_t connected,long long c
         return (2*connected+1/(outstanding+1.0+double(cost)/(1.0+cost)))/n;
     return 2.0*connected/n+1/std::max(1.0+cost,n+0.5*cost);
 }
-} // namespace stdgen::routing_detail
+} // namespace t7gen::routing_detail

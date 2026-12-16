@@ -8,7 +8,7 @@
 #include "tech/tsmc7/native_contacts.hpp"
 #include <iostream>
 
-namespace stdgen {
+namespace t7gen {
 using namespace routing_detail;
 namespace {
 using Clock=std::chrono::steady_clock;

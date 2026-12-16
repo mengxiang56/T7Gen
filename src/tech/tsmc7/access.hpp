@@ -6,7 +6,7 @@
 #include <set>
 #include <tuple>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Choose the central CMD contour after assigning transistor contacts. States
 // are full cut, lower MD extended, upper MD extended, or continuous MD.
 // Each internal step must continue for two sites (114 nm). A continuous MD

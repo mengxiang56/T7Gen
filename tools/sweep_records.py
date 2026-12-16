@@ -48,7 +48,7 @@ def parse_log(log_path: Path) -> dict:
                 if tail.strip():
                     candidate = tail.split()[0]
                     published = dict(event, id=candidate)
-                    method = re.match(r"(native|window|deep|sat|feedback)-(\d+)-(\d+)", candidate)
+                    method = re.match(r"(native|deep|feedback)-(\d+)-(\d+)", candidate)
                     if method:
                         trial = int(method[2])
                         published.update(method=method[1], trial=trial, source=layouts.get(trial, {}).get("source"))
@@ -111,7 +111,6 @@ def parse_log(log_path: Path) -> dict:
             if stats["best"] is None or _rank(event) < _rank(stats["best"]):
                 stats["best"] = event
     best = min((s["best"] for s in stages.values() if s["best"]), key=_rank, default=None)
-    sat = Counter(map(int, re.findall(r"\b(?:async-)?sat-result status=(\d+)", text)))
     widths = {}
     for layout in layouts.values():
         width = layout["width_cpp"]
@@ -133,10 +132,6 @@ def parse_log(log_path: Path) -> dict:
         "draw_rejects": len(re.findall(r"draw_devices .*failed=", text)),
         "reject_reasons": dict(Counter(re.findall(r"(?:metal|access) rejected \S+ predicate=(\S+)", text))),
         "malformed": malformed,
-        "sat_runs": sum(sat.values()),
-        "sat_solved": sat[0],
-        "sat_unsat": sat[1],
-        "sat_timeout": sat[2],
         "observed_budget": budget,
         "layout_sources": dict(Counter(v["source"] or "unknown" for v in layouts.values())),
         "printed_widths_cpp": widths,
@@ -155,12 +150,20 @@ def sha256(path):
 def run_generator(generator, directory, config, env, log_name, index=0):
     """Record launch inputs before starting. Return wall time, output hashes and diagnostics."""
     generator = generator.resolve(strict=True)
+    # Explicit archived executables read the original names. Keep their
+    # launch records accurate even when --seed overrides the inherited seed.
+    if generator.name in ("MGen", "StdGen", "stdgen-rebuilt"):
+        env = env.copy()
+        for key, value in list(env.items()):
+            if key.startswith("T7GEN_"):
+                suffix = key.removeprefix("T7GEN_")
+                prefix = "MGEN_" if suffix in ("SNAPSHOT_DIR", "RECHECK", "RETRY_MS") else "STDGEN_"
+                env[prefix + suffix] = value
     cfg = directory / "config.json"
     cfg.write_text(json.dumps(config, indent=2) + "\n")
     paths = config["paths"]
     runtime = {str(p.relative_to(generator.parent)): sha256(p)
-               for name in ("h240_lef", "h240_sat")
-               for p in sorted((generator.parent / name).rglob("*.py"))}
+               for p in sorted((generator.parent / "h240_lef").rglob("*.py"))}
     cmd = [str(generator), cfg.name, str(index)]
     if shutil.which("stdbuf"):
         cmd = ["stdbuf", "-oL", "-eL", *cmd]
@@ -169,9 +172,9 @@ def run_generator(generator, directory, config, env, log_name, index=0):
                   config_sha256=sha256(cfg), cdl_sha256=sha256(directory / paths["cdlPath"]),
                   fixed_sha256={k: sha256(directory / paths[k]) for k in ("h240FixedDevices", "h240FixedCpo")
                                 if paths.get(k)},
-                  environment={k: v for k, v in env.items() if k.startswith(("STDGEN_", "MGEN_", "H240_"))})
+                  environment={k: v for k, v in env.items() if k.startswith(("T7GEN_", "STDGEN_", "MGEN_", "H240_"))})
     (directory / "run.json").write_text(json.dumps(launch, indent=2) + "\n")
-    # MGen has a watchdog covering search, SAT fallback and publication.
+    # T7Gen has a watchdog covering search and publication.
     # Killing it at H240_SECONDS would also interrupt the normal unwind.
     start = time.monotonic()
     log_path = directory / log_name

@@ -8,6 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 import re
 import klayout.db as db
 from run import ROOT,HERE,PLAN,DUT,DECK,TapFlanks
+from fixture_names import fixture_top, ROUTE_MARKERS
 from qualification_report import result,bbox,verify_stream,VOLTAGE_NOTICE,global_window,facing_m1
 from observed_library_contacts import contact_side
 from routed_neighbor_report import positions
@@ -48,7 +49,7 @@ def check_leaf(stream,target):
         tb={(s.text.string,s.text.x,s.text.y) for s in d.shapes(ib).each() if s.is_text()}
         if ta!=tb:raise ValueError((stream,'labels',str(layer)))
 def monitor(d,stage):
-    units,hits=result(d/stage/'checks/context','MGEN_CONTEXT',DECK);assert units==20000
+    units,hits=result(d/stage/'checks/context',fixture_top(d.parent),DECK);assert units==20000
     text=(d/stage/'checks/context/DRC.rep').read_text()
     assert re.search(r'TOTAL DRC RuleChecks Executed:\s+7277\b',text)
     rows=[]
@@ -59,7 +60,7 @@ def routing_markers(d,n):
     if not n:return []
     out=[]
     for l in (d/'fixture.log').read_text().splitlines():
-        if not l.startswith('STDGEN_ROUTE_MARKER\t'):continue
+        if not l.startswith(ROUTE_MARKERS):continue
         _,kind,rule,_,raw,layer,msg=l.split('\t',6)
         if kind!='Geometry' and 'Regular Wire' not in msg and 'Special Wire' not in msg:continue
         co=[round(float(x)*20000) for x in re.findall(r'-?\d+(?:\.\d+)?',raw)]

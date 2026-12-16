@@ -4,7 +4,7 @@
 #include <map>
 #include <random>
 
-namespace stdgen::placement::paired {
+namespace t7gen::placement::paired {
 using Ends=std::array<int,2>;
 struct Edge {
     const Fet* fet;

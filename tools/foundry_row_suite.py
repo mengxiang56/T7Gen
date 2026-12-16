@@ -2,7 +2,7 @@
 """Foundry TSMC 7nm H240 SVT multi-row control benchmark (original row heights).
 
 Extracts a balanced 16-cell suite (1-row, 2-row, 3-row, 4-row) directly from
-the licensed foundry LEF + SPICE netlist at --pdk, runs MGen at each cell's
+the licensed foundry LEF + SPICE netlist at --pdk, runs T7Gen at each cell's
 exact original row height, and compares generated area/width and routability
 against the original foundry footprints.
 """
@@ -28,7 +28,7 @@ else:
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_MGEN = REPO_ROOT / "bin" / "MGen"
+DEFAULT_T7GEN = REPO_ROOT / "bin" / "T7Gen"
 DEFAULT_PDK = Path("/mnt/raid5/edacontainer/mnt/pdk/TSMC/7nm")
 LIB_NAMES = (
     "tcbn07_bwph240l8p57pd_base_svt_120a",
@@ -158,7 +158,7 @@ def inspect_gds(gds_path: Path) -> dict[str, Any]:
 
 
 def run_one(
-    mgen: Path,
+    t7gen: Path,
     cell_name: str,
     tag: str,
     orig_rows: int,
@@ -186,25 +186,21 @@ def run_one(
             "max_metal_layer": args.max_metal,
             "H240_SECONDS": args.seconds,
             "H240_GLOBAL_PLACER": "sa",
-            "H240_SAT_FALLBACK": args.sat_fallback,
-            "H240_SAT_TOP_K": args.sat_top_k,
-            "H240_SAT_SECONDS": args.sat_seconds,
         },
     }
 
     env = os.environ.copy()
-    env["STDGEN_SEED"] = str(args.seed)
-    env["STDGEN_LAYOUT_WORKERS"] = str(args.layout_workers)
-    env["STDGEN_ROUTE_THREADS"] = str(args.route_threads)
-    env["STDGEN_ASYNC_SAT_WORKERS"] = str(args.async_sat_workers if args.sat_fallback else 0)
+    env["T7GEN_SEED"] = str(args.seed)
+    env["T7GEN_LAYOUT_WORKERS"] = str(args.layout_workers)
+    env["T7GEN_ROUTE_THREADS"] = str(args.route_threads)
 
     log_path = run_dir / "run.log"
-    record = run_generator(mgen, run_dir, cfg, env, log_path.name)
+    record = run_generator(t7gen, run_dir, cfg, env, log_path.name)
     primary = gds_dir / (cell_name + ".gds2")
     gds_info = inspect_gds(primary) if primary.is_file() else None
     info = record["log"]
     text = log_path.read_text(errors="replace")
-    err_lines = [line for line in text.splitlines() if "MGen:" in line or "terminate called" in line]
+    err_lines = [line for line in text.splitlines() if "T7Gen:" in line or "MGen:" in line or "terminate called" in line]
 
     area_ratio = round(gds_info["width_cpp"] / float(orig_cpp), 3) if gds_info else None
     return {
@@ -229,23 +225,19 @@ def run_one(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--mgen", type=Path, default=DEFAULT_MGEN)
+    ap.add_argument("--t7gen", "--mgen", type=Path, default=DEFAULT_T7GEN)
     ap.add_argument("--pdk", type=Path, default=DEFAULT_PDK)
-    ap.add_argument("--out", type=Path, default=Path("/home/mengxiang/StdGen-worktrees/foundry-row-suite"))
+    ap.add_argument("--out", type=Path, default=REPO_ROOT.with_name(REPO_ROOT.name + "-worktrees") / "foundry-row-suite")
     ap.add_argument("--seconds", type=int, default=180)
     ap.add_argument("--max-metal", type=int, default=2)
-    ap.add_argument("--sat-fallback", action="store_true", help="Enable SAT fallback (default: off)")
-    ap.add_argument("--sat-seconds", type=int, default=90)
-    ap.add_argument("--sat-top-k", type=int, default=6)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--layout-workers", type=int, default=3)
     ap.add_argument("--route-threads", type=int, default=4)
-    ap.add_argument("--async-sat-workers", type=int, default=2)
     ap.add_argument("--max-procs", type=int, default=17)
     args = ap.parse_args()
 
-    if not args.mgen.is_file():
-        print(f"ERROR: MGen not found: {args.mgen}", file=sys.stderr)
+    if not args.t7gen.is_file():
+        print(f"ERROR: T7Gen not found: {args.t7gen}", file=sys.stderr)
         return 2
 
     lib_pairs = locate_library_files(args.pdk)
@@ -264,7 +256,7 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     print(
         f"Running {len(SUITE)} foundry cells at original row heights "
-        f"(sat={args.sat_fallback}, seconds={args.seconds}s, {args.layout_workers}x{args.route_threads}T) -> {args.out}",
+        f"(seconds={args.seconds}s, {args.layout_workers}x{args.route_threads}T) -> {args.out}",
         flush=True,
     )
 
@@ -277,7 +269,7 @@ def main() -> int:
             cdl_text, fets = subckts[cell_name]
             futs.append(
                 pool.submit(
-                    run_one, args.mgen, cell_name, tag, orig_rows, orig_cpp, fets, cdl_text, args.out, args
+                    run_one, args.t7gen, cell_name, tag, orig_rows, orig_cpp, fets, cdl_text, args.out, args
                 )
             )
         for fut in concurrent.futures.as_completed(futs):
@@ -294,9 +286,8 @@ def main() -> int:
     results.sort(key=lambda r: order[r["tag"]])
     summary = {
         "total_wall_s": round(time.monotonic() - t_all, 2),
-        "mgen": str(args.mgen),
+        "t7gen": str(args.t7gen),
         "pdk": str(args.pdk),
-        "sat_fallback": args.sat_fallback,
         "seconds": args.seconds,
         "results": results,
     }

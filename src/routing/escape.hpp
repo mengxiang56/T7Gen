@@ -4,12 +4,12 @@
 #include <cstdint>
 #include <string_view>
 
-namespace stdgen::routing_detail {
+namespace t7gen::routing_detail {
 // Keep explicit legacy modes for equivalence tests. The production
 // router uses exit-aware ordering and the original seeds together.
 enum class EscapeMode { Original, Fast, Explore };
 inline EscapeMode escape_mode() {
-    const char* value=std::getenv("STDGEN_ESCAPE_ROUTING");
+    const char* value=std::getenv("T7GEN_ESCAPE_ROUTING");
     if (value && std::string_view(value)=="0") return EscapeMode::Original;
     if (value && std::string_view(value)=="fast") return EscapeMode::Fast;
     return EscapeMode::Explore;
@@ -61,4 +61,4 @@ inline bool reachable_contact_window(const std::vector<std::vector<int>>& sites,
     };
     return solve(1) || (bridge>=0 && solve(2));
 }
-} // namespace stdgen::routing_detail
+} // namespace t7gen::routing_detail

@@ -3,7 +3,7 @@
 #include "tech/tsmc7/layout.hpp"
 #include <algorithm>
 
-namespace stdgen::routing_detail {
+namespace t7gen::routing_detail {
 std::vector<Placement> contact_variants(const Placement& order) {
     auto low=row_columns(order.n),high=row_columns(order.p);
     std::vector<Placement> variants;

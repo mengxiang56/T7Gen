@@ -6,7 +6,7 @@
 #include <map>
 #include <set>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 // A private diffusion with exactly two terminals can disappear from the
 // routing problem when its two transistors stay adjacent. Keep the original

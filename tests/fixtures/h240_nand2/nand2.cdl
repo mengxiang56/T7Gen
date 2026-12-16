@@ -1,6 +1,6 @@
-.SUBCKT MGEN_NAND2 A1 A2 ZN VDD VSS VPP VBB
+.SUBCKT T7GEN_NAND2 A1 A2 ZN VDD VSS VPP VBB
 MN_A1 ZN   A1 mid VBB nch_svt_mac L=8n nfin=2
 MN_A2 mid  A2 VSS VBB nch_svt_mac L=8n nfin=2
 MP_A1 ZN   A1 VDD VPP pch_svt_mac L=8n nfin=2
 MP_A2 ZN   A2 VDD VPP pch_svt_mac L=8n nfin=2
-.ENDS MGEN_NAND2
+.ENDS T7GEN_NAND2

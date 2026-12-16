@@ -9,7 +9,7 @@ case "$1" in
              if [[ -e placed.gds || -e routed.gds ]]; then echo "Output already exists in $job, use a fresh job directory"; exit 2; fi
              ln -sf ../cell-library.lef ../leaves.gds ../route_fixture.tcl .
              if [[ -s placement-probes.v && ! -e frozen-placement.def ]]; then
-                 STDGEN_BUILD_PLACEMENT=1 innovus -nowin -batch -files "$work/surround.tcl" > placement-build.log 2>&1 || exit 2
+                 T7GEN_BUILD_PLACEMENT=1 innovus -nowin -batch -files "$work/surround.tcl" > placement-build.log 2>&1 || exit 2
                  test -s placement.rpt && test -s fixture.def || { tail -40 placement-build.log; exit 2; }
                  # Keep the actual swapped physical masters; all signal bindings must survive.
                  python3 - <<'PYTHON' || exit 2
@@ -42,7 +42,7 @@ PYTHON
         ;;
     calibre)
         check() {
-            python3 check_layout.py "$N7_ROOT" "$1" "$1/checks" MGEN_CONTEXT --only context || test $? = 1
+            python3 check_layout.py "$N7_ROOT" "$1" "$1/checks" T7GEN_CONTEXT --only context || test $? = 1
         }
         while read -r job; do
             check "$job/placed"

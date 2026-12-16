@@ -1,7 +1,7 @@
 #pragma once
 #include "routing/detail.hpp"
 
-namespace stdgen::routing_detail {
+namespace t7gen::routing_detail {
 std::vector<Placement> contact_variants(const Placement&);
 bool single_row_trunks(const Placement&,const std::vector<Job>&,
                        const std::function<bool(Placement,std::vector<NetRoute>)>&);

@@ -1,6 +1,6 @@
 #pragma once
 #include "tech/tsmc7/grid.hpp"
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 struct ChannelNet {
     std::string name;
     bool pin;

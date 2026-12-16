@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <iterator>
 
-namespace stdgen::routing_detail::release {
+namespace t7gen::routing_detail::release {
 
 using Owners=std::vector<size_t>;
 using Plans=std::vector<Owners>;
@@ -87,4 +87,4 @@ Plans exits(const Tracks& grid,const Job& job,const Tracks::Bits& mandatory,
     }
     return plans;
 }
-} // namespace stdgen::routing_detail::release
+} // namespace t7gen::routing_detail::release

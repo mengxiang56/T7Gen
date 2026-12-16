@@ -2,7 +2,7 @@
 #include "tech/tsmc7/multirow.hpp"
 #include <map>
 #include <stdexcept>
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 class ContactCheckInconclusive : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;

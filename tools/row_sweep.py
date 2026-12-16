@@ -75,7 +75,7 @@ def run_count(rows, config, args, root, name):
     if rows>1:
         if args.max_metal_layer is not None:
             config['para']['max_metal_layer']=args.max_metal_layer
-    env = {**os.environ, 'STDGEN_SEED': str(args.seed)}
+    env = {**os.environ, 'T7GEN_SEED': str(args.seed)}
     record = run_generator(args.generator, directory, config, env, 'generation.log', args.index)
     status = {0: 'finished', 124: 'timeout'}.get(record['returncode'], 'failed')
     fixed = config['para'].get('H240_FIXED_WIDTH_NM')
@@ -158,13 +158,13 @@ def main():
     p.add_argument('config', type=Path, help='configuration with paths relative to its directory')
     p.add_argument('index', type=int)
     p.add_argument('output', type=Path, help='new archive directory')
-    p.add_argument('--generator', type=Path, default=Path(__file__).resolve().parents[1]/'bin/MGen')
+    p.add_argument('--generator', type=Path, default=Path(__file__).resolve().parents[1]/'bin/T7Gen')
     p.add_argument('--rows', default='1,2,3,4')
     p.add_argument('--mode', choices=('configured', 'enumerate'), default='configured',
                    help='keep configured search paths (default) or force alternatives and width steps')
     p.add_argument('--seconds', type=int, help='override H240_SECONDS (default from config or 3600), 0 for untimed multirow search')
     p.add_argument('--max-metal-layer',type=int,choices=range(2,6),help='multi-row internal metal ceiling (default M2)')
-    p.add_argument('--seed', type=int, default=os.getenv('STDGEN_SEED', '1'))
+    p.add_argument('--seed', type=int, default=os.getenv('T7GEN_SEED', os.getenv('STDGEN_SEED', '1')))
     args = p.parse_args()
     counts = sorted(set(int(v) for v in args.rows.split(',')))
     if not counts or min(counts)<1 or args.index<0:

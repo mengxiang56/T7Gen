@@ -16,7 +16,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace stdgen {
+namespace t7gen {
 using namespace routing_detail;
 
 namespace {
@@ -575,4 +575,4 @@ std::vector<NetRoute> route_h240(const Cell& cell, Placement& layout, const Conf
                   << ", track " << layout.inner_access_track << '\n';
     return routes;
 }
-} // namespace stdgen
+} // namespace t7gen

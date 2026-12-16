@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 TOOLS = Path(__file__).resolve().parents[2]/"tools/research"
@@ -82,6 +83,47 @@ class Memory(unittest.TestCase):
             self.assertEqual(len({json.loads(s)["id"] for s in pool.map(create,range(12))}),12)
         self.runcli("audit")
         self.runcli("audit","--baseline",ok=False)
+
+    def test_renamed_history(self):
+        note = "MGen 生成，T7DRC 验收，E26-MGen-pair，/tmp/MGen"
+        self.runcli("task", "--owner", "test", "--id", "test-legacy", "--title", "MGen", "--note", note)
+        self.assertIn("T7Gen 生成，T7DRC 验收，E26-MGen-pair，/tmp/MGen", self.runcli("status").stdout)
+        for term in ("T7DRC", "mgen", "T7Gen"):
+            self.assertIn("test-legacy", self.runcli("search", term, "--limit", "100").stdout)
+        self.assertEqual(json.loads(self.runcli("show", "test-legacy").stdout)["note"], note)
+
+    def test_archived_document_identity(self):
+        old = "R00/workspace/docs/Legacy.md"
+        key = "R00/workspace/docs/T7DRC.md"
+        db = connect(self.home)
+        self.addCleanup(db.close)
+        blob = archive(self.home, b"report", "blob")
+        db.execute("INSERT INTO evidence VALUES (?,?)", (old, blob))
+        catalog = self.path / "catalog"
+        catalog.mkdir()
+        (catalog / "migration.ids").write_text("")
+        (catalog / "seed.json").write_text("[]")
+        (catalog / "sources.tsv").write_text(f"key\tsha256\n{key}\t{digest(b'report')}\n")
+        with patch("builtins.print"), patch.object(memory, "DOC", self.path), patch.object(
+                memory, "DOCUMENT_KEYS", {key: digest(old.encode())}):
+            names = memory.display_names(db)
+            self.assertEqual(memory.current_names("Legacy 验收，E-Legacy，Legacy.md", names),
+                             "T7DRC 验收，E-Legacy，Legacy.md")
+            memory.audit(db, self.home, baseline=True)
+            db.execute("UPDATE evidence SET file=?", (archive(self.home, b"other", "blob"),))
+            with self.assertRaisesRegex(ValueError, "missing or replaced"):
+                memory.audit(db, self.home, baseline=True)
+            db.execute("UPDATE evidence SET name=?, file=?", (key, blob))
+            with self.assertRaisesRegex(ValueError, "missing or replaced"):
+                memory.audit(db, self.home, baseline=True)
+
+    def test_seed_compatibility(self):
+        (self.path/"cell.cdl").write_text("M0 dummy\n")
+        (self.path/"config.json").write_text('{"para":{"NUM_ROWS":1}}')
+        for env, seed in [({"STDGEN_SEED":"2"}, "2"), ({"T7GEN_SEED":"4","STDGEN_SEED":"2"}, "4")]:
+            (self.path/"status.json").write_text(json.dumps(dict(rc=124, env=env)))
+            summary, _ = ingest.read_run((self.home, self.path))
+            self.assertEqual(summary["seed"], seed)
 
     def test_plan_deduplication(self):
         plan = dict(binary="bin", cdl="input", config="cfg", budget=60, seeds=[1],

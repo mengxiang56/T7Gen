@@ -4,7 +4,7 @@
 #include <map>
 #include <tuple>
 
-namespace stdgen::placement::tiles {
+namespace t7gen::placement::tiles {
 using Span=std::pair<int,int>;
 using Contour=std::map<std::string,Span>;
 struct Profile {

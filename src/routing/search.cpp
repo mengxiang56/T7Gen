@@ -22,7 +22,7 @@
 #include <numeric>
 #include <stdexcept>
 
-namespace stdgen::routing_detail {
+namespace t7gen::routing_detail {
 
 void NetOrder::apply(std::vector<size_t>& order,const Tracks& tracks,const std::vector<Job>& jobs,
                      const std::vector<size_t>& genes) const {
@@ -126,11 +126,11 @@ struct Region {
 
 unsigned route_threads(size_t slots) {
     unsigned count=std::min(4u,std::max(1u,std::thread::hardware_concurrency()));
-    if (const char* env=std::getenv("STDGEN_ROUTE_THREADS")) {
+    if (const char* env=std::getenv("T7GEN_ROUTE_THREADS")) {
         std::string_view value(env);
         auto parsed=std::from_chars(value.begin(),value.end(),count);
         if (parsed.ec!=std::errc{} || parsed.ptr!=value.end() || !count)
-            throw std::invalid_argument("STDGEN_ROUTE_THREADS must be a positive integer");
+            throw std::invalid_argument("T7GEN_ROUTE_THREADS must be a positive integer");
     }
     return std::min<size_t>(count,slots);
 }
@@ -153,7 +153,6 @@ struct Slot {
     std::vector<std::tuple<size_t,size_t,Node>> contests;
     SlotStats stats;
     BranchFailures failures;
-    RouteDiagnostics diagnostics;
     bool complete=false;
 };
 
@@ -939,7 +938,6 @@ class Population : private SlotStats {
         grid.prefer_lower=price_upper && k%3==2;
         if (grid.physical_rows) grid.cut_prices=&cut_history.prices;
         cut_history.journal=&output.hits;
-        if (grid.diagnostics) grid.diagnostics=&output.diagnostics;
         if (grid.failures) grid.failures=&output.failures;
     }
 
@@ -954,13 +952,6 @@ class Population : private SlotStats {
             auto& sample=grid.failures->edges[key];
             if (!sample.count) sample.cuts=value.cuts;
             sample.count+=value.count;
-        }
-        if (grid.diagnostics) for (const auto& [name,f]:slot.diagnostics.nets) {
-            auto& target=grid.diagnostics->nets[name];
-            target.left=std::min(target.left,f.left); target.right=std::max(target.right,f.right);
-            target.first_row=std::min(target.first_row,f.first_row); target.last_row=std::max(target.last_row,f.last_row);
-            target.blockers.insert(f.blockers.begin(),f.blockers.end());
-            target.cut_rows.insert(f.cut_rows.begin(),f.cut_rows.end());
         }
     }
 
@@ -1256,7 +1247,7 @@ public:
             }
         }
         const bool exchange=grid.physical_rows>=4 && grid.devices_layout &&
-                            !exhausted && !local && effort!=n7::RouteEffort::Compete;
+                            !local && effort!=n7::RouteEffort::Compete;
         const auto begin=Config::Clock::now();
         if (exchange && witness && !unbound.empty() && begin<grid.deadline && (deep || unbound.size()>=2)) {
             auto candidate=*witness;
@@ -1292,8 +1283,7 @@ public:
         if (population.empty()) population.push_back({std::vector<size_t>(jobs.size())});
         // An exploration probe with over a third of its nets still open in
         // *every* seed gets an order restart before spending effort on children.
-        // The full screen and exhausted-budget contracts retain their budgets.
-        const bool poor_probe=grid.physical_rows && !exhausted && effort==n7::RouteEffort::Explore &&
+        const bool poor_probe=grid.physical_rows && effort==n7::RouteEffort::Explore &&
             std::all_of(population.begin(),population.end(),[](const Candidate& c){
                 return 3*size_t(std::count(c.genes.begin(),c.genes.end(),0))>c.genes.size();
             });
@@ -1341,9 +1331,9 @@ public:
             if (!probe) search_log("Best fitness: ",best,", Average fitness: ",average);
             plateau=best>previous_best ? 0 : plateau+1;
             previous_best=best;
-            if (deep && !exhausted && plateau>=8) break;
+            if (deep && plateau>=8) break;
             if (exhausted && generation==max_generations && offspring.size()==population_size) *exhausted=true;
-            if (((!exhausted && !deep) || std::all_of(population.front().genes.begin(),population.front().genes.end(),
+            if ((!deep || std::all_of(population.front().genes.begin(),population.front().genes.end(),
                                           [](auto id){return id!=0;})) &&
                 (best>=2 || std::abs(best-average)<1e-6)) break;
             mutation_probability=std::pow(10.0,2*(average/best-1));
@@ -1378,7 +1368,7 @@ public:
         }
         if (!local && grid.physical_rows && population.front().fitness<2) finish_pairs(population);
         if (grid.physical_rows && population.front().fitness<2 && !grid.expired())
-            if (const char* mode=std::getenv("STDGEN_JOINT_RELEASE");mode && std::string_view(mode)=="1")
+            if (const char* mode=std::getenv("T7GEN_JOINT_RELEASE");mode && std::string_view(mode)=="1")
                 finish_release(population);
         if (grid.physical_rows)
             search_log("incremental-cuts intercepts=",cut_intercepts," directed_rips=",cut_rips,
@@ -1426,17 +1416,7 @@ public:
         for (auto i:net_ids) {
             const auto id=population.front().genes[i];
             if (id) result.push_back(entry(id).route);
-            else {
-                result.push_back({jobs[i].name,{},{},{0,0,-1},false});
-                if (grid.diagnostics) {
-                    auto& f=grid.diagnostics->nets[jobs[i].name];
-                    for (const auto& group:jobs[i].contacts) for (Node n:group) {
-                        f.include(n);
-                        for (size_t other:net_ids) if (auto gene=population.front().genes[other])
-                            if (Tracks::has(entry(gene).keepout,landing(n))) f.blockers.insert(other);
-                    }
-                }
-            }
+            else result.push_back({jobs[i].name,{},{},{0,0,-1},false});
         }
         if (grid.physical_rows && grid.devices_layout) {
             size_t connected=std::count_if(result.begin(),result.end(),[](const NetRoute& net){return net.connected;});
@@ -1445,15 +1425,7 @@ public:
                 auto nets=n7::device_access(result,r);
                 std::vector<const NetRoute*> owners;
                 for (const auto& net:nets) owners.push_back(&net);
-                std::vector<n7::CutSite> witness;
-                auto plan=n7::native_cuts(owners,n7::width(row),&witness);
-                if (plan.violations && grid.diagnostics) {
-                    grid.diagnostics->invalid_cut_rows.insert(r);
-                    for (auto site:witness) {
-                        auto& failure=grid.diagnostics->nets[owners.at(site.owner)->name];
-                        failure.include({site.col,n7::global_track(r,site.track),site.via ? 2 : 1});
-                    }
-                }
+                auto plan=n7::native_cuts(owners,n7::width(row));
                 search_log("population-row row=",r," connected=",connected," jobs=",jobs.size(),
                            " contacts_clear=",n7::contacts_clear(row,nets)," native_cuts=",!plan.violations);
                 if (grid.failures && connected==jobs.size()) {
@@ -1480,10 +1452,10 @@ std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,
     if (placement.width<0 || placement.width>(std::numeric_limits<int>::max()-2*n7::pitch)/(n7::pitch/2))
         throw std::overflow_error("routing grid dimensions outside supported range");
     auto seed=static_cast<unsigned long>(std::chrono::system_clock::now().time_since_epoch().count());
-    if (const char* replay=std::getenv("STDGEN_SEED")) {
+    if (const char* replay=std::getenv("T7GEN_SEED")) {
         std::string token(replay);
         if (token.empty() || token.find_first_not_of("0123456789")!=std::string::npos)
-            throw std::runtime_error("STDGEN_SEED must be an unsigned integer");
+            throw std::runtime_error("T7GEN_SEED must be an unsigned integer");
         seed=std::stoul(token);
     }
     seed+=variant;
@@ -1497,4 +1469,4 @@ std::vector<NetRoute> search_routes(const Cell& cell,const Placement& placement,
     return run_population(std::move(tracks),assigned ? *assigned : build_jobs(cell,placement),seed,probe);
 }
 
-} // namespace stdgen::routing_detail
+} // namespace t7gen::routing_detail

@@ -8,7 +8,7 @@
 #include <set>
 #include <tuple>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // An unbroken diffusion island is a trail of source/drain edges. Each
 // connected component needs at least max(1,odd_degree_vertices/2) trails.
 inline int diffusion_lower_bound(const Cell& cell) {

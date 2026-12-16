@@ -13,6 +13,7 @@ from decimal import Decimal
 
 import klayout.db as db
 from lef_runtime import LIB
+from fixture_names import TOP
 from catalog_settings import CatalogSettings, write_route
 
 SRC = Path(__file__).resolve().parent
@@ -247,7 +248,7 @@ def generate(a):
         height=12+(len(group)+cols-1)//cols*pitch_y
         pin=group[0]['pin']
         direction=target_info['pins'].get(pin)
-        netlist=['module MGEN_CONTEXT('+((direction+' PORT') if pin else '')+');']
+        netlist=[f'module {TOP}('+((direction+' PORT') if pin else '')+');']
         commands=[]
         double_rows=[]
         for idx,c in enumerate(group):

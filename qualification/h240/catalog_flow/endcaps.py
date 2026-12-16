@@ -12,8 +12,9 @@ from measure import write
 def check(job):
     d=Path(job['path'])
     if not int(job['physical_markers']):return []
+    context=run.fixture_top(d.parent)
     def marks(folder):
-        return result(d/folder/'checks/context','MGEN_CONTEXT',run.DECK)[1]
+        return result(d/folder/'checks/context',context,run.DECK)[1]
     final=marks('filled'); unwired=marks('without-wires')
     retained={k:min(n,unwired[k]) for k,n in final.items() if k[0]!=VOLTAGE_NOTICE and unwired[k]}
     if not retained:return []
@@ -21,7 +22,7 @@ def check(job):
     folder.mkdir(exist_ok=True)
     ly=db.Layout()
     ly.read(str(d/'placed.gds'))
-    top=ly.cell('MGEN_CONTEXT')
+    top=ly.cell(context)
     removed=Counter()
     for inst in list(top.each_inst()):
         name=inst.cell.name
@@ -33,7 +34,7 @@ def check(job):
             opts=db.SaveLayoutOptions()
             opts.select_cell(top.cell_index())
             ly.write(str(folder/'frame.gds'),opts)
-            run.flatten(folder/'frame.gds',folder/'context.gds',d/'filled/pegasus/BEOL.gds')
+            run.flatten(folder/'frame.gds',folder/'context.gds',d/'filled/pegasus/BEOL.gds',top_name=context)
         run.drc(d.parent,folder)
         after=marks('without-endcaps')
     else:after=unwired

@@ -1,6 +1,6 @@
 #pragma once
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // All horizontal distances are in half nanometres.
 constexpr int cm0_mask_pitch = 228, cm0_long_b_pitch = 171;
 inline bool cm0_pair_ok(int dx,bool both_long_b) {

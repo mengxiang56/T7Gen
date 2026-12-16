@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <utility>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Half-nanometre coordinates of 20 nm square holes. A domain is an
 // interval containing the remaining center positions on one M1 stripe.
 inline constexpr std::array<int,3> via0_shifts{0,-5,5};

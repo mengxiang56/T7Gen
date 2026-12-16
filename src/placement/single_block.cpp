@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 using z3::expr;
 using Ids = std::unordered_map<std::string,int>;

@@ -3,7 +3,7 @@
 #include <stdexcept>
 
 namespace {
-using namespace stdgen::n7;
+using namespace t7gen::n7;
 using Deadline=std::chrono::steady_clock::time_point;
 
 void gate_choices(Deadline end) {
@@ -57,7 +57,7 @@ void gate_escape(Deadline end) {
 }
 
 int main() {
-    using namespace stdgen::n7;
+    using namespace t7gen::n7;
     auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(1);
     std::vector<DiffusionGroup> groups;
     for (int band:{0,1}) for (int i:{0,1,2}) {
@@ -68,13 +68,13 @@ int main() {
     // Reconstruct the two diffusion chains and pass them through the same
     // terminal-group builder used by route_whole. All three nets have
     // multiple physical groups even without a signal port declaration.
-    stdgen::Cell cell{"projection",{},{}};
-    stdgen::Placement block{{},{},30};
+    t7gen::Cell cell{"projection",{},{}};
+    t7gen::Placement block{{},{},30};
     for (bool upper:{false,true}) {
         std::string rail=upper ? "VDD" : "VSS",side=upper ? "net06" : "net04";
         std::string chain[]={rail,side,"net07",side,rail};
         for (int i=0;i<4;++i) {
-            stdgen::Fet fet{(upper ? "P" : "N")+std::to_string(i),chain[i],
+            t7gen::Fet fet{(upper ? "P" : "N")+std::to_string(i),chain[i],
                            i==1 || i==2 ? "C" : "B",chain[i+1],rail,upper,2};
             cell.devices.push_back(fet);
             (upper ? block.p : block.n).push_back({fet,22+2*i,false});

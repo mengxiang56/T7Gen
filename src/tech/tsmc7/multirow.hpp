@@ -5,8 +5,8 @@
 #include <algorithm>
 #include <optional>
 #include <memory>
-namespace stdgen::placement { struct RouteConflict; }
-namespace stdgen::n7 {
+namespace t7gen::placement { struct RouteConflict; }
+namespace t7gen::n7 {
 struct Rectangle { int layer,mask,left,bottom,right,top; };
 struct Label { int layer,type,x,y; std::string name; int tile=-1; bool access=false; };
 struct RowGeometry {
@@ -25,8 +25,6 @@ RowGeometry shape_pin_stems(const RowGeometry&,int width,int rows);
 std::optional<RowGeometry> pack_column_stems(const RowGeometry&,int width,int rows);
 bool pin_windows(const RowGeometry&,const Cell&,int width,int rows,std::string& failure);
 std::optional<RowGeometry> legalize_row_access(const RowGeometry&,int width,int rows,std::chrono::steady_clock::time_point deadline,unsigned seed,std::string* failure=nullptr);
-struct SatRoute;
-struct WindowBudget;
 struct RowRouteInputs;
 // Connect replays child trees, joins their ports and tries one insertion pass.
 // Assemble also allows repeated insertions and incumbent exchange.
@@ -54,7 +52,9 @@ int contact_demand(const RowRouteInputs&);
 std::pair<int,int> repair_demand(const RowRouteInputs&,const std::vector<NetRoute>&);
 std::shared_ptr<const RowRouteInputs> prepare_row_route(const Cell&,const Placement&,const Config&,bool& cpo_rejected);
 bool gate_taps_connected(const Cell&,const Placement&,const Config&,const std::vector<NetRoute>&);
-std::vector<NetRoute> route_whole(const Cell&,const Placement&,const Config&,unsigned seed,std::chrono::steady_clock::time_point deadline,SatRoute* fallback=nullptr,bool* exhausted=nullptr,bool* cpo_rejected=nullptr,std::shared_ptr<const RowRouteInputs> prepared={},WindowBudget* window=nullptr,RouteEffort effort=RouteEffort::Screen,const std::atomic<bool>* cancel = nullptr,placement::RouteConflict* conflict=nullptr,const std::vector<NetRoute>* prior=nullptr);
+std::vector<NetRoute> route_whole(const Cell&,const Placement&,const Config&,unsigned seed,std::chrono::steady_clock::time_point deadline,
+        std::shared_ptr<const RowRouteInputs> prepared={},RouteEffort effort=RouteEffort::Screen,
+        const std::atomic<bool>* cancel=nullptr,placement::RouteConflict* conflict=nullptr,const std::vector<NetRoute>* prior=nullptr);
 void generate_native_rows(const Cell&,const Config&);
 void write_rows(const std::filesystem::path&,const Cell&,const RowGeometry&);
 

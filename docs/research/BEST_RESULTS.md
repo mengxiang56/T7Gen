@@ -1,14 +1,30 @@
 # 最佳版图及有潜力的失败候选
 
+## 2026-12-16 · 多行生成回归
+
+E26-config-clean 的安装版 `00122c83` 在下列五个输入上各跑种子 1、60 秒上限。5/5 通过电气回读和 LEF 基本一致性检查。与 `ee1f5af0` 同种子相比，GDS 忽略日期后相同，LEF 逐字节相同。下表保留上一轮双种子选优结果。
+
+E26-retire-final，`ce5e6f51` 对 `ee1f5af0`。M2，种子 1、7，每次上限 60 秒，单布局工位、单布线线程，20 个作业各限 4 逻辑核。两版按种子配对，跨种子选优结果相同。可用 `python3 -B tools/research/memory.py best --binary ee1f5af0 --cap 2` 查上一版。全局 M2 最佳表未变化。
+
+|样本|行数|CPP|加权线长 nm|过孔|浮空|安装版运行 ID|
+|---|---:|---:|---:|---:|---:|---|
+|BUFFD36|4|14|1440|15|0|run-e5deede830c9abff4fa206d7|
+|CKBD16|3|9|1020|9|0|run-a93d71cdd385776d35ca69d4|
+|FA1D2|2|10|3538|19|0|run-787459e2377f618ec1f1b8b9|
+|FA4|4|21|15254|75|4|run-16d91091a0b9286850cd6e15|
+|ND2D1|1|4|560|4|0|run-29395b96ce34b60e697545ea|
+
+本轮只验证清理前后的行为，FA4 最佳图两版都有 4 个浮空位。未重跑一小时大样本、独立 CCI 或正式 T7DRC。
+
 ## 2026-12-15 · 纳入 E26-night-search
 
-[历史最佳](catalog/best-m2.tsv)和[隔离填充筛查](catalog/best-m2-isolated.tsv)各 78 组。两表均更新了四行 MID200 和 MUL100 的同面积结果。MID200 为 35 CPP、21636 nm、109 孔，MUL100 为 19 CPP、9024 nm、60 孔，两者均零浮填。此前的 [历史表](catalog/best-m2-before-night.tsv)和[隔离表](catalog/best-m2-isolated-before-night.tsv)保留。历史 MDRC 结论绑定原先的受测文件。
+[历史最佳](catalog/best-m2.tsv)和[隔离填充筛查](catalog/best-m2-isolated.tsv)各 78 组。两表均更新了四行 MID200 和 MUL100 的同面积结果。MID200 为 35 CPP、21636 nm、109 孔，MUL100 为 19 CPP、9024 nm、60 孔，两者均零浮填。此前的 [历史表](catalog/best-m2-before-night.tsv)和[隔离表](catalog/best-m2-isolated-before-night.tsv)保留。历史 T7DRC 结论绑定原先的受测文件。
 
 按二进制汇总的 [R09](catalog/best-m2-1a269307.tsv) 28 组和 [R10](catalog/best-m2-ce5e6f51.tsv) 29 组包含不同预算。等预算比较查 [25 组配对表](catalog/r09-r10-3600.tsv)。独立 CCI 覆盖范围沿用各批记录。
 
-## 2026-12-14 · 历史融合八图 MDRC
+## 2026-12-14 · 历史融合八图 T7DRC
 
-**FACT** 本次受测的八图保留原历史排名和实物编号，均有 MDRC 残留。不得把成功回读等同于全库合格。内部标记明确的三图为 COL2_PP_2、COL4_PP_2、ALIGN148。其他五图仍有拼接和集成问题。 [结果与复现](handoffs/2026-12-14-mdrc.md)
+**FACT** 本次受测的八图保留原历史排名和实物编号，均有 T7DRC 残留。不得把成功回读等同于全库合格。内部标记明确的三图为 COL2_PP_2、COL4_PP_2、ALIGN148。其他五图仍有拼接和集成问题。 [结果与复现](handoffs/2026-12-14-t7drc.md)
 
 ## 2026-12-13 · R10
 
@@ -32,7 +48,7 @@
 
 [安装版 M2 的 44 组](catalog/best-m2-01702e96-before-mac6.tsv) · [跨版本隔离填充 57 组](catalog/best-m2-isolated-before-mac6.tsv) · [原资格 57 组](catalog/best-m2-before-mac6.tsv) · [V15 配对、回归及恢复入口](handoffs/2026-12-13-v15.md)
 
-按原 CDL、M2 和行数选优。下列均通过电气回读、LEF、填充筛选和独立 CCI。浮空填充不为零，未做正式 MDRC。跨版本记录含独立原型。以交接中的安装版配对比较 c21。
+按原 CDL、M2 和行数选优。下列均通过电气回读、LEF、填充筛选和独立 CCI。浮空填充不为零，未做正式 T7DRC。跨版本记录含独立原型。以交接中的安装版配对比较 c21。
 
 |管数|行×CPP|行·CPP|加权 nm|过孔|浮空|运行|
 |---|---:|---:|---:|---:|---:|---|
@@ -49,7 +65,7 @@ Vsnapshot 的 54 份真快照回验通过，含四行 35 差 2。固定八行 76
 
 [安装版 M2 的 43 组](catalog/best-m2-49dc1db5.tsv)　[跨版本附加填充筛选 56 组](catalog/best-m2-isolated-before-v15.tsv)　[跨版本原资格 56 组](catalog/best-m2-before-v15.tsv)　[真实配对与局限](handoffs/2026-12-13-frontier.md)
 
-下表按正常退出、原网表回读、LEF 和附加填充检查统计，取单布局工位同预算配对中的安装版最佳。跨版本索引还包含固定探针和未合入的实验。未进行全库 MDRC。
+下表按正常退出、原网表回读、LEF 和附加填充检查统计，取单布局工位同预算配对中的安装版最佳。跨版本索引还包含固定探针和未合入的实验。未进行全库 T7DRC。
 
 |管数|行×CPP|行·CPP|加权 nm|过孔|浮空|运行|
 |---|---:|---:|---:|---:|---:|---|
@@ -63,7 +79,7 @@ E26-Ujoint 的 192 管四行 35 CPP 是真实缺一网候选，见 run-2ce4bf574
 
 ## 之前交付的跨版本快照
 
-[M2 组内最佳 53 条](catalog/best-m2-before-frontier.tsv) 含完整 CDL 摘要、实验、来源路径与运行 ID。[迁移时索引](catalog/best-m2-r00.tsv)另存。下表是历史跨版本的入围实物，包含未合入原型和重复导出。它们证明曾经产生过这些图，不能保证当前二进制能复现，也不能证明通过正式 MDRC。[入围和排序口径](knowledge/evaluation.md)。
+[M2 组内最佳 53 条](catalog/best-m2-before-frontier.tsv) 含完整 CDL 摘要、实验、来源路径与运行 ID。[迁移时索引](catalog/best-m2-r00.tsv)另存。下表是历史跨版本的入围实物，包含未合入原型和重复导出。它们证明曾经产生过这些图，不能保证当前二进制能复现，也不能证明通过正式 T7DRC。[入围和排序口径](knowledge/evaluation.md)。
 
 |对象|行×CPP|行·CPP|加权 nm|过孔|浮空|run- 后缀|
 |---|---:|---:|---:|---:|---:|---|

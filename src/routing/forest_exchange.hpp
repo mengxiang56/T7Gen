@@ -5,7 +5,7 @@
 #include <numeric>
 #include <random>
 
-namespace stdgen::routing_detail {
+namespace t7gen::routing_detail {
 
 // A displacement can move the last unconnected branch to a different net.
 // Keep the best complete forest outside this walk and never publish a prefix.
@@ -65,4 +65,4 @@ public:
     void restart() {std::fill(last.begin(),last.end(),0);}
     void shuffle(std::vector<size_t>& nets) {std::shuffle(nets.begin(),nets.end(),rng);}
 };
-} // namespace stdgen::routing_detail
+} // namespace t7gen::routing_detail

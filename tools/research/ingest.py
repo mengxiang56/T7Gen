@@ -87,7 +87,7 @@ def read_run(args):
     env = s.get("env", {})
     summary = dict(files=files, rc=rc, rows=rows, cap=cap, cdl=digest(cdl),
                    devices=len(re.findall(rb"(?im)^\s*m\S*\s+", cdl)),
-                   seed=env.get("STDGEN_SEED", s.get("seed")), binary=s.get("binary"),
+                   seed=env.get("T7GEN_SEED", env.get("STDGEN_SEED", s.get("seed"))), binary=s.get("binary"),
                    budget=para.get("H240_SECONDS", s.get("budget")),
                    seconds=s.get("wall", s.get("wall_seconds", s.get("sec", s.get("wall_s")))),
                    result="failed" if rc else "no_single_gds")

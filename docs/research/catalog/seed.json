@@ -62,7 +62,7 @@
     "kind": "task",
     "state": "planned",
     "title": "物理验收与库级质量",
-    "note": "跟踪引脚接入、寄生与时序，按指定输入独立记录 MDRC 五类证据。尚未授权运行。"
+    "note": "跟踪引脚接入、寄生与时序，按指定输入独立记录 T7DRC 五类证据。尚未授权运行。"
   },
   {
     "id": "H-lastnet",
@@ -77,7 +77,7 @@
     "kind": "experiment",
     "state": "inconclusive",
     "title": "按双侧源漏断口压紧",
-    "note": "四颗回归，原始记录独立于正式 MDRC。",
+    "note": "四颗回归，原始记录独立于正式 T7DRC。",
     "evidence": "docs/research/HISTORY.md"
   },
   {

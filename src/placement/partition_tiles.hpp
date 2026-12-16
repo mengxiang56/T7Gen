@@ -1,7 +1,7 @@
 #pragma once
 #include "placement/producer_schedule.hpp"
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 // Assign entire non-rail diffusion components to two-row subproblems.
 // Each crossing net becomes a temporary port on both sides of the cut.
 std::vector<Cell> split_tile_cells(const Cell&,int count,unsigned seed,const PlacementFeedback&,

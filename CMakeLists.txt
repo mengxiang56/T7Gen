@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(MGen LANGUAGES CXX)
+project(T7Gen LANGUAGES CXX)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,13 +21,11 @@ if(NOT Z3_INCLUDE_DIR OR NOT Z3_LIBRARY)
 endif()
 
 set(tsmc7 src/tech/tsmc7)
-add_library(h240-sat-router STATIC ${tsmc7}/sat_router.cpp)
-add_library(mgen-routing STATIC
+add_library(t7gen-routing STATIC
   src/routing/jobs_grid.cpp
   src/routing/net_route.cpp
   src/routing/search.cpp
   src/routing/negotiation.cpp
-  src/routing/window_repair.cpp
   src/routing/native_rows.cpp
   ${tsmc7}/channel_solver.cpp
   ${tsmc7}/diffusion_seams.cpp
@@ -37,10 +35,10 @@ add_library(mgen-routing STATIC
   src/routing/single_row_trunks.cpp
   src/routing/single_row_contacts.cpp
   src/routing/h240_single.cpp)
-target_link_libraries(mgen-routing PRIVATE h240-sat-router ${Z3_LIBRARY})
-target_include_directories(mgen-routing PRIVATE ${Z3_INCLUDE_DIR})
+target_link_libraries(t7gen-routing PRIVATE ${Z3_LIBRARY})
+target_include_directories(t7gen-routing PRIVATE ${Z3_INCLUDE_DIR})
 
-add_library(mgen-local-placement STATIC
+add_library(t7gen-local-placement STATIC
   src/placement/placement.cpp
   src/placement/row_assignment.cpp
   src/placement/route_feedback.cpp
@@ -62,21 +60,20 @@ add_library(mgen-local-placement STATIC
   src/placement/single_row_orders.cpp
   src/placement/producer_schedule.cpp
   src/placement/placement_blocks.cpp
-  ${tsmc7}/paired_rows.cpp
   src/placement/sa_global.cpp
   src/placement/euler_block.cpp
   src/placement/h240_blocks.cpp
   src/placement/single_block.cpp
   ${tsmc7}/block_contacts.cpp)
-target_link_libraries(mgen-local-placement PUBLIC mgen-routing ${Z3_LIBRARY})
+target_link_libraries(t7gen-local-placement PUBLIC t7gen-routing ${Z3_LIBRARY})
 
-add_executable(stdgen-rebuilt
+add_executable(T7Gen
   src/io/main.cpp
   src/io/candidate_snapshot.cpp
   src/io/gds.cpp
   ${tsmc7}/channel.cpp
   ${tsmc7}/multirow.cpp)
-target_link_libraries(stdgen-rebuilt PRIVATE mgen-local-placement OpenSSL::Crypto)
+target_link_libraries(T7Gen PRIVATE t7gen-local-placement OpenSSL::Crypto)
 
 add_executable(gate-coloring-check EXCLUDE_FROM_ALL tests/unit/gate_coloring.cpp)
 add_executable(h240-metal-access-check EXCLUDE_FROM_ALL tests/unit/h240_metal_access.cpp)
@@ -84,36 +81,38 @@ add_executable(h240-native-tracks-check EXCLUDE_FROM_ALL tests/unit/native_track
 add_executable(h240-block-contacts-check EXCLUDE_FROM_ALL tests/unit/block_contacts.cpp ${tsmc7}/block_contacts.cpp)
 
 add_executable(h240-placement-check EXCLUDE_FROM_ALL tests/unit/h240_placement.cpp src/io/gds.cpp)
-target_link_libraries(h240-placement-check PRIVATE mgen-local-placement)
+target_link_libraries(h240-placement-check PRIVATE t7gen-local-placement)
 
-foreach(target h240-sat-router mgen-routing stdgen-rebuilt mgen-local-placement h240-placement-check
+foreach(target t7gen-routing T7Gen t7gen-local-placement h240-placement-check
                gate-coloring-check
                h240-metal-access-check h240-native-tracks-check h240-block-contacts-check)
   target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
 endforeach()
-foreach(target stdgen-rebuilt mgen-local-placement h240-placement-check h240-native-tracks-check h240-block-contacts-check)
+foreach(target T7Gen t7gen-local-placement h240-placement-check h240-native-tracks-check h240-block-contacts-check)
   target_include_directories(${target} PRIVATE ${Z3_INCLUDE_DIR})
 endforeach()
 foreach(target h240-native-tracks-check h240-block-contacts-check)
-  target_link_libraries(${target} PRIVATE mgen-routing)
+  target_link_libraries(${target} PRIVATE t7gen-routing)
 endforeach()
-target_link_libraries(h240-metal-access-check PRIVATE mgen-routing)
+target_link_libraries(h240-metal-access-check PRIVATE t7gen-routing)
 target_link_libraries(h240-native-tracks-check PRIVATE ${Z3_LIBRARY})
 target_link_libraries(h240-block-contacts-check PRIVATE ${Z3_LIBRARY})
 
-set_target_properties(stdgen-rebuilt PROPERTIES OUTPUT_NAME MGen)
-# Keep the historical names available in both the build and install directories.
-add_custom_command(TARGET stdgen-rebuilt POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:stdgen-rebuilt>" "$<TARGET_FILE_DIR:stdgen-rebuilt>/stdgen-rebuilt"
-  COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:stdgen-rebuilt>" "$<TARGET_FILE_DIR:stdgen-rebuilt>/StdGen")
+# Old scripts and build invocations use these names. Only T7Gen is compiled.
+add_custom_target(stdgen-rebuilt DEPENDS T7Gen)
+foreach(alias MGen StdGen stdgen-rebuilt)
+  add_custom_command(TARGET T7Gen POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:T7Gen>" "$<TARGET_FILE_DIR:T7Gen>/${alias}")
+  install(PROGRAMS "$<TARGET_FILE_DIR:T7Gen>/${alias}" DESTINATION bin COMPONENT Runtime)
+endforeach()
 if(DEFINED solver_dir)
-  set_target_properties(stdgen-rebuilt PROPERTIES INSTALL_RPATH "$ORIGIN/../lib/stdgen")
+  set_target_properties(T7Gen PROPERTIES INSTALL_RPATH "$ORIGIN/../lib/t7gen")
   # Only expose the solver, never add the directory containing the old
   # libstdc++ to RUNPATH. A full install shares Z3 across experiment prefixes.
   get_filename_component(shared_solver "${shipped_solver}" REALPATH)
   string(CONFIGURE [=[
-    set(dir "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/stdgen")
+    set(dir "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/t7gen")
     set(link "${dir}/libz3.so.4.13")
     set(target "@shared_solver@")
     if(NOT EXISTS "${target}")
@@ -145,24 +144,17 @@ if(DEFINED solver_dir)
   # from a previous shared installation.
   install(CODE [[
     if(CMAKE_INSTALL_COMPONENT STREQUAL "BundledSolver" AND
-       IS_SYMLINK "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/stdgen/libz3.so.4.13")
+       IS_SYMLINK "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/t7gen/libz3.so.4.13")
       message(FATAL_ERROR "Install BundledSolver into a fresh Runtime prefix")
     endif()
   ]] COMPONENT BundledSolver)
-  install(FILES "${shared_solver}" DESTINATION lib/stdgen RENAME libz3.so.4.13
+  install(FILES "${shared_solver}" DESTINATION lib/t7gen RENAME libz3.so.4.13
           COMPONENT BundledSolver EXCLUDE_FROM_ALL)
 endif()
-install(TARGETS stdgen-rebuilt RUNTIME DESTINATION bin COMPONENT Runtime)
-install(PROGRAMS
-  "$<TARGET_FILE_DIR:stdgen-rebuilt>/StdGen"
-  "$<TARGET_FILE_DIR:stdgen-rebuilt>/stdgen-rebuilt"
-  DESTINATION bin COMPONENT Runtime)
-
-foreach(bundle h240_sat h240_lef)
-  file(GLOB modules CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${bundle}/*.py")
-  foreach(module IN LISTS modules)
-    get_filename_component(filename "${module}" NAME)
-    configure_file("${module}" "${bundle}/${filename}" COPYONLY)
-  endforeach()
-  install(FILES ${modules} DESTINATION "bin/${bundle}" COMPONENT Runtime)
+install(TARGETS T7Gen RUNTIME DESTINATION bin COMPONENT Runtime)
+file(GLOB modules CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/h240_lef/*.py")
+foreach(module IN LISTS modules)
+  get_filename_component(filename "${module}" NAME)
+  configure_file("${module}" "h240_lef/${filename}" COPYONLY)
 endforeach()
+install(FILES ${modules} DESTINATION bin/h240_lef COMPONENT Runtime)

@@ -7,23 +7,22 @@
 #include "tech/tsmc7/islands.hpp"
 #include "tech/tsmc7/physical_tracks.hpp"
 #include "tech/tsmc7/native_contacts.hpp"
-#include "tech/tsmc7/sat_router.hpp"
 #include "tech/tsmc7/search_checkpoint.hpp"
 #include "tech/tsmc7/gate_coloring.hpp"
 #include "search_log.hpp"
 #include <charconv>
-#include <condition_variable>
 #include <future>
 #include <string_view>
 #include <thread>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <z3++.h>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 namespace {
 using Clock=std::chrono::steady_clock;
 int row_y(int r,int local) {return r*height+(r%2 ? height-local:local);}
@@ -60,8 +59,7 @@ bool join_m1_tips(std::vector<NetRoute>& routes) {
 }
 
 RouteEffort screen_effort(const Placement& p,const Config& cfg) {
-    // SAT retries can extend PODE after the planned-contact variant is screened.
-    const bool full_screen_variant=p.plan_contacts && (cfg.sat_fallback || p.extend_pode);
+    const bool full_screen_variant=p.plan_contacts && p.extend_pode;
     if (cfg.rows>=2 && p.packed_rows && !cfg.negotiated_routing && !full_screen_variant)
         return RouteEffort::Explore;
     return RouteEffort::Screen;
@@ -96,7 +94,7 @@ public:
     void charge(Clock::duration elapsed) {remaining-=elapsed;}
 };
 
-#ifndef MGEN_TEST_DRAW_DEVICES
+#ifndef T7GEN_TEST_DRAW_DEVICES
 void write_candidate(const std::string& path,const Cell& cell,const Placement& p,const RowGeometry& geometry) {
     std::ofstream devices(path+".device-rows");
     devices.exceptions(std::ios::failbit|std::ios::badbit);
@@ -104,7 +102,7 @@ void write_candidate(const std::string& path,const Cell& cell,const Placement& p
         devices<<dev.fet.name<<" "<<dev.row<<"\n";
     devices.close();
     write_rows(path+".gds2",cell,geometry);
-    if (std::getenv("STDGEN_NATIVE_READBACK")) {
+    if (std::getenv("T7GEN_NATIVE_READBACK")) {
         std::ofstream trace(path+".native-geometry");
         trace.exceptions(std::ios::badbit|std::ios::failbit);
         for (const auto& b:geometry.boxes) trace<<"B "<<b.layer<<" "<<b.mask<<" "<<b.left<<" "<<b.bottom<<" "<<b.right<<" "<<b.top<<"\n";
@@ -115,35 +113,16 @@ void write_candidate(const std::string& path,const Cell& cell,const Placement& p
     }
 }
 
-unsigned worker_count(const char* name,unsigned fallback,unsigned minimum) {
+unsigned worker_count(const char* name,unsigned fallback) {
     const char* value=std::getenv(name);
     if (!value) return fallback;
     std::string_view token(value);
     unsigned count=0;
     auto [end,error]=std::from_chars(value,value+token.size(),count);
-    if (error!=std::errc{} || end!=value+token.size() || count<minimum)
-        throw std::invalid_argument(std::string(name)+(minimum ? " must be a positive integer" : " must be a non-negative integer"));
+    if (error!=std::errc{} || end!=value+token.size() || !count)
+        throw std::invalid_argument(std::string(name)+" must be a positive integer");
     return count;
 }
-
-class AsyncSatPool {
-    std::function<void()> abort;
-    std::vector<std::thread> threads;
-public:
-    explicit AsyncSatPool(std::function<void()> stop):abort(std::move(stop)) {}
-    template<class Worker>
-    void start(unsigned count,Worker worker) {
-        for (unsigned i=0;i<count;++i) threads.emplace_back(worker);
-    }
-    void join() {
-        for (auto& t:threads) t.join();
-        threads.clear();
-    }
-    ~AsyncSatPool() {
-        abort();
-        join();
-    }
-};
 
 // Give the whole-cell router two access sites on either side of the devices.
 void reserve_access_sites(Placement& p,int rows) {
@@ -286,7 +265,7 @@ bool color_signal_contacts(const GateContext& ctx,GateSites sites,Placement& row
     return false;
 }
 
-bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,const std::vector<NetRoute>& routes,const std::vector<CutPlan>* solved=nullptr) {
+bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,const std::vector<NetRoute>& routes) {
     auto reject=[](const std::string& check,int row=-1) {
         search_log("draw_devices ",row>=0 ? "row="+std::to_string(row)+" " : "", "failed=",check);
         return false;
@@ -308,7 +287,7 @@ bool draw_devices(RowGeometry& geometry,const Placement& p,const Config& cfg,con
             }
         }
         std::vector<CutSite> witness;
-        const auto cuts=solved ? solved->at(r) : native_cuts(owners,w,&witness);
+        const auto cuts=native_cuts(owners,w,&witness);
         if (cuts.violations) {
             for (auto s:witness) search_log("row-cut conflict row=",r," net=",owners.at(s.owner)->name,
                                             " track=",s.track," col=",s.col," via=",s.via);
@@ -421,7 +400,7 @@ bool legal_m1_stripes(const RowGeometry& g) {
 }
 }
 
-#ifndef MGEN_TEST_DRAW_DEVICES
+#ifndef T7GEN_TEST_DRAW_DEVICES
 void generate_native_rows(const Cell& cell,const Config& cfg) {
     if (cfg.rows>(std::numeric_limits<int>::max()-height)/height)
         throw std::runtime_error("requested routing grid exceeds supported cell size");
@@ -430,16 +409,12 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     PlacementFeedback feedback{cfg.deadline,{}};
     auto& deadline=feedback.deadline;
     const unsigned cores=std::thread::hardware_concurrency();
-    const auto layout_workers=worker_count("STDGEN_LAYOUT_WORKERS",
+    const auto layout_workers=worker_count("T7GEN_LAYOUT_WORKERS",
         cfg.emit_route_alternatives || !cfg.fixed_devices.empty() || cfg.negotiated_routing ?
-        1u : std::clamp(cores/4u,1u,8u),1);
-    const auto async_sat_workers=worker_count("STDGEN_ASYNC_SAT_WORKERS",
-        cfg.sat_fallback && !cfg.emit_route_alternatives && cfg.fixed_devices.empty() && cores>=4 ? 2u : 0u,0);
+        1u : std::clamp(cores/4u,1u,8u));
     std::mutex state_mu,accept_mu;
-    std::condition_variable sat_cv;
     std::atomic<bool> found{false},cancel_flag{false};
-    bool placement_done=false;
-    std::atomic<bool> abort_sat{false};
+    std::atomic<bool> worker_failed{false};
     std::exception_ptr worker_error;
     std::optional<Placement> winner;
     placement::RoutedCost winner_cost;
@@ -447,27 +422,20 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     bool upper_wiring=false;
     auto stop_search=[&] {
         return (cancel_flag.load(std::memory_order_acquire) && !cfg.emit_route_alternatives) ||
-               abort_sat.load(std::memory_order_relaxed);
+               worker_failed.load(std::memory_order_relaxed);
     };
-    auto stop_workers=[&](std::exception_ptr error={}) {
-        {
-            std::lock_guard lock(state_mu);
-            if (error && !worker_error) worker_error=error;
-            abort_sat=true;
-            cancel_flag.store(true);
-        }
-        sat_cv.notify_all();
+    auto stop_workers=[&](std::exception_ptr error) {
+        std::lock_guard lock(state_mu);
+        if (!worker_error) worker_error=error;
+        worker_failed=true;
+        cancel_flag.store(true);
     };
     auto winning_placement=[&] {
         std::lock_guard lock(accept_mu);
         return winner;
     };
-    auto search_deadline=[&] {
-        std::lock_guard lock(state_mu);
-        return deadline;
-    };
-    int window_remaining=cfg.sat_top_k;
-    Clock::duration sat_time{},window_time{},route_time{},evaluation_time{},placement_time{};
+    // Final refinement runs outside candidate evaluation.
+    Clock::duration route_time{},refinement_time{},evaluation_time{},placement_time{};
     // Placement time is main-thread wall time. Worker phase times are cumulative.
     struct Timer {
         Clock::duration& total;
@@ -477,24 +445,23 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
     };
     search_log("cell-budget seconds=",cfg.seconds," rows=",cfg.rows,
                " router=",cfg.negotiated_routing ? "pathfinder" : "population",
-               " layout_workers=",layout_workers," async_sat_workers=",async_sat_workers);
+               " layout_workers=",layout_workers);
     const std::string prefix=cfg.output.string()+cell.name;
     std::set<placement::LayoutKey> seen;
     unsigned seed=1;
-    if (auto env=std::getenv("STDGEN_SEED")) seed=std::stoul(env);
+    if (auto env=std::getenv("T7GEN_SEED")) seed=std::stoul(env);
     unsigned trials=0;
-    DeepRouteBudget deep_budget(cfg.seconds,cfg.sat_fallback ? 1 : layout_workers);
-    const auto* layout_cancel=cfg.emit_route_alternatives ? &abort_sat : &cancel_flag;
-    auto accept=[&](const Placement& p,const std::vector<NetRoute>& routes,const std::vector<CutPlan>* whole_cell_cuts,
-                    const std::vector<CutPlan>* local_window_cuts,const std::string& id,unsigned route_seed,int cross,const std::set<int>& occupied,bool wrote,bool* access_failed=nullptr) {
+    DeepRouteBudget deep_budget(cfg.seconds,layout_workers);
+    const auto* layout_cancel=cfg.emit_route_alternatives ? &worker_failed : &cancel_flag;
+    auto accept=[&](const Placement& p,const std::vector<NetRoute>& routes,
+                    const std::string& id,unsigned route_seed,int cross,const std::set<int>& occupied,bool wrote,bool* access_failed=nullptr) {
         int cell_width=width(p);
         RowGeometry g;
-        const auto* cuts=whole_cell_cuts ? whole_cell_cuts : local_window_cuts;
         if (cfg.gate_tap_rows && !gate_taps_connected(cell,p,cfg,routes)) {
             search_log("route rejected by gate tap connectivity");
             return wrote;
         }
-        if (!draw_devices(g,p,cfg,routes,cuts)) {
+        if (!draw_devices(g,p,cfg,routes)) {
             search_log("route rejected by row contact/cut legalization");
             return wrote;
         }
@@ -561,11 +528,11 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             if (top>cfg.max_metal_layer) throw std::logic_error("routed metal exceeds configured cap");
             std::unique_lock publish(accept_mu);
             // Workers that already completed all checks may still improve
-            // a simultaneous publication. Never let a late retry displace
+            // a simultaneous publication. Never let a late result displace
             // a better geometry or overwrite the primary on cancellation.
             const placement::RoutedCost cost{1LL*cfg.rows*(cell_width/pitch),span.cost(),vias.size()};
             const bool primary=!winner || (!cfg.emit_route_alternatives && cost<winner_cost);
-            if (abort_sat.load() || (!primary && !cfg.emit_route_alternatives)) return;
+            if (worker_failed.load() || (!primary && !cfg.emit_route_alternatives)) return;
             if (primary) {
                 write_candidate(prefix,cell,p,geometry);
                 search_log("layout-best previous_cpp=",winner ? width(*winner)/pitch:0,
@@ -584,7 +551,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 winner=p;
                 winner_cost=cost;
                 upper_wiring=top>=2;
-                if (!cfg.sat_fallback && !cfg.negotiated_routing && !cfg.emit_route_alternatives)
+                if (!cfg.negotiated_routing && !cfg.emit_route_alternatives)
                     winner->route_seeds=std::make_shared<const std::vector<NetRoute>>(amended ? *amended:routes);
             }
             {
@@ -593,13 +560,9 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 found.store(true,std::memory_order_release);
             }
             publish.unlock();
-            sat_cv.notify_all();
             wrote=true;
             search_log("access accepted ",id,failure);
         };
-        // Whole-cell SAT supplies complete pin access. A window retains raw
-        // population pins on its frozen trees, together with the solved cuts.
-        if (whole_cell_cuts) {archive(g,id);return wrote;}
         auto direct=shape_pin_stems(g,cell_width,cfg.rows);
         archive(direct,id+"-stem");
         if (stop_search()) return wrote;
@@ -608,7 +571,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 archive(*packed,id+"-column");
             if (stop_search()) return wrote;
         }
-        if (!wrote && !cuts) {
+        if (!wrote) {
             auto amended=routes;
             if (join_m1_tips(amended)) {
                 RowGeometry joined;
@@ -626,7 +589,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             }
             if (stop_search()) return wrote;
         }
-        const auto until=search_deadline();
+        const auto until=deadline;
         std::string access_reason;
         auto access=legalize_row_access(g,cell_width,cfg.rows,
                 cfg.seconds ? std::min(until,Clock::now()+std::chrono::seconds(3)) : until,route_seed,&access_reason);
@@ -656,8 +619,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             if (until) deep_budget.charge(*until-begin);
         }
         if (!until) return false;
-        auto deep=route_whole(cell,p,cfg,seed+variant,*until,nullptr,nullptr,nullptr,
-                              std::move(inputs),nullptr,RouteEffort::Deep,layout_cancel,conflict,prior);
+        auto deep=route_whole(cell,p,cfg,seed+variant,*until,std::move(inputs),RouteEffort::Deep,layout_cancel,conflict,prior);
         auto spent=Clock::now()-begin;
         if (cfg.snapshots && !deep.empty())
             cfg.snapshots->observe(cell,cfg,p,"deep",trial,variant,seed+variant,deep,conflict,prior);
@@ -677,54 +639,36 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             return false;
         }
         return !deep.empty() && !disconnected &&
-               accept(p,deep,nullptr,nullptr,"deep-"+std::to_string(trial)+"-"+std::to_string(variant),
+               accept(p,deep,"deep-"+std::to_string(trial)+"-"+std::to_string(variant),
                       seed+variant,cross,occupied,false);
     };
-    struct Retry {
-        Placement p;std::string key;
-        std::tuple<int,int,int,int> score;
-        unsigned trial,variant;int cross;std::set<int> occupied;
-    };
-    std::vector<Retry> shortlist;
-    std::set<std::string> tried;
-    // A slot is leased only around a live population route. The cut plans stay
-    // with that route until its geometry has been checked.
-    auto screen_route=[&](const Placement& p,unsigned variant,bool* exhausted,
-                          std::shared_ptr<const RowRouteInputs> inputs,WindowBudget& local_window,
+    auto screen_route=[&](const Placement& p,unsigned variant,
+                          std::shared_ptr<const RowRouteInputs> inputs,
                           const std::atomic<bool>* cancel,placement::RouteConflict* conflict=nullptr) {
-        {
-            std::lock_guard lock(state_mu);
-            if (window_remaining>0) {
-                --window_remaining;
-                local_window.remaining=1;
-            }
-        }
         const auto before=Clock::now();
-        auto until=local_window.deadline;
+        auto until=deadline;
         const auto effort=screen_effort(p,cfg);
         if (cfg.seconds) until=std::min(until,before+route_budget(effort).wall);
-        if (cfg.seconds && !cfg.negotiated_routing && !cfg.sat_fallback && !cfg.fixed_width_nm &&
+        if (cfg.seconds && !cfg.negotiated_routing && !cfg.fixed_width_nm &&
             cfg.fixed_devices.empty() && !p.route_seeds && inputs) {
             const auto limit=std::min(until,before+std::chrono::milliseconds(60));
             if (auto slice=contention_budget(p,cfg,*inputs,limit,cancel))
                 until=std::min(until,before+*slice);
         }
-        auto routes=route_whole(cell,p,cfg,seed+variant,until,nullptr,exhausted,nullptr,
-                                std::move(inputs),&local_window,effort,cancel,conflict,p.route_seeds.get());
+        auto routes=route_whole(cell,p,cfg,seed+variant,until,
+                                std::move(inputs),effort,cancel,conflict,p.route_seeds.get());
         if (p.route_seeds && conflict)
             search_log("tile-reuse donors=",p.route_seeds->size()," inherited=",conflict->inherited,
                        " jobs=",routes.size()," disconnected=",conflict->missing);
         std::lock_guard lock(state_mu);
-        window_remaining+=local_window.remaining;
-        window_time+=local_window.elapsed;
-        route_time+=Clock::now()-before-local_window.elapsed;
+        route_time+=Clock::now()-before;
         return routes;
     };
     const auto enabled=[](const char* key) {
         const auto* value=std::getenv(key);
         return value && std::string_view(value)=="1";
     };
-    const bool replay=enabled("STDGEN_FEEDBACK_REPLAY"),side_step=enabled("STDGEN_FEEDBACK_SIDE_STEP");
+    const bool replay=enabled("T7GEN_FEEDBACK_REPLAY"),side_step=enabled("T7GEN_FEEDBACK_SIDE_STEP");
     auto repair_layout=[&](Placement& parent,placement::RouteConflict& conflict,std::vector<NetRoute>& forest,unsigned trial,unsigned variant,
                            int& cross,const std::set<int>& occupied) {
         const auto end=std::min(deadline,Clock::now()+std::chrono::milliseconds(800));
@@ -738,7 +682,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             const auto& origin=detour ? detour->p:parent;
             const auto& witness=detour ? detour->conflict:conflict;
             const auto& prior=detour ? detour->forest:forest;
-            if (std::getenv("STDGEN_TRACE_ROUTE_FEEDBACK")) placement::trace_conflict(witness,trial);
+            if (std::getenv("T7GEN_TRACE_ROUTE_FEEDBACK")) placement::trace_conflict(witness,trial);
             auto options=feedback.repair_candidates(cell,cfg,origin,witness,prior,end);
             if (replay) placement::rank_repairs(cell,cfg,options,prior,end,layout_cancel,trial);
             bool improved=false;
@@ -759,7 +703,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 placement::RouteConflict next;
                 const auto before=Clock::now();
                 auto nets=route_whole(cell,p,cfg,seed+variant,std::min(end,before+std::chrono::milliseconds(180)),
-                                      nullptr,nullptr,nullptr,inputs,nullptr,RouteEffort::Local,layout_cancel,&next,&prior);
+                                      inputs,RouteEffort::Local,layout_cancel,&next,&prior);
                 {
                     std::lock_guard lock(state_mu);
                     route_time+=Clock::now()-before;
@@ -770,7 +714,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 const bool contact_only=p.md_bridge!=origin.md_bridge || p.signal_bridge_row!=origin.signal_bridge_row;
                 if (!next.missing || next.missing<conflict.missing)
                     cross=placement::signal_counts(p).crossings;
-                bool solved=!next.missing && accept(p,nets,nullptr,nullptr,"feedback-"+std::to_string(trial)+"-"+
+                bool solved=!next.missing && accept(p,nets,"feedback-"+std::to_string(trial)+"-"+
                                     std::to_string(step)+"-"+std::to_string(i),seed+variant,cross,occupied,false);
                 std::string missing_names;
                 for (const auto& net:nets) if (!net.connected) missing_names+=net.name+",";
@@ -818,11 +762,11 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         std::sort(key.begin(),key.end());
         return key;
     };
-    const bool diversify=enabled("STDGEN_DIVERSE_REPAIR");
+    const bool diversify=enabled("T7GEN_DIVERSE_REPAIR");
     auto repair=[&](RepairSeed candidate) {
         Timer evaluate{evaluation_time,state_mu};
         auto prior_missing=candidate.conflict.missing;
-        if (!std::getenv("STDGEN_DEFER_ONLY") &&
+        if (!std::getenv("T7GEN_DEFER_ONLY") &&
             repair_layout(candidate.p,candidate.conflict,candidate.forest,candidate.trial,candidate.variant,
                           candidate.cross,candidate.occupied)) return true;
         // A tiled assembly depends on keeping its solved subtrees. Leave
@@ -832,7 +776,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         bool solved=!stop_search() && try_deep(candidate.p,candidate.trial,candidate.variant,candidate.conflict.missing,
                                           false,candidate.cross,candidate.occupied,{},&next,&partial,
                                           candidate.p.route_seeds ? &candidate.forest : nullptr);
-        if (!solved && !stop_search() && !std::getenv("STDGEN_DEFER_ONLY") &&
+        if (!solved && !stop_search() && !std::getenv("T7GEN_DEFER_ONLY") &&
             next.missing && next.missing<candidate.conflict.missing && !partial.empty()) {
             search_log("deep-feedback trial=",candidate.trial," prior_missing=",candidate.conflict.missing,
                        " missing=",next.missing);
@@ -854,7 +798,6 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         const auto counts=placement::signal_counts(model);
         const int cross=counts.crossings;
         auto p=model;
-        // Aligned seeds opt into extended PO; ordinary candidates keep their original contour.
         if (cfg.fixed_width_nm) p.width=2*(cfg.fixed_width_nm/57-2);
         else if (!p.packed_rows) reserve_access_sites(p,cfg.rows);
         auto key=placement::layout_key(p);
@@ -891,7 +834,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         auto base=p;
         std::optional<RepairSeed> best;
         const bool request_conflict=!cfg.negotiated_routing && cfg.fixed_devices.empty() &&
-                                    !std::getenv("STDGEN_DISABLE_PLACE_REPAIR");
+                                    !std::getenv("T7GEN_DISABLE_PLACE_REPAIR");
         auto retain=[&](unsigned variant,placement::RouteConflict& conflict,const std::vector<NetRoute>& forest) {
             if (conflict.missing && conflict.missing*3<=forest.size() &&
                 (!best || conflict.missing<best->conflict.missing))
@@ -903,15 +846,15 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         std::map<std::tuple<std::vector<int>,bool,bool,int>,Screen> screens;
         // The SA pool has already explored row translations. Try each distinct
         // contact/PO mode once before moving to the next ranked packing.
-        const unsigned variants=p.packed_rows ? (cfg.sat_fallback ? 2u:4u):16u;
-        for (unsigned attempt=0;attempt<variants+(cfg.sat_fallback?0:cfg.rows) && Clock::now()<deadline;++attempt) {
+        const unsigned variants=p.packed_rows ? 4u : 16u;
+        for (unsigned attempt=0;attempt<variants+cfg.rows && Clock::now()<deadline;++attempt) {
             // Try the optional MD aperture alongside the original planned
             // contact mapping. Keep their route seeds and cache keys distinct.
             const unsigned bridge_attempt=p.packed_rows ? 1:0;
-            const bool local_bridge=!cfg.sat_fallback && attempt>=bridge_attempt && attempt<bridge_attempt+cfg.rows;
-            const unsigned ordinal=(!cfg.sat_fallback && attempt>=bridge_attempt+cfg.rows) ? attempt-cfg.rows:attempt;
+            const bool local_bridge=attempt>=bridge_attempt && attempt<bridge_attempt+cfg.rows;
+            const unsigned ordinal=(attempt>=bridge_attempt+cfg.rows) ? attempt-cfg.rows:attempt;
             const unsigned variant=local_bridge ? variants+attempt-bridge_attempt :
-                p.packed_rows && !cfg.sat_fallback ? (ordinal+variants-1)%variants : ordinal;
+                p.packed_rows ? (ordinal+variants-1)%variants : ordinal;
             if (stop_search()) break;
             p=base;
             std::vector<int> shifts;
@@ -925,7 +868,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                 for (auto band:{&p.n,&p.p}) for (auto& d:*band) if (d.row==r) d.x+=shift;
             }
             p.plan_contacts=local_bridge || (variant%2)!=0;
-            if (!cfg.sat_fallback && variant>=(p.packed_rows ? 2u:8u)) p.extend_pode=true;
+            if (variant>=(p.packed_rows ? 2u:8u)) p.extend_pode=true;
             p.signal_bridge_row=local_bridge ? int(attempt-bridge_attempt):-1;
             if (local_bridge && row_view(p,p.signal_bridge_row).md_bridge<0) continue;
             auto [screen,fresh]=screens.try_emplace(std::make_tuple(shifts,p.plan_contacts,p.extend_pode,p.signal_bridge_row));
@@ -933,15 +876,13 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             auto route_start=Clock::now();
             search_log("route-begin trial=",trial," variant=",variant);
             bool exhausted=false;
-            WindowBudget local_window{deadline,{},0,{}};
-            std::filesystem::path folder,record;
+            std::filesystem::path record;
             std::vector<NetRoute> routes;
             const bool cpo_rejected=screen->second.rejected;
             bool restored=false;
             {
                 std::lock_guard lock(state_mu);
-                folder=checkpoint.layout(p);
-                record=checkpoint.attempt(folder,p,seed+variant);
+                record=checkpoint.attempt(checkpoint.layout(p),p,seed+variant);
                 if (!cpo_rejected) restored=checkpoint.restore(record,routes,exhausted);
             }
             if (cpo_rejected) {
@@ -951,7 +892,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             } else if (screen->second.inputs) {
                 // This certificate applies only to this exact set of landing
                 // domains. Other contact modes and translated rows stay live.
-                if (!cfg.sat_fallback && !cfg.negotiated_routing) {
+                if (!cfg.negotiated_routing) {
                     std::string evidence;
                     if (gate_landing_failure(*screen->second.inputs,evidence)) {
                         search_log("gate assignment rejected trial=",trial," variant=",variant," ",evidence);
@@ -964,43 +905,16 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
                     }
                 }
                 placement::RouteConflict conflict;
-                routes=screen_route(p,variant,cfg.sat_fallback ? &exhausted : nullptr,
-                                    screen->second.inputs,local_window,layout_cancel,request_conflict ? &conflict:nullptr);
+                routes=screen_route(p,variant,screen->second.inputs,layout_cancel,
+                                    request_conflict ? &conflict:nullptr);
                 if (cfg.snapshots && !routes.empty())
                     cfg.snapshots->observe(cell,cfg,p,"screen",trial,variant,seed+variant,routes,
                                            request_conflict ? &conflict:nullptr,p.route_seeds.get());
-                if (local_window.rows.empty()) retain(variant,conflict,routes);
+                retain(variant,conflict,routes);
                 std::lock_guard lock(state_mu);
                 if (!stop_search()) checkpoint.save(record,trial,variant,cell_width/2,routes,exhausted);
             }
             if (stop_search()) break;
-            auto remember=[&](int missed) {
-                if (!cfg.sat_fallback || (routes.empty() && !cpo_rejected)) return;
-                std::string signature;
-                for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band)
-                    signature+=d.fet.name+"@"+std::to_string(d.x)+","+std::to_string(d.row)+","+std::to_string(d.flipped)+";";
-                auto expanded=p; expanded.extend_pode=true;
-                auto seams=gate_windows(expanded,cfg.rows);
-                int common=0;for (const auto& cols:seams.seams)
-                    common+=std::count_if(cols.begin(),cols.end(),[&](int a){return a>pitch/2 && a<width(p)-pitch/2;});
-                if (std::any_of(seams.stops.begin(),seams.stops.end(),[](const auto& row){return !row.empty();}))
-                    expanded.plan_contacts=true;
-                // Prefer the more compact fully routed trial before counting optional
-                // PO openings. Under a fixed width this preserves the prior ranking.
-                std::lock_guard lock(state_mu);
-                if (tried.count(signature)) return;
-                if (checkpoint.proved_unsat(checkpoint.sat_file(folder,expanded))) return;
-                Retry entry{std::move(expanded),signature,{missed,cell_width,-common,!p.plan_contacts},trial,variant,cross,occupied};
-                auto prior=std::find_if(shortlist.begin(),shortlist.end(),[&](auto& item){return item.key==signature;});
-                if (prior!=shortlist.end()) {
-                    if (prior->score<=entry.score) return;
-                    shortlist.erase(prior);
-                }
-                shortlist.push_back(std::move(entry));
-                std::stable_sort(shortlist.begin(),shortlist.end(),[](auto& a,auto& b){return a.score<b.score;});
-                if (shortlist.size()>size_t(cfg.sat_top_k)) shortlist.pop_back();
-                if (missed<=1) sat_cv.notify_all();
-            };
             auto missing=std::count_if(routes.begin(),routes.end(),[](const auto& r){return !r.connected;});
             double elapsed=std::chrono::duration<double>(Clock::now()-route_start).count();
             std::ostringstream line;
@@ -1010,18 +924,13 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             search_log(line.str());
             bool access_failed=false;
             if (routes.empty() || missing) {
-                if (cpo_rejected) remember(counts.signals);
-                else if (exhausted) remember(missing);
                 search_log("route rejected jobs=",routes.size()," disconnected=",missing);
             } else {
-                const std::string method=local_window.rows.empty()?"native-":"window-";
-                wrote=accept(p,routes,nullptr,local_window.rows.empty() ? nullptr : &local_window.rows,
-                             method+std::to_string(trial)+"-"+std::to_string(variant),
+                wrote=accept(p,routes,"native-"+std::to_string(trial)+"-"+std::to_string(variant),
                              seed+variant,cross,occupied,wrote,&access_failed);
-                if (!wrote) remember(0);
             }
             if (comparing) break;
-            if (!wrote && !routes.empty() && (!request_conflict || !best || !missing || cfg.sat_fallback)) {
+            if (!wrote && !routes.empty() && (!request_conflict || !best || !missing)) {
                 placement::RouteConflict deep_conflict;
                 std::vector<NetRoute> partial;
                 wrote=try_deep(p,trial,variant,missing,access_failed,cross,occupied,screen->second.inputs,
@@ -1041,10 +950,8 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         return wrote;
     };
     // The main thread owns placement and is the only writer of feedback.deadline.
-    // Background retries take a snapshot under state_mu.
     Clock::duration callback_time{};
-    const bool refine=cfg.global_placer=="sa" && cfg.fixed_devices.empty() &&
-                      !cfg.sat_fallback && !cfg.emit_route_alternatives;
+    const bool refine=cfg.global_placer=="sa" && cfg.fixed_devices.empty() && !cfg.emit_route_alternatives;
     if (refine) {
         if (!cfg.negotiated_routing && !cfg.fixed_width_nm)
             feedback.compare_wiring=[&]{return upper_wiring;};
@@ -1055,7 +962,7 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
         feedback.refinement_floor=cfg.fixed_width_nm ? 2*(cfg.fixed_width_nm/57-2)
                                                     : 2*std::max(gates,diffusion-2);
     }
-    feedback.cancelled=[&]{return refine ? abort_sat.load() : stop_search();};
+    feedback.cancelled=[&]{return refine ? worker_failed.load() : stop_search();};
     feedback.batch_workers=layout_workers;
     feedback.try_route=[&](const Placement& p) {
         Timer callback{callback_time,state_mu};
@@ -1141,129 +1048,26 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             prior_forest!=accepted->route_seeds && Clock::now()<deadline) {
             const auto& p=*accepted;
             auto until=std::min(deadline,Clock::now()+std::chrono::milliseconds(150));
-            auto routes=route_whole(cell,p,cfg,seed,until,nullptr,nullptr,nullptr,{},nullptr,
-                                    RouteEffort::Shorten,&abort_sat,nullptr,p.route_seeds.get());
+            auto routes=route_whole(cell,p,cfg,seed,until,{},
+                                    RouteEffort::Shorten,&worker_failed,nullptr,p.route_seeds.get());
             if (!routes.empty()) {
                 std::set<int> occupied;
                 for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band) occupied.insert(d.row);
-                accept(p,routes,nullptr,nullptr,"shorten",seed,placement::signal_counts(p).crossings,occupied,false);
+                accept(p,routes,"shorten",seed,placement::signal_counts(p).crossings,occupied,false);
             }
         }
         return accepted;
     };
 
-    // Called with state_mu held. Claim and remove the best eligible entry in
-    // one operation, leaving shortlist capacity for future untried candidates.
-    auto claim_retry=[&](bool background)->std::optional<Retry> {
-        if (shortlist.empty() || tried.size()>=size_t(cfg.sat_top_k)) return {};
-        const auto missed=std::get<0>(shortlist.front().score);
-        if (background && (missed>1 || (missed>0 && cfg.sat_top_k>=2 &&
-            tried.size()+1==size_t(cfg.sat_top_k)))) return {};
-        auto item=std::move(shortlist.front());
-        shortlist.erase(shortlist.begin());
-        tried.insert(item.key);
-        return item;
-    };
-    auto retry=[&](const Retry& item,bool background) {
-        Timer evaluate{evaluation_time,state_mu};
-        const auto* name=background ? "async-sat" : "sat";
-        search_log(name,"-attempt trial=",item.trial," variant=",item.variant," missing=",std::get<0>(item.score),
-                   " common_gates=",-std::get<2>(item.score));
-        const auto until=search_deadline();
-        const auto windows=gate_windows(item.p,cfg.rows);
-        size_t stops=0;
-        for (const auto& row:windows.stops) stops+=row.size();
-        if (stops && Clock::now()<until && !cancel_flag.load()) {
-            WindowBudget local_window{until,{},0,{}};
-            auto nets=screen_route(item.p,item.variant,nullptr,{},local_window,&cancel_flag);
-            auto misses=std::count_if(nets.begin(),nets.end(),[](const auto& n){return !n.connected;});
-            search_log("pode-population stops=",stops," nets=",nets.size()," missing=",misses);
-            bool access_failed=false;
-            const auto* cuts=local_window.rows.empty() ? nullptr : &local_window.rows;
-            if (!nets.empty() && !misses && accept(item.p,nets,nullptr,cuts,
-                std::string(cuts ? "window-pode-" : "pode-")+std::to_string(item.trial),
-                seed+item.variant,item.cross,item.occupied,false,&access_failed)) {
-                if (background) search_log("async-sat-result accepted=pode-population trial=",item.trial);
-                return true;
-            }
-            if (!nets.empty() && try_deep(item.p,item.trial,item.variant,misses,access_failed,
-                                          item.cross,item.occupied,{})) {
-                if (background) search_log("async-sat-result accepted=deep trial=",item.trial);
-                return true;
-            }
-        }
-        SatRoute result;
-        const auto before=Clock::now();
-        auto routes=route_whole(cell,item.p,cfg,seed+item.variant,
-            before+std::chrono::seconds(cfg.sat_seconds),&result,nullptr,nullptr,{},nullptr,
-            RouteEffort::Screen,&cancel_flag);
-        const auto spent=Clock::now()-before;
-        if (result.status==SatStatus::Sat && spent>std::chrono::seconds(cfg.sat_seconds)) {
-            result.status=SatStatus::Timeout;
-            result.detail="SAT result arrived after the attempt deadline";
-        }
-        const double elapsed=std::chrono::duration<double>(spent).count();
-        {
-            std::lock_guard lock(state_mu);
-            if (!background && cfg.seconds) deadline+=spent;
-            sat_time+=spent;
-            if (!(result.status==SatStatus::Timeout && cancel_flag.load())) {
-                auto record=checkpoint.sat_file(checkpoint.layout(item.p),item.p);
-                checkpoint.sat_result(record,result.status==SatStatus::Unsat,int(result.status),elapsed,result.detail);
-            }
-        }
-        search_log(name,"-result status=",int(result.status)," seconds=",elapsed," ",result.detail);
-        return result.status==SatStatus::Sat &&
-            accept(item.p,routes,&result.rows,nullptr,"sat-"+std::to_string(item.trial)+"-"+std::to_string(item.variant),
-                   seed+item.variant,item.cross,item.occupied,false);
-    };
-    auto try_best=[&](unsigned limit)->std::optional<Placement> {
-        while (!found.load() && !abort_sat.load()) {
-            std::optional<Retry> item;
-            {
-                std::lock_guard lock(state_mu);
-                if (tried.size()>=limit) break;
-                item=claim_retry(false);
-            }
-            if (!item || retry(*item,false)) break;
-        }
-        return winning_placement();
-    };
-    feedback.finish_seed_batch=[&] {
-        Timer callback{callback_time,state_mu};
-        return try_best(cfg.sat_top_k/2);
-    };
-    auto sat_worker=[&] {
-        try {
-            for (;;) {
-                std::optional<Retry> item;
-                {
-                    std::unique_lock lock(state_mu);
-                    sat_cv.wait(lock,[&] {
-                        if (found.load() || abort_sat.load() || placement_done) return true;
-                        item=claim_retry(true);
-                        return item.has_value();
-                    });
-                }
-                if (!item) return;
-                retry(*item,true);
-            }
-        } catch (...) {stop_workers(std::current_exception());}
-    };
     auto report_time=[&] {
         std::lock_guard lock(state_mu);
         const auto total=Clock::now()-start;
-        const auto sat=sat_time+window_time;
         auto seconds=[](Clock::duration d){return std::chrono::duration<double>(d).count();};
-        search_log("search-time placement_s=",seconds(placement_time-callback_time)," route_s=",seconds(route_time),
-                   " other_candidate_s=",seconds(evaluation_time-route_time-sat)," total_s=",seconds(total),
-                   " main_s=",seconds(layout_workers==1 && !async_sat_workers ? total-sat : placement_time),
-                   " sat_s=",seconds(sat));
+        search_log("search-time placement_s=",seconds(placement_time-callback_time)," route_s=",seconds(route_time+refinement_time),
+                   " other_candidate_s=",seconds(evaluation_time-route_time)," total_s=",seconds(total),
+                   " main_s=",seconds(layout_workers==1 ? total : placement_time));
     };
-    AsyncSatPool pool([&]{stop_workers();});
     try {
-        pool.start(async_sat_workers,sat_worker);
-        std::exception_ptr exhausted;
         try {
             Timer placing{placement_time,state_mu};
             if (cfg.fixed_devices.empty()) {
@@ -1275,37 +1079,20 @@ void generate_native_rows(const Cell& cell,const Config& cfg) {
             const std::string message=e.what();
             if (message.find("exhausted")==std::string::npos && message.find("timeout")==std::string::npos &&
                 message.find("deadline")==std::string::npos) throw;
-            exhausted=std::current_exception();
-        }
-        {
-            std::lock_guard lock(state_mu);
-            placement_done=true;
-        }
-        sat_cv.notify_all();
-        pool.join();
-        {
-            std::lock_guard lock(state_mu);
-            if (worker_error) std::rethrow_exception(worker_error);
-            if (exhausted && !found.load() && shortlist.empty() && tried.empty())
-                std::rethrow_exception(exhausted);
-        }
-        if (exhausted && !found.load()) {
-            if (!try_best(cfg.sat_top_k)) throw std::runtime_error("no top-K SAT candidate passed native gates");
+            if (!found.load()) throw;
         }
     } catch (...) {
-        stop_workers();
-        pool.join();
         report_time();
         throw;
     }
     if (refine && winner && winner->route_seeds && Clock::now()<deadline) {
-        Timer timer{route_time,state_mu};
+        Timer timer{refinement_time,state_mu};
         unsigned candidate=0;
         placement::refine_routed(cell,cfg,feedback,winner,seed,[&](const Placement& p,const auto& routes,unsigned trial_seed) {
             std::set<int> occupied;
             for (const auto* band:{&p.n,&p.p}) for (const auto& d:*band) occupied.insert(d.row);
             if (occupied.size()!=size_t(cfg.rows)) return;
-            accept(p,routes,nullptr,nullptr,"refine-"+std::to_string(++candidate),trial_seed,
+            accept(p,routes,"refine-"+std::to_string(++candidate),trial_seed,
                    placement::signal_counts(p).crossings,occupied,false);
         });
     }

@@ -5,22 +5,18 @@
 #include "routing/release.hpp"
 #include <random>
 // Exercise the generator's private device drawing path with the real router.
-#define MGEN_TEST_DRAW_DEVICES
+#define T7GEN_TEST_DRAW_DEVICES
 #include "tech/tsmc7/multirow.cpp"
-#undef MGEN_TEST_DRAW_DEVICES
-#include "tech/tsmc7/sat_router.hpp"
+#undef T7GEN_TEST_DRAW_DEVICES
 #include "tech/tsmc7/single_row_geometry.hpp"
 #include "model_pool.hpp"
 #include <iostream>
 #include <fstream>
-#include <csignal>
-#include <cerrno>
-#include <unistd.h>
 
 namespace {
-using namespace stdgen;
-using namespace stdgen::routing_detail;
-using namespace stdgen::n7;
+using namespace t7gen;
+using namespace t7gen::routing_detail;
+using namespace t7gen::n7;
 void require(bool condition,const char* error) {if (!condition) throw std::runtime_error(error);}
 void check_spacing_bounds() {
     // Compare to a complete scan, including deferred PO-domain pairs and
@@ -79,7 +75,6 @@ void check_single_row_stems() {
     require(!legalize_single_row_stems(g,cell,width(p),routes),"accepted a port without metal");
 }
 void check_cancellation() {
-    using namespace std::chrono;
     Tracks grid(10,2);
     std::atomic<bool> cancel{false};
     grid.cancel=&cancel;
@@ -88,44 +83,6 @@ void check_cancellation() {
     require(grid.expired(),"cancel expires grid with unlimited deadline");
     grid.physical_rows=0;
     require(grid.expired(),"cancel also expires a nonphysical grid");
-
-    Placement p{{},{},8};
-    Tracks resources(last_column(p),2);
-    auto graph=sat_grid(resources,{{"port",{{{2,2,0}}},true,{}}},p);
-    auto before=Clock::now();
-    auto result=solve_sat(SatGrid{},before+seconds(5),&cancel);
-    require(result.status==SatStatus::Timeout && result.detail=="cancelled" &&
-            Clock::now()-before<seconds(1),"already cancelled SAT must return immediately");
-
-    // Observe this test thread's actual worker group. Stop it so a fast solver
-    // cannot finish on its own and be mistaken for a successful cancellation.
-    cancel.store(false);
-    pid_t worker=-1;
-    auto flipped=Clock::time_point::max();
-    const auto deadline=Clock::now()+seconds(5);
-    const auto children="/proc/self/task/"+std::to_string(getpid())+"/children";
-    std::thread trigger([&] {
-        while (Clock::now()<deadline) {
-            pid_t pid;
-            std::string name;
-            if (std::ifstream(children)>>pid &&
-                std::ifstream("/proc/"+std::to_string(pid)+"/comm")>>name &&
-                name.rfind("python",0)==0 && getpgid(pid)==pid && kill(pid,SIGSTOP)==0) {
-                worker=pid;
-                flipped=Clock::now();
-                cancel.store(true);
-                return;
-            }
-            std::this_thread::sleep_for(milliseconds(1));
-        }
-    });
-    result=solve_sat(graph,deadline,&cancel);
-    const auto returned=Clock::now();
-    trigger.join();
-    require(worker>0 && result.status==SatStatus::Timeout && result.detail=="cancelled",
-            "cancel a running SAT child before its deadline");
-    require(returned>=flipped && returned-flipped<seconds(1),"prompt active worker cancellation");
-    require(kill(worker,0)==-1 && errno==ESRCH,"cancelled SAT child must be killed and reaped");
 }
 void check_contact_reachability() {
     // The router's fast feasibility path must agree with the contour
@@ -148,7 +105,7 @@ void check_contact_reachability() {
 }
 
 void check_fast_route_equivalence() {
-    constexpr auto option="STDGEN_ESCAPE_ROUTING";
+    constexpr auto option="T7GEN_ESCAPE_ROUTING";
     const char* prior=std::getenv(option);
     const std::optional<std::string> saved=prior ? std::optional<std::string>(prior):std::nullopt;
     std::mt19937 rng(723);
@@ -562,10 +519,10 @@ void check_order_recovery() {
     require(missing==std::vector<size_t>{1},"global scarcity consumes the only spanning corridor");
     for (unsigned slot:{0,1,2,3})
         require(construct(recovery_order(slot,0,missing)).empty(),"fresh or promoted order escapes greedy deadlock");
-    const char* previous=std::getenv("STDGEN_ROUTE_THREADS");
+    const char* previous=std::getenv("T7GEN_ROUTE_THREADS");
     const std::optional<std::string> saved=previous ? std::optional<std::string>(previous) : std::nullopt;
     auto run=[&](const char* threads) {
-        setenv("STDGEN_ROUTE_THREADS",threads,1);
+        setenv("T7GEN_ROUTE_THREADS",threads,1);
         auto routes=run_population(grid,jobs,1,true,nullptr,RouteEffort::Explore);
         require(routes.size()==2 && routes[0].connected && routes[1].connected,"GA completes both corridors");
         verify_negotiated_routes(grid,routes);
@@ -573,8 +530,8 @@ void check_order_recovery() {
     };
     auto serial=run("1");
     require(serial==run("4"),"corridor recovery must replay byte for byte");
-    if (saved) setenv("STDGEN_ROUTE_THREADS",saved->c_str(),1);
-    else unsetenv("STDGEN_ROUTE_THREADS");
+    if (saved) setenv("T7GEN_ROUTE_THREADS",saved->c_str(),1);
+    else unsetenv("T7GEN_ROUTE_THREADS");
 }
 
 void check_alternate_landing_owner() {
@@ -611,7 +568,7 @@ void check_joint_release() {
     require(plans==release::Plans{{2,3}} && release::combine(plans,{{4,5}}).empty(),
             "release ordering did not eliminate redundant or oversized sets");
     std::optional<std::string> saved;
-    if (auto value=std::getenv("STDGEN_JOINT_RELEASE")) saved=value;
+    if (auto value=std::getenv("T7GEN_JOINT_RELEASE")) saved=value;
     // M0 only. The short corridor has a fixed owner. The long corridor
     // needs both left and right evicted, each with a separate escape track.
     for (bool movable:{false,true}) {
@@ -635,7 +592,7 @@ void check_joint_release() {
             if (&job!=&jobs.back()) prior.push_back(route_job(grid,job,{0}).value());
         }
         auto run=[&](const char* mode) {
-            setenv("STDGEN_JOINT_RELEASE",mode,1);
+            setenv("T7GEN_JOINT_RELEASE",mode,1);
             placement::RouteConflict stats;
             auto result=run_population(grid,jobs,1,true,nullptr,RouteEffort::Local,&stats,&prior);
             require(stats.inherited==3 && result.size()==4,"missing initial forest");
@@ -649,8 +606,8 @@ void check_joint_release() {
         require(run("1")== (movable ? std::vector<int>{2,16,20,8}:control),
                 "joint release failed to close or to roll back its transaction");
     }
-    if (saved) setenv("STDGEN_JOINT_RELEASE",saved->c_str(),1);
-    else unsetenv("STDGEN_JOINT_RELEASE");
+    if (saved) setenv("T7GEN_JOINT_RELEASE",saved->c_str(),1);
+    else unsetenv("T7GEN_JOINT_RELEASE");
 
     Tracks stranded(12,2,2);
     BranchFailures failures;
@@ -667,9 +624,8 @@ void check_joint_release() {
 void check_screen_effort() {
     Config cfg{};
     Placement p{{},{},8};
-    for (int rows:{1,2,3,4}) for (bool sat:{false,true}) {
+    for (int rows:{1,2,3,4}) {
         cfg.rows=rows;
-        cfg.sat_fallback=sat;
         for (bool packed:{false,true}) for (bool negotiated:{false,true}) {
             p.packed_rows=packed;
             cfg.negotiated_routing=negotiated;
@@ -681,29 +637,9 @@ void check_screen_effort() {
             }
             p.plan_contacts=true;
             p.extend_pode=false;
-            require(screen_effort(p,cfg)==(sat ? RouteEffort::Screen : plain),"planned initial variant effort");
+            require(screen_effort(p,cfg)==plain,"planned initial variant effort");
             p.extend_pode=true;
             require(screen_effort(p,cfg)==RouteEffort::Screen,"fully flexible variant effort");
-        }
-    }
-
-    cfg.rows=3;
-    cfg.sat_fallback=true;
-    cfg.negotiated_routing=false;
-    p.packed_rows=true;
-    p.extend_pode=false;
-    Tracks grid(last_column(p),cfg.rows);
-    Job open{"open",{{{0,2,0}},{{6,2,0}}},false,{}};
-    make_spanning_tree(open);
-    Tracks::mark(grid.blocked,grid.index({0,2,0}));
-    for (bool planned:{false,true}) {
-        p.plan_contacts=planned;
-        for (bool expired:{false,true}) {
-            grid.deadline=expired ? Clock::now() : Clock::time_point::max();
-            bool exhausted=false;
-            auto routes=run_population(grid,{open},1,true,&exhausted,screen_effort(p,cfg));
-            require(routes.size()==1 && !routes.front().connected && exhausted==!expired,
-                    "only a completed disconnected population budget qualifies for SAT retry");
         }
     }
 }
@@ -724,12 +660,12 @@ void check_parallel_tiers() {
             "expired forecast must not change the screen budget");
     auto slice=contention_budget(p,cfg,*prepared,Clock::now()+std::chrono::seconds(1),nullptr);
     require(slice && slice->count()>=300 && slice->count()<=2400,"bounded complete pressure forecast");
-    const auto prior=std::getenv("STDGEN_ROUTE_THREADS");
+    const auto prior=std::getenv("T7GEN_ROUTE_THREADS");
     const std::optional<std::string> saved=prior ? std::optional<std::string>(prior):std::nullopt;
     auto run=[&](const char* threads,RouteEffort effort) {
-        setenv("STDGEN_ROUTE_THREADS",threads,1);
+        setenv("T7GEN_ROUTE_THREADS",threads,1);
         auto routes=route_whole(cell,p,cfg,1,Clock::now()+std::chrono::seconds(5),
-                                nullptr,nullptr,nullptr,{},nullptr,effort);
+                                {},effort);
         require(routes.size()==2 && routes[0].connected && routes[1].connected,"both GA pins routed");
         Tracks grid(last_column(p),2);
         verify_negotiated_routes(grid,routes);
@@ -756,8 +692,8 @@ void check_parallel_tiers() {
             route_budget(RouteEffort::Explore).generations<route_budget(RouteEffort::Screen).generations,
             "placement exploration has a shorter deterministic population screen");
     run("4",RouteEffort::Deep);
-    if (saved) setenv("STDGEN_ROUTE_THREADS",saved->c_str(),1);
-    else unsetenv("STDGEN_ROUTE_THREADS");
+    if (saved) setenv("T7GEN_ROUTE_THREADS",saved->c_str(),1);
+    else unsetenv("T7GEN_ROUTE_THREADS");
 
     using namespace std::chrono;
     auto now=Clock::now();
@@ -891,14 +827,7 @@ void check_contact_reselection() {
         return connected(routes) && used(routes.back(),{13,4,0}) && !used(routes.back(),{1,4,0}) && writer_colors(routes);
     };
     require(alternative(run_population(grid,clique,1,true)),"population must avoid the fifth clique contact");
-    auto solve=[&](const std::vector<Job>& jobs){
-        auto resources=grid;
-        return solve_sat(sat_grid(resources,jobs,p),std::chrono::steady_clock::now()+std::chrono::seconds(15));
-    };
-    auto sat=solve(clique);
-    require(sat.status==SatStatus::Sat && alternative(sat.tracks),"SAT must select the four-colorable alternative");
     clique.back().contacts[0].pop_back();
-    require(solve(clique).status==SatStatus::Unsat,"SAT must reject five mutually conflicting mandatory contacts");
     auto physical=grid;
     physical.devices_layout=nullptr;
     auto forced=run_population(physical,clique,1,true);
@@ -930,12 +859,8 @@ void check_contact_reselection() {
     std::vector<Job> seam={{"inner",{{{0,4,0}},{{2,4,0}}},false,{}},
                            {"outer",{{{0,8,0}},{{8,8,0}}},false,{}}};
     for (auto& j:seam) make_spanning_tree(j);
-    require(solve(seam).status==SatStatus::Unsat,"SAT must enforce vertical VG seam interactions");
     require(!connected(run_population(grid,seam,1,true)),"population must enforce VG seams");
     seam.back().contacts[0].push_back({14,8,0});
-    auto seam_sat=solve(seam);
-    require(seam_sat.status==SatStatus::Sat && used(seam_sat.tracks.back(),{14,8,0}) && writer_colors(seam_sat.tracks),
-            "SAT must admit the seam-safe landing");
     auto seam_pop=run_population(grid,seam,1,true);
     require(connected(seam_pop) && used(seam_pop.back(),{14,8,0}) && writer_colors(seam_pop),"population must admit the seam-safe landing");
     std::cout<<"Mirrored MD, five-contact clique and vertical rail seam landing tests passed\n";
@@ -1090,63 +1015,6 @@ void check_population_pin_windows() {
     require(both.size()==2 && both[0].connected && both[1].connected && audit(both),
             "population takes the legal M2 detour with both pin windows intact");
     verify_negotiated_routes(grid,both);
-}
-
-void check_window_port_access() {
-    Placement p{{},{},2};
-    p.n.push_back({{"n0","VSS","g0","active","VSS",false,2},0,false,0});
-    p.n.push_back({{"n1","VSS","g1","outer","VSS",false,2},0,false,1});
-    p.p.push_back({{"p0","VDD","g0","pnode0","VDD",true,2},0,false,0});
-    p.p.push_back({{"p1","VDD","g1","pnode1","VDD",true,2},0,false,1});
-    Config cfg{};cfg.rows=2;
-    Tracks grid(last_column(p),cfg.rows,2);
-    std::vector<Job> jobs={{"outer",{{{2,20,1}}},true,{}},{"active",{{{2,2,1}}},true,{}}};
-    for (const auto& job:jobs) {
-        auto n=job.contacts.front().front();
-        Tracks::mark(grid.devices,grid.index({n.col,n.track,0}));
-    }
-    for (auto& job:jobs) make_spanning_tree(job);
-    // Replay a legacy frozen tree with just a single 100 nm M1 pad.
-    // Window repair must still handle routes predating population pin checks.
-    NetRoute outer{"outer",{grid.physical({2,20,0})},{},grid.physical({2,20,3})};
-    for (int z=0;z<3;++z) outer.edges.emplace_back(grid.physical({2,20,z}),grid.physical({2,20,z+1}));
-    std::vector<NetRoute> routes={outer,{"active",{},{},{0,0,-1},false}};
-    // Leave the active port one accessible M1 axis with just enough
-    // vertical travel to cover two M2 windows.
-    for (int c=0;c<=grid.last;++c) for (int t=0;t<12;++t)
-        if (c!=2 || t<2 || t>4) Tracks::mark(grid.blocked,grid.index({c,t,3}));
-    auto repair=[&](const Tracks& resources) {
-        return repair_window(resources,jobs,p,routes,{},std::chrono::steady_clock::now()+std::chrono::seconds(15));
-    };
-    auto sat=repair(grid);
-    if (sat.status!=SatStatus::Sat) throw std::runtime_error("frozen port window: "+sat.detail);
-    RowGeometry raw;
-    require(draw_devices(raw,p,cfg,sat.tracks,&sat.rows),"draw merged devices with solved cuts");
-    draw_routing(raw,p,cfg,sat.tracks);
-    std::string detail;
-    require(pin_windows(raw,{"fixture",{"active"},{}},width(p),2,detail),"active port has two raw windows");
-    const Cell both{"fixture",{"outer","active"},{}};
-    require(!pin_windows(raw,both,width(p),2,detail),"unshaped frozen pin must fail the final audit");
-    require(pin_windows(shape_pin_stems(raw,width(p),2),both,width(p),2,detail),
-            "both merged pins must pass the final audit after shaping");
-    // A connected tree with a missing external pin must still be repaired.
-    routes[1]=sat.tracks[1];
-    routes[1].pin={0,0,-1};
-    auto short_stem=grid;
-    for (int t:{3,4}) Tracks::mark(short_stem.blocked,short_stem.index({2,t,3}));
-    auto denied=repair(short_stem);
-    require(denied.status==SatStatus::Unsat && denied.detail.find("core=active")!=std::string::npos,
-            "one raw window must be UNSAT for the active port");
-    // With the full travel restored, a nearer frozen M1 on the same
-    // axis blocks the active stem's second window through its spacing halo.
-    jobs[0]={"outer",{{{2,14,1}}},true,{}};
-    make_spanning_tree(jobs[0]);
-    Tracks::mark(grid.devices,grid.index({2,14,0}));
-    auto near=route_job(grid,jobs[0],{0});
-    require(near && near->pin.y==14*18,"nearer frozen port landing");
-    routes[0]=*near;
-    require(repair(grid).status==SatStatus::Unsat,"frozen M1 must still exclude an active stem");
-    std::cout<<"Frozen 100 nm port SAT, shaped ports passed, short active port "<<denied.detail<<"\n";
 }
 
 void check_floating_fill_gate() {
@@ -1313,57 +1181,6 @@ void check_gate_tap_rows() {
     require(connected_on_placement(tree,job),"connected donor rejected");
 }
 
-void check_window_repair() {
-    Placement p{{},{},22};
-    Tracks grid(last_column(p),2,2);
-    std::vector<Job> jobs={
-        {"A",{{{2,2,1}},{{6,2,1}}},false,{}},
-        {"B",{{{2,2,1},{2,8,1}},{{6,2,1},{6,8,1}}},false,{}},
-        {"C",{{{12,14,1}},{{14,20,1}}},false,{}},
-        {"D",{{{18,14,1}},{{20,14,1}}},false,{}}
-    };
-    for (auto& job:jobs) {
-        make_spanning_tree(job);
-        for (auto& group:job.contacts) for (auto n:group)
-            Tracks::mark(grid.devices,grid.index({n.col,n.track,0}));
-    }
-    std::vector<NetRoute> candidate{{"A",{},{},{0,0,-1},false}};
-    for (size_t i=1;i<jobs.size();++i) {
-        auto old=jobs[i];
-        for (auto& group:old.contacts) group.resize(1);
-        auto net=route_job(grid,old,{0});
-        if (!net) throw std::runtime_error("initial partial route "+old.name);
-        candidate.push_back(*net);
-    }
-    RouteDiagnostics d;
-    d.nets["A"].blockers.insert(1);
-    auto solved=repair_window(grid,jobs,p,candidate,d,
-            std::chrono::steady_clock::now()+std::chrono::seconds(20));
-    if (solved.status!=SatStatus::Sat) throw std::runtime_error("window fixture: "+solved.detail);
-    require(solved.tracks[0].connected && solved.tracks[1].connected,"joint window repair");
-    require(std::all_of(solved.tracks[1].terminals.begin(),solved.tracks[1].terminals.end(),
-                       [](Point pt){return pt.y==8*18;}),"B must vacate A's compulsory terminals");
-    for (size_t i:{2,3}) {
-        auto& old=candidate[i];auto& repaired=solved.tracks[i];
-        require(old.edges.size()==repaired.edges.size(),"frozen tree size");
-        for (size_t j=0;j<old.edges.size();++j) {
-            auto key=[](auto e){return std::make_tuple(e.first.col,e.first.y,e.first.z,e.second.col,e.second.y,e.second.z);};
-            require(key(old.edges[j])==key(repaired.edges[j]),"frozen tree changed");
-        }
-    }
-    require(!solved.rows[1].cuts.empty() && solved.rows[1].via_offsets.size()==2,"preserve frozen CM0 and VIA0");
-    verify_negotiated_routes(grid,solved.tracks);
-    // The left half of the upper M0 stripe has no routed vertex near
-    // these terminals, but belongs to C up to its printed cut.
-    jobs[0].contacts={{{0,14,1}},{{2,14,1}}};
-    auto denied=repair_window(grid,jobs,p,candidate,d,
-            std::chrono::steady_clock::now()+std::chrono::seconds(20));
-    require(denied.status==SatStatus::Unsat,"frozen M0 interval must exclude foreign terminals");
-    solved.tracks[0].edges.push_back(candidate[2].edges.front());
-    bool rejected=false;
-    try {verify_negotiated_routes(grid,solved.tracks);} catch (const std::logic_error&) {rejected=true;}
-    require(rejected,"frozen metal short rejected at merge");
-}
 void check_cpo_endpoints() {
     RowGeometry g;
     Placement p{};p.width=40;
@@ -1420,12 +1237,10 @@ void check_cpo_alternative() {
         return alternative && !forbidden_used;
     };
     require(valid(run_population(grid,jobs,1,true)),"population must use alternate MP");
-    auto solve=[&](){return solve_sat(sat_grid(grid,jobs,p),std::chrono::steady_clock::now()+std::chrono::seconds(15));};
-    auto sat=solve();
-    require(sat.status==SatStatus::Sat && valid(sat.tracks),"SAT must use alternate MP");
     jobs[1].contacts[0].pop_back();
-    require(solve().status==SatStatus::Unsat,"mandatory double MP must have no SAT solution");
-    std::cout<<"population and SAT alternate MP, mandatory double MP UNSAT passed\n";
+    auto mandatory=run_population(grid,jobs,1,true);
+    require(std::any_of(mandatory.begin(),mandatory.end(),[](const auto& n){return !n.connected;}),
+            "population must reject mandatory double MP");
 }
 
 void check_boundary_cpo_screen() {
@@ -1679,14 +1494,10 @@ void check_grid() {
     require(!track_conflict(a,b),"independent mask phase");
     Placement p{{},{},28};
     Tracks grid(last_column(p),2);
-    const auto graph=sat_grid(grid,{{"signal",{{{4,2,0}}},true,{}}},p);
     Node start{4,2,5};
     for (Node end:{Node{12,4,5},Node{13,6,5}}) {
         const auto& halo=grid.halo(start,NetRelation::Different);
         require(std::find(halo.begin(),halo.end(),grid.index(end))!=halo.end(),"M2 corner in population halo");
-        require(std::any_of(graph.conflicts.begin(),graph.conflicts.end(),[&](const auto& pair) {
-            return pair[0]==int(grid.index(start)) && pair[1]==int(grid.index(end)) && pair[2];
-        }),"M2 corner in SAT inter-net conflicts");
     }
 }
 void check_pode_opening() {
@@ -1761,14 +1572,6 @@ void check_native_contacts() {
     auto gate=std::find_if(routes.begin(),routes.end(),[](const NetRoute& n){return n.name=="D";});
     require(gate!=routes.end() && gate->connected && gate->terminals.size()==1,
             "population routes a continuous two-row gate through one physical contact");
-    SatRoute sat;
-    auto recovered=route_whole(input,tied,cfg,1,std::chrono::steady_clock::now()+std::chrono::seconds(20),&sat);
-    require(sat.status==SatStatus::Sat && recovered.size()==1 && recovered.front().name=="D" &&
-            recovered.front().pin.z==3 && !recovered.front().terminals.empty() && sat.rows.size()==2,
-            "live SAT bridge returns rooted contacts, pin and cut plans");
-    auto expired=route_whole(input,tied,cfg,1,std::chrono::steady_clock::now(),&sat);
-    require(sat.status==SatStatus::Timeout && expired.empty() && sat.rows.empty(),
-            "expired solver budget returns no native route or cuts");
     placed.n[1].fet.gate="B";
     require(gate_windows(placed,2)[1].empty(),"different gates must stay isolated");
     require(mp_clear(whole,x(1),200) && !mp_clear(whole,x(1),120),"gate landing alongside effective MD");
@@ -2112,4 +1915,4 @@ void check_negotiation() {
 }
 }
 int main() {check_spacing_bounds();check_gate_tap_rows();check_contact_reachability();check_fast_route_equivalence();check_transformed_donors();check_shifted_tree();check_gate_preflight();check_compulsory_preflight();check_floating_fill_gate();check_fill_end_contacts();check_in_row_bridge();check_single_row_stems();check_order_recovery();check_alternate_landing_owner();check_joint_release();check_channel_pressure();
-check_forest_fitness();check_corridor_search();check_cancellation();check_interface_tree();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_window_port_access();check_md_bridge();check_window_repair();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}
+check_forest_fitness();check_corridor_search();check_cancellation();check_interface_tree();check_population_pin_windows();check_dynamic_tree();check_parallel_tiers();check_population_contact_coloring();check_contact_reselection();check_md_bridge();check_cpo_endpoints();check_cpo_alternative();check_boundary_cpo_screen();check_joint_cut_reselection();check_saved_offset_domains();check_incremental_cuts();check_pode_opening();check_dummy_pode();check_native_boundaries();check_native_contacts();check_grid();check_cut_spacing();check_upper_branches();check_feedback();check_negotiation();std::cout<<"PASS rows 2-4 layers M2-M5, mirror, mask halo, rip-up, model exclusion, negotiated routing\n";}

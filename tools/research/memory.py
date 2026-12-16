@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""MGen research CLI. Read docs/research/README.md for the data contract."""
+"""T7Gen research CLI. Read docs/research/README.md for the data contract."""
 import argparse
 from collections import Counter
 import csv
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import uuid
@@ -94,9 +95,36 @@ def entries(db):
         yield json.loads(row[0])
 
 
-def describe(item):
+# A display name can change, but the baseline still pins both the original
+# evidence key (SHA-256 of its UTF-8 bytes) and the object in sources.tsv.
+DOCUMENT_KEYS = {
+    "R00/workspace/docs/T7DRC.md": "15307d52f2e20ba303a6b313e24d55bcffc897654293a7c2db075ac8a349687e",
+}
+
+
+def archived_documents(db):
+    names = {digest(name.encode()): name for name, in db.execute(
+        "SELECT name FROM evidence WHERE name LIKE 'R00/workspace/docs/%'")}
+    return {key: names.get(checksum) for key, checksum in DOCUMENT_KEYS.items()}
+
+
+def display_names(db):
+    names = {"MGen": "T7Gen"}
+    for current, original in archived_documents(db).items():
+        if original:
+            names[Path(original).stem] = Path(current).stem
+    return names
+
+
+def current_names(text, names):
+    # Keep file names, paths and record IDs literal. Raw events remain available via show.
+    return re.sub(r"(?<![\w./-])\w+(?![\w/-]|\.\w)",
+                  lambda m: names.get(m[0], m[0]), text, flags=re.ASCII)
+
+
+def describe(item, names):
     return " ".join([item["id"], "v"+str(item["rev"]), item["state"], item.get("owner",""),
-                     item["title"], item["note"]])
+                     current_names(item["title"], names), current_names(item["note"], names)])
 
 
 def change(db, args):
@@ -216,25 +244,33 @@ def show(db, home, args):
 
 
 def search(db, args):
+    names = display_names(db)
     term = args.term.casefold()
+    aliases = {old.casefold(): new.casefold() for old, new in names.items()}
+    alias = aliases.get(term, current_names(args.term, names).casefold())
+
+    def matches(line):
+        folded = line.casefold()
+        return term in folded or alias in folded
+
     count = 0
     def lines():
         for i in entries(db):
-            yield describe(i) + (" " + i["fingerprint"] if "fingerprint" in i else "")
+            yield describe(i, names) + (" " + i["fingerprint"] if "fingerprint" in i else "")
         for event in db.execute("SELECT body FROM events ORDER BY stamp DESC"):
             item = json.loads(event[0])
             if get(db,item["id"])["rev"] != item["rev"]:
-                yield "history " + describe(item)
+                yield "history " + describe(item, names)
         for p in sorted(DOC.rglob("*.md")):
             for num,line in enumerate(p.read_text().splitlines(),1):
-                if term in line.casefold():
+                if matches(line):
                     yield f"{p.relative_to(DOC)}:{num} {line}"
         for row in db.execute("SELECT name FROM evidence ORDER BY name"):
             yield row[0]
         for r in runs(db):
             yield f"{r['id']} {r['source']} {r.get('cell','')} {r['result']} {r['cdl']}"
     for line in lines():
-        if term in line.casefold():
+        if matches(line):
             print(line)
             count += 1
             if count >= args.limit:
@@ -274,9 +310,11 @@ def audit(db, home, baseline=False):
     if baseline:
         catalog = DOC / "catalog"
         sources = dict(db.execute("SELECT name,file FROM evidence"))
+        documents = archived_documents(db)
         with (catalog/"sources.tsv").open() as f:
             for row in csv.DictReader(f, delimiter="\t"):
-                if Path(sources.get(row["key"], "")).stem != row["sha256"]:
+                key = documents.get(row["key"], row["key"])
+                if Path(sources.get(key, "")).stem != row["sha256"]:
                     errors.append(row["key"]+" missing or replaced")
         expected = set((catalog/"migration.ids").read_text().splitlines())
         actual = {row[0] for row in db.execute("SELECT id FROM runs")}
@@ -307,15 +345,17 @@ def main():
         show(db, home, args)
     elif args.cmd in ("status","pending"):
         print(home)
+        names = display_names(db)
         for i in entries(db):
             if ((i["kind"] == "task" and args.cmd == "status")
                     or i["state"] == "running" or (args.cmd == "pending" and i["state"]
                     in ("paused","planned","blocked","promising","inconclusive"))):
-                print(describe(i), ",".join(i.get("scope",[])) if i["state"]=="running" else "")
+                print(describe(i, names), ",".join(i.get("scope",[])) if i["state"]=="running" else "")
         print("runs",dict(Counter(r["result"] for r in runs(db))),
               "diagnostic trials",db.execute("SELECT count(*) FROM near").fetchone()[0])
     elif args.cmd == "evidence":
-        row = db.execute("SELECT file FROM evidence WHERE name=?", (args.key,)).fetchone()
+        key = archived_documents(db).get(args.key) or args.key
+        row = db.execute("SELECT file FROM evidence WHERE name=?", (key,)).fetchone()
         if not row:
             raise ValueError("unknown evidence ID")
         print(home/row[0])

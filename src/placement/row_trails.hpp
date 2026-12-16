@@ -1,7 +1,7 @@
 #pragma once
 #include "core.hpp"
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 // Cover two rows with synchronized walks through paired N/P diffusion endpoints.
 std::vector<Placement> paired_trail_candidates(const Cell&,const Config&,const PlacementFeedback&,unsigned);
 // Construct independent N/P trails from the whole transistor multigraph.

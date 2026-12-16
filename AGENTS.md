@@ -1,30 +1,30 @@
-# MGen 项目规范与术语
+# T7Gen 项目规范与术语
 
 ## 1. 项目核心目标与方向红线
 
-- **最终目标**。MGen 专用于 TSMC 7nm（H240/P57），在不改变输入晶体管网表、不放宽物理规则的前提下，自动生成在面积、布线质量和工艺可制造性上具有优势的标准单元与融合单元版图。长期面向 MAC 阵列等高频算术和时序融合块。当前融合pattern筛选排除时序单元及含选通管的结构。
+- **最终目标**。T7Gen 专用于 TSMC 7nm（H240/P57），在不改变输入晶体管网表、不放宽物理规则的前提下，自动生成在面积、布线质量和工艺可制造性上具有优势的标准单元与融合单元版图。长期面向 MAC 阵列等高频算术和时序融合块。当前融合pattern筛选排除时序单元及含选通管的结构。
 - 以多个种子、多个候选中最终能够生成的最佳有效版图作为核心评价标准。面积优先，同面积比较金属线长、过孔、引脚可访问性等指标。出图率和运行时间作为辅助指标。
 - **严禁按单元名特判**：生成算法只能基于晶体管网表拓扑、工艺规则和几何约束做通用决策；禁止在 `src/` 中按门名/单元名写死布局模板或绕过通用流程。
 - **防止陷入无效单点循环**：单颗原库单元的固定布局实验仅用于定位通用物理或算法缺口；定位后必须把有效能力抽象回通用源码并做多单元/大 Pattern 验证，不得长期停留在单颗固定底图实验。
-- **真源文档**：了解当前代码结构和基线，一律以 [README.md](README.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/MDRC.md](docs/MDRC.md) 及当前 `src/` 源码为准。`archive/`（含旧 `MGen-HANDOFF-legacy.md` 与历史 `archive/results/`）仅用于追溯历史，不要被误导。
+- **真源文档**：了解当前代码结构和基线，一律以 [README.md](README.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/T7DRC.md](docs/T7DRC.md) 及当前 `src/` 源码为准。`archive/`（含旧交接文档 与历史 `archive/results/`）仅用于追溯历史，不要被误导。
 
-## 2. MDRC 术语与验收口径
+## 2. T7DRC 术语与验收口径
 
-**MDRC** 专指本项目的 H240 全库邻居验收流程。用户说“给某颗单元跑 MDRC”时，以该单元的 GDS 和 LEF 为待测输入，使用 `qualification/h240/run_h240_fixture.sh --full-library`（兼容入口 `reconstruction/tsmc7/run_h240_fixture.sh --full-library`）。用户说“给原库单元跑 MDRC”时，待测输入取自原厂库。
+**T7DRC** 专指本项目的 H240 全库邻居验收流程。用户说“给某颗单元跑 T7DRC”时，以该单元的 GDS 和 LEF 为待测输入，使用 `qualification/h240/run_h240_fixture.sh --full-library`（兼容入口 `reconstruction/tsmc7/run_h240_fixture.sh --full-library`）。用户说“给原库单元跑 T7DRC”时，待测输入取自原厂库。
 
-判断某颗单元是否跑完 MDRC，要核对该次运行的待测输入（`run.json`）、全库覆盖表（`coverage-1122.csv`）、归因表（`final-attribution.csv`）、端帽对照（`endcap-controls.csv`）和最终报告（`summary.json`）。以 MDRC 的运行记录回答验收问题。[运行与结果判读](docs/MDRC.md)
+判断某颗单元是否跑完 T7DRC，要核对该次运行的待测输入（`run.json`）、全库覆盖表（`coverage-1122.csv`）、归因表（`final-attribution.csv`）、端帽对照（`endcap-controls.csv`）和最终报告（`summary.json`）。以 T7DRC 的运行记录回答验收问题。[运行与结果判读](docs/T7DRC.md)
 
 ## 3. 代码组织、构建与回归纪律
 
 - **模块边界**：
   - 核心 C++ 源码按职责归入 `src/{io,placement,routing,tech/tsmc7}/`，禁止重新堆出单一巨型文件；
-  - 随可执行文件分发的 Python 运行时放在 `runtime/{h240_sat,h240_lef}/`；
-  - MDRC 验收归 `qualification/h240/`，工程脚本归 `tools/`，测试归 `tests/`；
+  - 随可执行文件分发的 Python 运行时放在 `runtime/h240_lef/`；
+  - T7DRC 验收归 `qualification/h240/`，工程脚本归 `tools/`，测试归 `tests/`；
   - 禁止在仓库根目录或 `src/` 中留存临时 `.smt2`、测试日志、过时二进制或散落实验脚本。
 - **编译与回归门禁**：改动 `src/` 或 `CMakeLists.txt` 后，必须满足：
   1. Release 模式 `-Wall -Wextra -Wpedantic` 零警告编译通过；
   2. 全部 5 个 H240 C++ 单元测试目标通过（`gate-coloring-check`、`h240-metal-access-check`、`h240-native-tracks-check`、`h240-block-contacts-check`、`h240-placement-check`）；
-  3. 执行 `cmake --install <build> --prefix .` 同步本地 `./bin/MGen`，并用该二进制完成 H240 冒烟验证；
+  3. 执行 `cmake --install <build> --prefix .` 同步本地 `./bin/T7Gen`，并用该二进制完成 H240 冒烟验证；
   4. 生成器保持默认主搜索预算 3,600 秒（1 小时）。
 - **物理规则变更透明**：当前主线保留单元内部 DRC、供电轨、OD 预算、VG/VD 着色与 CPO.R.7 规则，已按需移除 M0/M1/M2 外部接缝限制（见提交 `f1326d6`）。后续调整物理约束必须独立提交并附带对应单测。
 - **分支纪律**：探索性实验完成后及时收口——确认有效的改动合入 `main`，无效或暂缓的打 `archive/*` 标签封存后删除分支，不留悬空实验分支和失效 worktree。
@@ -38,12 +38,12 @@
 
 ## 5. 长期研发规范
 
-1. **最终目标与评价**。遵守第 1 节约束，对同一输入、工艺规则和金属层上限，跨种子、跨候选比较最终生成的最佳有效版图。实印面积优先，同面积依次比较加权金属线长、过孔，并核查引脚可访问性等质量指标。出图率、运行时间为辅助指标。按[评价口径](docs/research/knowledge/evaluation.md)区分历史原型、安装版、同预算对照和正式 MDRC。
+1. **最终目标与评价**。遵守第 1 节约束，对同一输入、工艺规则和金属层上限，跨种子、跨候选比较最终生成的最佳有效版图。实印面积优先，同面积依次比较加权金属线长、过孔，并核查引脚可访问性等质量指标。出图率、运行时间为辅助指标。按[评价口径](docs/research/knowledge/evaluation.md)区分历史原型、安装版、同预算对照和正式 T7DRC。
 
 2. **研发分三阶段**。每阶段单独记录结论与证据。
    - **算法研究**可保留有明确中间收益、尚无最终实物收益的方向。记录解决的问题、证据、剩余瓶颈、继续条件及可证伪的检验方法。
    - **系统集成**验证算法间的互补和干扰。对有依赖的机制做单项与联合消融，不因单项未改善成品就提前淘汰。
-   - **最终验收**要求生成算法改动合入主线前，用实际生成的 GDS、原网表电气回读、配套 LEF 和多样本回归验证收益与退化。中间指标不能代替实物。正式 MDRC 按第 2 节另行核验。
+   - **最终验收**要求生成算法改动合入主线前，用实际生成的 GDS、原网表电气回读、配套 LEF 和多样本回归验证收益与退化。中间指标不能代替实物。正式 T7DRC 按第 2 节另行核验。
 
 3. **防止目标偏移**。每轮开始先登记核心问题、完成判据、输入、预算与授权范围。结束时逐项对照判据，次要收益不得替代核心目标。已授权且可推进的任务继续执行，不反复列为下一阶段建议。未完成项沿用原任务 ID，注明已完成部分、实际阻碍、证据和恢复条件，持续跟踪至解决或明确停止。
 

@@ -8,7 +8,7 @@
 #include <random>
 #include <set>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 struct Signal {
     std::vector<int> owners;
@@ -250,4 +250,4 @@ std::vector<Cell> fusion_tiles(const Cell& cell,int bands,unsigned seed,const Pl
     search_log("fusion-tiles instances=",count," leaves=",leaves," columns=",columns," crossing=",crossing);
     return result;
 }
-} // namespace stdgen::placement
+} // namespace t7gen::placement

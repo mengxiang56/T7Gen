@@ -3,7 +3,6 @@
 #include "model_pool.hpp"
 #include "tech/tsmc7/block_order.hpp"
 #include "tech/tsmc7/islands.hpp"
-#include "tech/tsmc7/paired_rows.hpp"
 #include "placement/placement_internal.hpp"
 #include "placement/single_block.hpp"
 #include "placement/producer_schedule.hpp"
@@ -25,7 +24,7 @@
 #include <tuple>
 #include <unordered_map>
 
-namespace stdgen {
+namespace t7gen {
 namespace {
 using placement::is_supply;
 
@@ -801,16 +800,6 @@ static std::optional<Placement> rigid_orders(const Cell& cell,const Config& conf
     if (order_only) blocks=std::move(order_hints);
     const int usable = std::min(static_cast<int>(blocks.size()), config.rows);
     std::optional<Placement> result;
-    if (feedback && config.sat_fallback && config.rows==2 && usable==2 && config.fixed_width_nm) {
-        auto seeds=n7::aligned_row_seeds(blocks,2*(config.fixed_width_nm/57-2));
-        if (!seeds.empty()) search_log("netlist-aligned placements=",seeds.size());
-        for (const auto& p:seeds) {
-            if (cancelled(feedback) || std::chrono::steady_clock::now()>=feedback->deadline) break;
-            if (feedback->try_route(p)) return p;
-        }
-        if (!cancelled(feedback) && !seeds.empty() && feedback->finish_seed_batch)
-            if (auto accepted=feedback->finish_seed_batch()) return *accepted;
-    }
     Placement stitched{};
     assign_rows(cell,groups,blocks,usable,config,feedback,[&](const auto& rows,unsigned quota,OrderSearch& search,bool) {
         if (cancelled(feedback)) return true;
@@ -861,10 +850,10 @@ Placement place(const Cell& cell,const Config& config,const PlacementFeedback* f
         auto ready=placement::row_trail_candidates(cell,config,&budget);
         const size_t lanes=2*size_t(config.rows);
         const int dense=2*int((cell.devices.size()+lanes-1)/lanes);
-        if (!has_stack && config.rows>=2 && !config.fixed_width_nm && !config.sat_fallback &&
+        if (!has_stack && config.rows>=2 && !config.fixed_width_nm &&
             !config.negotiated_routing && (ready.empty() || ready.front().width>dense)) {
             unsigned seed=1;
-            if (const char* value=std::getenv("STDGEN_SEED")) seed=std::stoul(value);
+            if (const char* value=std::getenv("T7GEN_SEED")) seed=std::stoul(value);
             auto dual=placement::paired_trail_candidates(cell,config,budget,seed);
             if (!dual.empty()) {
                 search_log("paired-trails candidates=",dual.size()," best_cpp=",n7::width(dual.front())/n7::pitch);

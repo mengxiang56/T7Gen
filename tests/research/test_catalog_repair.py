@@ -11,9 +11,30 @@ H240 = Path(__file__).resolve().parents[2]/'qualification/h240'
 sys.path.insert(0, str(H240))
 try:
     import full_catalog
+    from fixture_names import TOP, ROUTE_MARKERS, fixture_top
     from catalog_flow import repair
 finally:
     sys.path.pop(0)
+
+
+class FixtureNames(unittest.TestCase):
+    def test_fixture_identity(self):
+        self.assertEqual(fixture_top(H240), TOP)
+        self.assertEqual(TOP, 'T7GEN_CONTEXT')
+        with TemporaryDirectory() as tmp:
+            group = Path(tmp)
+            script = group/'surround.tcl'
+            script.write_text('set init_top_cell MGEN_CONTEXT\n')
+            self.assertEqual(fixture_top(group), 'MGEN_CONTEXT')
+            for lines in ('set init_top_cell unrelated', script.read_text() + 'set init_top_cell ' + TOP):
+                script.write_text(lines)
+                with self.assertRaises(ValueError):
+                    fixture_top(group)
+
+    def test_route_marker_format(self):
+        for prefix in ('T7GEN', 'STDGEN'):
+            self.assertTrue(f'{prefix}_ROUTE_MARKER\tGeometry'.startswith(ROUTE_MARKERS))
+            self.assertFalse(f'{prefix}_ROUTE_MARKERS 1'.startswith(ROUTE_MARKERS))
 
 
 class Geometry:

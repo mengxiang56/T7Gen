@@ -9,7 +9,7 @@
 #include <numeric>
 #include <tuple>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 std::vector<std::vector<int>> diffusion_assignments(const Cell& cell,const DeviceGroups& groups,
                                                      const PlacementFeedback& budget) {
     constexpr size_t max_components=11,keep=8;

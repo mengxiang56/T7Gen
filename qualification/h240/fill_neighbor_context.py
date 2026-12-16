@@ -7,9 +7,11 @@ from catalog_settings import CatalogSettings
 from check_layout import check
 from configure_fixture_fill import configure
 from fixture_drc_input import flatten
+from fixture_names import fixture_top
 
 
 def run(kit, routed, output, previous):
+    top = fixture_top(routed.parent)
     source = previous if previous else routed/'routed/context.gds'
     if not source.is_file():
         raise FileNotFoundError(source)
@@ -18,12 +20,12 @@ def run(kit, routed, output, previous):
     work.mkdir()
     (work/'context.gds').symlink_to(source.resolve())
     configure(kit/'rules/techfiles/Dummy_BEOL_Pegasus_7nm_001.13a', work/'fill.pvl',
-              routed/'routed.def', m0_only=previous is not None, use_pr_boundary=True)
+              routed/'routed.def', m0_only=previous is not None, use_pr_boundary=True, top=top)
     with (work/'fill.log').open('wb') as log:
         subprocess.run(CatalogSettings.load().fill_command(), cwd=work,
                        stdout=log, stderr=subprocess.STDOUT, check=True)
-    flatten(source, output/'context.gds', work/'BEOL.gds')
-    return check(kit.resolve(), output.resolve(), (output/'checks').resolve(), 'context', 'MGEN_CONTEXT')
+    flatten(source, output/'context.gds', work/'BEOL.gds', top_name=top)
+    return check(kit.resolve(), output.resolve(), (output/'checks').resolve(), 'context', top)
 
 
 if __name__ == '__main__':

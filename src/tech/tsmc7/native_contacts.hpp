@@ -2,7 +2,7 @@
 #include "tech/tsmc7/od_budget.hpp"
 #include "tech/tsmc7/physical_tracks.hpp"
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 inline int row_coordinate(int r,int v) {return r*height+(r%2 ? height-v:v);}
 
 struct GateCuts {

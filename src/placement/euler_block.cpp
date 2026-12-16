@@ -7,7 +7,7 @@
 #include <map>
 #include <tuple>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace {
 using Clock=std::chrono::steady_clock;
 struct Edge {

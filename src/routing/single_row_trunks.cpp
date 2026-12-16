@@ -4,7 +4,7 @@
 #include <numeric>
 #include <random>
 
-namespace stdgen::routing_detail {
+namespace t7gen::routing_detail {
 namespace {
 struct Segment {
     int track,left,right;

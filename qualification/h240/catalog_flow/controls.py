@@ -6,23 +6,24 @@ import time
 def check(base):
     d=Path((base/'selected').read_text());m=json.loads((d/'library-integration.json').read_text());g=d.parent
     if not m['physical_markers']:return
+    top=fixture_top(g)
     f=d/'filled';keep=f/'pegasus/BEOL.gds';c=d/'without-wires'
-    if not (c/'context.gds').exists():flatten(d/'placed.gds',c/'context.gds',keep)
+    if not (c/'context.gds').exists():flatten(d/'placed.gds',c/'context.gds',keep,top_name=top)
     drc(g,c)
-    def markers(p):return result(p/'checks/context','MGEN_CONTEXT',DECK)[1]
+    def markers(p):return result(p/'checks/context',top,DECK)[1]
     final,first=markers(f),markers(c)
     remaining=any(n!=VOLTAGE_NOTICE and first.get((n,s),0) for n,s in final)
     second={}
     if remaining:
         cc=d/'without-dut';cc.mkdir(exist_ok=True)
         if not (cc/'context.gds').exists():
-            ly=db.Layout();ly.read(str(d/'placed.gds'));cell=ly.cell('MGEN_CONTEXT')
+            ly=db.Layout();ly.read(str(d/'placed.gds'));cell=ly.cell(top)
             name=(g/'top').read_text().strip();removed=0
             for inst in list(cell.each_inst()):
                 if inst.cell.name==name:removed+=inst.size();inst.delete()
             assert removed>0
             opts=db.SaveLayoutOptions();opts.select_cell(cell.cell_index());ly.write(str(cc/'frame.gds'),opts)
-            flatten(cc/'frame.gds',cc/'context.gds',keep)
+            flatten(cc/'frame.gds',cc/'context.gds',keep,top_name=top)
         drc(g,cc);second=markers(cc)
     data=[]
     for (name,s),n in final.items():

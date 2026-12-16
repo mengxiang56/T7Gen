@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <set>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 bool block_contacts_feasible(const std::vector<DiffusionGroup>& groups,
                              std::chrono::steady_clock::time_point deadline) {
     using Site=std::pair<int,int>;

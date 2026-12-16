@@ -141,7 +141,7 @@ def boundary_jobs(out,target,info,physical,masters,first_id):
                   (width-wall_sites-48,33,width,42+k)]
             commands=[]
             probes=[]
-            netlist=['module MGEN_CONTEXT();']
+            netlist=['module T7GEN_CONTEXT();']
             for master in selects:
                 for side in ('left','right','above','below','corner'):
                     ident=first_id+len(requests)

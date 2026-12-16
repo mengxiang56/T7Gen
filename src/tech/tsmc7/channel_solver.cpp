@@ -9,7 +9,7 @@
 #include <iostream>
 
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 namespace {
 using Bits=std::vector<z3::expr>;
 constexpr int m2_lanes=4, single_spine=4+m2_lanes;
@@ -329,4 +329,4 @@ std::vector<NetRoute> route_channel(Placement& p,const std::vector<ChannelNet>& 
     }
     return {};
 }
-} // namespace stdgen::n7
+} // namespace t7gen::n7

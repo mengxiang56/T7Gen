@@ -15,7 +15,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
-namespace stdgen {
+namespace t7gen {
 namespace {
 
 // GDSII records are big-endian. H240 coordinates and stream DBU are both 0.5 nm.
@@ -109,7 +109,7 @@ class StagingDirectory {
 public:
     std::filesystem::path path;
     explicit StagingDirectory(const std::filesystem::path& parent) {
-        std::string pattern = (parent / ".stdgen-XXXXXX").string();
+        std::string pattern = (parent / ".t7gen-XXXXXX").string();
         if (!::mkdtemp(pattern.data()))
             throw std::system_error(errno, std::generic_category(), "create GDS staging directory");
         path = pattern;
@@ -196,4 +196,4 @@ void n7::write_rows(const std::filesystem::path& path,const Cell& cell,const Row
     std::filesystem::rename(stage.path/"layout",path);
 }
 
-}  // namespace stdgen
+}  // namespace t7gen

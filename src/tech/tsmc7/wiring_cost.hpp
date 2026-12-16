@@ -3,7 +3,7 @@
 #include <map>
 #include <tuple>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Track rectangles use half-nanometres. The writer emits an overlapping
 // minimum-area pad per grid point on upper metals. Count the union on
 // each axis, otherwise long runs are charged for every overlapping pad.
@@ -29,4 +29,4 @@ inline WiringSpan wiring_span(const RowGeometry& geometry) {
     }
     return span;
 }
-} // namespace stdgen::n7
+} // namespace t7gen::n7

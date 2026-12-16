@@ -3,7 +3,7 @@
 #include <numeric>
 #include <cmath>
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // Match diffusion graphs by their gate-labelled neighborhoods. An identical
 // trail in the two graphs shares every diffusion and aligns every signal gate.
 inline std::vector<Placement> dual_trails(const Cell& cell) {

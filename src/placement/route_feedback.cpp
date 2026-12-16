@@ -8,7 +8,7 @@
 #include <string_view>
 #include <tuple>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 using Clock=std::chrono::steady_clock;
 namespace {
 const std::string& terminal(const Placed& d,int offset) {
@@ -78,7 +78,7 @@ void rank_repairs(const Cell& cell,const Config& cfg,std::vector<RepairCandidate
         auto& option=options[i];
         if (cancel && cancel->load()) return;
         RouteConflict actual;
-        n7::route_whole(cell,option.placement,cfg,0,end,nullptr,nullptr,nullptr,option.inputs,nullptr,
+        n7::route_whole(cell,option.placement,cfg,0,end,option.inputs,
                         n7::RouteEffort::Replay,cancel,&actual,&forest);
         if (Clock::now()>=end || (!actual.missing && !actual.inherited)) break;
         const int sealed=landings(actual).sealed;
@@ -275,7 +275,7 @@ std::vector<Placement> repair_placements(const Placement& parent,const RouteConf
 }
 }
 
-namespace stdgen {
+namespace t7gen {
 std::vector<placement::RepairCandidate> PlacementFeedback::repair_candidates(const Cell& cell,const Config& cfg,
         const Placement& parent,const placement::RouteConflict& conflict,const std::vector<NetRoute>& forest,
         std::chrono::steady_clock::time_point end) const {
@@ -308,7 +308,7 @@ std::vector<placement::RepairCandidate> PlacementFeedback::repair_candidates(con
         std::stable_sort(pool.begin(),pool.end(),[](const auto& a,const auto& b){return a.demand<b.demand;});
     };
     screen(std::move(changes),options);
-    const auto flag=std::getenv("STDGEN_JOINT_FEEDBACK");
+    const auto flag=std::getenv("T7GEN_JOINT_FEEDBACK");
     if ((flag && std::string_view(flag)=="0") || !parent.fixed_cpo.empty() ||
         Clock::now()>=end || (cancelled && cancelled())) return options;
     std::vector<RepairCandidate> joint;

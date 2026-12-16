@@ -7,13 +7,14 @@ import re
 import shutil
 
 from catalog_settings import write_route
+from fixture_names import TOP, fixture_top
 from qualify_cell import MACRO, describe, verilog_identifier
 from library_placement_checks import TapFlanks, reserve_test_guards, guard_released_slots
 from replay_library_placement import release_requested_fillers
 from routed_neighbor_report import positions
 
 
-def connect(instances, macros, edge):
+def connect(instances, macros, edge, top=TOP):
     groups = defaultdict(list)
     for master, inst in instances:
         groups[int(inst.split('_')[1])].append((master, inst))
@@ -64,7 +65,7 @@ def connect(instances, macros, edge):
     if not inputs or not outputs or any(len(ends) < 2 for ends in nets.values()):
         raise ValueError('fixture needs a source and a load on every signal net')
     ports = ['input ' + n for n in inputs] + ['output ' + n for n in outputs]
-    lines = ['module MGEN_CONTEXT(' + ', '.join(ports) + ');']
+    lines = [f'module {top}(' + ', '.join(ports) + ');']
     lines.extend('wire ' + n + ';' for n in nets if n not in inputs and n not in outputs)
     for master, inst in instances:
         pins = ', '.join(f'.{verilog_identifier(p)}({n})' for p, n in bindings[inst].items())
@@ -73,6 +74,8 @@ def connect(instances, macros, edge):
 
 
 def prepare(source, out, frozen=()):
+    # Preserve the original top for frozen DEF and configured deck comparisons.
+    context = fixture_top(source)
     jobs = (source / 'jobs').read_text().splitlines()
     if set(frozen) - set(jobs):
         raise ValueError('unknown frozen fixture')
@@ -89,7 +92,7 @@ def prepare(source, out, frozen=()):
                  'boundary_abutment.tcl','library_integration.tcl'):
         shutil.copyfile(tools/name,out/name)
     marker='setDesignMode -process 7\n'
-    template=(tools/'surround.tcl').read_text()
+    template=(tools/'surround.tcl').read_text().replace(f'set init_top_cell {TOP}', f'set init_top_cell {context}')
     if template.count(marker)!=1:
         raise ValueError('unexpected placement template')
     (out/'surround.tcl').write_text(template.replace(marker,marker+(tools/'route_frozen.tcl').read_text()))
@@ -109,7 +112,7 @@ def prepare(source, out, frozen=()):
             geometry = re.sub(r'^NETS \d+ ;.*?^END NETS\n', '', (old / 'fixture.def').read_text(), flags=re.M | re.S)
             placed = dict(re.findall(r'^- (q_\d+_\d+) ([^\s;]+)(?=[\s;])', geometry, re.M))
             instances = [(placed[i], i) for _, i in instances]
-        verilog, nets = connect(instances, macros, job.startswith('edge-'))
+        verilog, nets = connect(instances, macros, job.startswith('edge-'), top=context)
         if job in frozen:
             current=positions(old/'fixture.def')
             geometry,verilog,released=release_requested_fillers(geometry,verilog,current,current)
@@ -128,7 +131,7 @@ def prepare(source, out, frozen=()):
                     released[inst]=dict(requested=inst,master=m,x=x,y=y,orient=o)
                     verilog,count=re.subn(r'^\S+ '+inst+r' \(\);\n','',verilog,flags=re.M)
                     if count!=1: raise ValueError('expected physical filler '+inst)
-            physical=['module MGEN_CONTEXT();']
+            physical=[f'module {context}();']
             physical.extend(f'{verilog_identifier(m)} {i} ();' for m,i in instances if i not in released)
             (new/'placement-probes.v').write_text('\n'.join(physical+['endmodule','']))
             def position(match):

@@ -2,12 +2,13 @@
 import argparse
 import re
 from pathlib import Path
+from fixture_names import TOP
 
 
-def configure(deck, output, routed_def=None, *, m0_only=False, use_pr_boundary=False):
+def configure(deck, output, routed_def=None, *, m0_only=False, use_pr_boundary=False, top=TOP):
     text = deck.read_text()
     for field, old, new in [('layout_path', 'GDSFILENAME', 'context.gds'),
-                            ('layout_primary', 'TOPCELLNAME', 'MGEN_CONTEXT')]:
+                            ('layout_primary', 'TOPCELLNAME', top)]:
         text, count = re.subn(rf'^{field} "{old}";', f'{field} "{new}";', text, flags=re.M)
         if count != 1:
             raise ValueError(f'unexpected {field} definition in {deck}')

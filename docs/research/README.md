@@ -6,7 +6,7 @@
 
 ## 数据放在哪里
 
-项目约束在 [AGENTS.md](../../AGENTS.md)。状态和技术结论放在本目录，目录下的 catalog 是迁移快照。日常任务、实验、版本事件、原始文件引用和近解保存在本机 SQLite 台账及按 SHA-256 命名的 objects。当前主机默认路径为 `/home/mengxiang/StdGen/research_data`，由 Git common dir 的父目录推导。链接工作树和主工作树共享数据，独立 clone 需显式指定同一个绝对路径 `MGEN_RESEARCH_HOME`。不能让两台机器在无可靠文件锁的网络盘并发写 SQLite。不同版本的源码仍从各自工作树读取。
+项目约束在 [AGENTS.md](../../AGENTS.md)。状态和技术结论放在本目录，目录下的 catalog 是迁移快照。日常任务、实验、版本事件、原始文件引用和近解保存在本机 SQLite 台账及按 SHA-256 命名的 objects。当前主机默认路径为 `/home/mengxiang/StdGen/research_data`，由 Git common dir 的父目录推导。链接工作树和主工作树共享数据，独立 clone 需显式指定同一个绝对路径 `T7GEN_RESEARCH_HOME`。不能让两台机器在无可靠文件锁的网络盘并发写 SQLite。不同版本的源码仍从各自工作树读取。
 
 数据目录已被 Git 忽略，含工艺与网表实物，不要上传。Git 拉取只会取得文档、工具、种子任务与固定索引。新目录首次打开只装载种子任务，不包含历史运行，命令会提示缺库。应从最近备份恢复或指向原库，**不得将新目录当作最新交接状态**。备份见[V15 交接](handoffs/2026-12-13-v15.md)、[全网协同交接](handoffs/2026-12-13-coopt.md)、[回放交接](handoffs/2026-12-13-replay.md)和[首次迁移](handoffs/2026-12-13.md)。Python 3.10+，历史实物导入另需项目现有的 klayout.db 和 networkx。只读查询与台账测试不依赖生成器。
 
@@ -43,7 +43,7 @@ near 默认列前 20 条，missing 为最多缺网数。只从有 printed_cpp �
 
 2026-12-16 起，部分已结束实验的工作目录用 `native.log.gz`、`cci.log.gz` 和 `snapshots/records.zip` 链接到本机归档对象。归档对象只读使用。不要对链接执行原地写入。已有 `show`、`best`、`near` 和台账备份命令保持原用法。重新导入优先读原日志，缺少原日志时会读相应的 gzip 文件。
 
-运行要求普通文件的历史脚本、枚举 `snapshots/*.json` 或设置 `MGEN_RECHECK` 之前，先恢复相应运行。下例在项目根目录执行。命令输出恢复路径，校验压缩对象与解压文件的 SHA-256，已存在且内容相同的文件会复用，内容冲突时停止。压缩对象继续保留。
+运行要求普通文件的历史脚本、枚举 `snapshots/*.json` 或设置 `T7GEN_RECHECK` 之前，先恢复相应运行。下例在项目根目录执行。命令输出恢复路径，校验压缩对象与解压文件的 SHA-256，已存在且内容相同的文件会复用，内容冲突时停止。压缩对象继续保留。
 
 ```bash
 python3 -B tools/research/memory.py restore run-55ca1ba3b50908d76cfad936
@@ -77,7 +77,7 @@ mem update TASK_ID --owner THREAD_AGENT --rev 2 --state paused --note '已完成
 - 正常交接由原负责人记下状态并 paused。失联时协调人要先核实进程身份与启动时间，留存接管说明，以原登记身份及当前版本解除占用，再用新身份接手。owner 属于协作约定，没有认证功能。不要凭 PID 独自决定进程已死亡。
 - 任务状态 planned、running、paused、blocked、done、cancelled。实验状态 planned、running、promising、inconclusive、blocked、validated、integrated、rejected、superseded。done、validated、integrated、rejected 必须提交证据引用。每次 update 均保留完整历史。多个代理可独立追加记录，共享 Markdown 和索引仅由汇总人维护。
 - 导入结束的目录需有 status.json（整数 rc、exit_code 或 exit）、config.json（para.NUM_ROWS、max_metal_layer，默认 M2）、cell.cdl。建议保留退出前 run.json、二进制摘要、环境、预算和耗时。支持 gds/ 或本层单一 .gds2 或 .gds，lef/generated-macro.lef、本层 generated-macro.lef 或 GDS 同名 .lef，日志 native.log 或 run.log。只读取本地可信任务目录，不执行来源脚本。CDL、配置有声明摘要时必须匹配。目录树中每个 status.json 是一个包。按实验、来源和内容幂等，路径或内容改变会保留新记录。中断后重跑即可补齐。缺 LEF、退出码非零、回读异常均不入围，单次回读设 30 秒保护。无状态的平铺实物用 `mem artifact EXP_ID DIR --rows 8 --cap 2`，要求 cell.cdl、唯一 .gds2 和 generated-macro.lef。
-- 历史整批复导仅在独立空目录执行 `MGEN_RESEARCH_HOME=/absolute/new python3 -B tools/research/migrate.py /absolute/archive`，输入是 HISTORY 所列初始归档树，保留原相对标识。仅重建可导入包与独立实物，不能恢复任务历史和额外附件。首选完整备份。
+- 历史整批复导仅在独立空目录执行 `T7GEN_RESEARCH_HOME=/absolute/new python3 -B tools/research/migrate.py /absolute/archive`，输入是 HISTORY 所列初始归档树，保留原相对标识。仅重建可导入包与独立实物，不能恢复任务历史和额外附件。首选完整备份。
 - 更新最佳图时，先用 `mem best --cap 2` 写入临时 TSV 并复核变动，再由汇总人替换 catalog/best-m2.tsv，保留上次索引。退出口径、层限制或打分改变时要重验历史文件。新结论必须同时更新 STATE 和知识、决策或待办，不得只存在聊天中。
 
 ## 审计和恢复
@@ -90,4 +90,4 @@ python3 -B tools/research/memory.py --home /absolute/new-backup audit --baseline
 python3 -B -m unittest discover -s tests/research -v
 ```
 
-备份先复制数据库一致性快照，再复制只增对象并审计。恢复应复制到新目录后核对，切换 MGEN_RESEARCH_HOME，确认所有代理使用同一位置。禁止覆盖运行中的台账。临时目录、原始聊天和单一工作树均不能代替备份。
+备份先复制数据库一致性快照，再复制只增对象并审计。恢复应复制到新目录后核对，切换 T7GEN_RESEARCH_HOME，确认所有代理使用同一位置。禁止覆盖运行中的台账。临时目录、原始聊天和单一工作树均不能代替备份。

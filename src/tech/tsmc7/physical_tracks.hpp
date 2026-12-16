@@ -3,7 +3,7 @@
 #include "tech/tsmc7/multirow.hpp"
 #include "tech/tsmc7/via0_patterns.hpp"
 #include <cstdlib>
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 // The graph and the writer use the same half-nanometre rectangles. Logical
 // layer 1 is M0; an even layer between two metals is their physical cut.
 inline int global_track(int row,int local) {return 12*row+(row%2 ? 10-local : local);}

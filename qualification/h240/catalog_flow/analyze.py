@@ -7,6 +7,7 @@ from functools import lru_cache
 from launch import run, HERE, RAW, MASTER, jobs
 import klayout.db as db
 import measure as old
+from fixture_names import fixture_top
 from qualification_report import result,bbox,VOLTAGE_NOTICE
 from summarize import read
 from routed_neighbor_report import positions
@@ -48,7 +49,7 @@ def analyze_job(original):
     pending.replace(folder/'observed.csv.gz')
     old.write(folder/'route-markers.csv.gz',['id','rule','box','count'],[dict(id='R'+str(i),rule=r,box=str(b),count=n) for i,(r,b,n) in enumerate(physical)])
     if orig:
-        shapes={s:result(d/s/'checks/context','MGEN_CONTEXT',run.DECK)[1] for s in STAGES}
+        shapes={s:result(d/s/'checks/context',fixture_top(d.parent),run.DECK)[1] for s in STAGES}
         for a in orig:
             b=db.Box.from_s(a['seam_box']);dut=a['dut'];nei=a['neighbor']
             def inst(name):

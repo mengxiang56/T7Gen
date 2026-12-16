@@ -3,7 +3,7 @@
 #include <numeric>
 #include <set>
 
-namespace stdgen::placement::paired {
+namespace t7gen::placement::paired {
 namespace {
 // Complete components are searched on the graph of *rail* terminals. An
 // individual DFS step consumes one edge from each polarity of the same gate.

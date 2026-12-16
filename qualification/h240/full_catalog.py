@@ -1,4 +1,4 @@
-"""Run the H240 full neighbor qualification on a delivered GDS/LEF pair."""
+"""Run T7DRC, the H240 full neighbor qualification on a delivered GDS/LEF pair."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
@@ -97,7 +97,7 @@ def measure_all(lib, workers):
         rows = [row for batch in pool.map(controls.check, read(lib.HERE/'jobs.csv')) for row in batch]
     write(lib.HERE/'endcap-controls.csv',
           ['job','rule','box','unwired_count','persists_without_endcaps','removed_boundary_instances','control_report'], rows)
-    print('CATALOG COMPLETE', lib.HERE/'coverage-1122.csv', flush=True)
+    print('T7DRC CATALOG COMPLETE', lib.HERE/'coverage-1122.csv', flush=True)
 
 
 def main():
@@ -139,7 +139,7 @@ def main():
             prepare(lib, args.gds, args.lef)
             (root/'run.json').write_text(json.dumps(record, indent=2)+'\n')
             result.symlink_to(root.name, target_is_directory=True)
-        print(f'{len(lib.jobs())} fixtures, {settings.fixture_workers} workers; {result}', flush=True)
+        print(f'T7DRC {len(lib.jobs())} fixtures, {settings.fixture_workers} workers; {result}', flush=True)
         if not args.plan_only:
             with (root/'executions.jsonl').open('a') as history:
                 history.write(json.dumps(dict(start=datetime.now(timezone.utc).isoformat(),

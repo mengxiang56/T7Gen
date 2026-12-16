@@ -1,7 +1,7 @@
 #include "tech/tsmc7/diffusion_seams.hpp"
 #include "tech/tsmc7/native_contacts.hpp"
 
-namespace stdgen::n7 {
+namespace t7gen::n7 {
 namespace {
 struct Face {
     int x=0;

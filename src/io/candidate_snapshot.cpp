@@ -10,7 +10,7 @@
 #include <charconv>
 #include <system_error>
 
-namespace stdgen {
+namespace t7gen {
 using Json=nlohmann::json;
 using Path=std::filesystem::path;
 using n7::SearchCheckpoint;
@@ -187,9 +187,9 @@ void check_cut_owners(const Json& cuts,const Json& resources,const std::vector<N
 }
 
 CandidateSnapshots::CandidateSnapshots(const Config& cfg,const char* config_file,size_t index) {
-    if (cfg.rows>1 && (cfg.negotiated_routing || cfg.sat_fallback || !cfg.fixed_devices.empty()))
-        throw std::runtime_error("multi-row snapshots require automatic population routing without SAT");
-    if (const auto* dir=std::getenv("MGEN_SNAPSHOT_DIR");dir && *dir) {
+    if (cfg.rows>1 && (cfg.negotiated_routing || !cfg.fixed_devices.empty()))
+        throw std::runtime_error("multi-row snapshots require automatic population routing");
+    if (const auto* dir=std::getenv("T7GEN_SNAPSHOT_DIR");dir && *dir) {
         directory=dir;
         std::filesystem::create_directories(directory);
     }
@@ -210,9 +210,9 @@ void CandidateSnapshots::observe(const Cell& cell,const Config& cfg,const Placem
                   {"cpp",n7::width(p)/n7::pitch},{"routes",SearchCheckpoint::encode_routes(routes)},
                   {"resources",resources(routes)},{"parent",parent},{"prepared",nullptr},{"conflict",nullptr},
                   {"prior",prior ? SearchCheckpoint::encode_routes(*prior):Json(nullptr)}};
-        for (const char* key:{"STDGEN_SEED","STDGEN_LAYOUT_WORKERS","STDGEN_ROUTE_THREADS"})
+        for (const char* key:{"T7GEN_SEED","T7GEN_LAYOUT_WORKERS","T7GEN_ROUTE_THREADS"})
             if (const auto* value=std::getenv(key)) rec["environment"][key]=value;
-        if (!parent.empty()) rec["retry_ms"]=std::stoi(std::getenv("MGEN_RETRY_MS"));
+        if (!parent.empty()) rec["retry_ms"]=std::stoi(std::getenv("T7GEN_RETRY_MS"));
         if (cfg.rows>1) {
             bool rejected=false;
             auto input=n7::prepare_row_route(cell,p,cfg,rejected);
@@ -246,7 +246,7 @@ void CandidateSnapshots::recheck(const Cell& cell,const Config& cfg,const Path& 
     validate_trees(routes,p,cfg);
     require(SearchCheckpoint::encode_routes(routes)==rec.at("routes") && rec.at("resources")==resources(routes),"route occupancy");
     if (cfg.rows==1) {
-        require(!std::getenv("MGEN_RETRY_MS"),"retry requires a multi-row forest");
+        require(!std::getenv("T7GEN_RETRY_MS"),"retry requires a multi-row forest");
         require(rec.at("stage")=="single","single-row stage");
         auto geometry=n7::single_row_geometry(cell,p,routes);
         require(geometry && boxes(*geometry)==rec.at("prepared").at("boxes"),"single-row geometry");
@@ -270,7 +270,7 @@ void CandidateSnapshots::recheck(const Cell& cell,const Config& cfg,const Path& 
     }
     placement::RouteConflict checked;
     const auto seed=rec.at("route_seed").get<unsigned>();
-    n7::route_whole(cell,p,cfg,seed,cfg.deadline,nullptr,nullptr,nullptr,input,nullptr,
+    n7::route_whole(cell,p,cfg,seed,cfg.deadline,input,
                     n7::RouteEffort::Replay,nullptr,&checked,&routes);
     const auto missing=rec.at("resources").at("missing").size();
     require(checked.missing==missing && checked.inherited+missing==jobs.size(),"unusable tree");
@@ -291,7 +291,7 @@ void CandidateSnapshots::recheck(const Cell& cell,const Config& cfg,const Path& 
                 for (auto i:indices) accepted.push_back(prior.at(i));
                 prior=std::move(accepted);
             }
-            n7::route_whole(cell,p,cfg,seed,cfg.deadline,nullptr,nullptr,nullptr,input,nullptr,
+            n7::route_whole(cell,p,cfg,seed,cfg.deadline,input,
                             n7::RouteEffort::Replay,nullptr,&inherited,&prior);
             if (!conflict.at("donor_deadline").get<bool>())
                 require(inherited.donor_indices==indices,"donor identities");
@@ -300,7 +300,7 @@ void CandidateSnapshots::recheck(const Cell& cell,const Config& cfg,const Path& 
     }
     search_log("snapshot verified stage=",rec.at("stage")," cpp=",rec.at("cpp")," jobs=",jobs.size(),
                " inherited=",checked.inherited," missing=",missing);
-    if (const auto* retry=std::getenv("MGEN_RETRY_MS")) {
+    if (const auto* retry=std::getenv("T7GEN_RETRY_MS")) {
         int ms=0;
         const std::string token=retry;
         const auto parsed=std::from_chars(token.data(),token.data()+token.size(),ms);
@@ -308,10 +308,10 @@ void CandidateSnapshots::recheck(const Cell& cell,const Config& cfg,const Path& 
                 !directory.empty(),"retry requires 1..45000 ms and a snapshot output directory");
         const auto until=std::min(cfg.deadline,Config::Clock::now()+std::chrono::milliseconds(ms));
         placement::RouteConflict next;
-        const auto result=n7::route_whole(cell,p,cfg,seed,until,nullptr,nullptr,nullptr,input,nullptr,
+        const auto result=n7::route_whole(cell,p,cfg,seed,until,input,
                                           n7::RouteEffort::Deep,nullptr,&next,&routes);
         require(result.size()==jobs.size(),"retry interrupted");
         observe(cell,cfg,p,"retry",rec.at("trial"),rec.at("variant"),seed,result,&next,&routes,file.stem().string());
     }
 }
-} // namespace stdgen
+} // namespace t7gen

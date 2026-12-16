@@ -11,7 +11,7 @@
 #include <random>
 #include <set>
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 namespace paired {
 // Each odd product vertex needs one trail end. Reassigning
 // equivalent gates can eliminate several such ends before row assignment.
@@ -421,7 +421,7 @@ std::vector<Placement> paired_trail_candidates(const Cell& cell,const Config& cf
             auto model=shape;
             model.plan_contacts=model.extend_pode=true;
             auto until=std::min(budget.deadline,Clock::now()+std::chrono::milliseconds(400));
-            auto forest=n7::route_whole(cell,model,cfg,seed,until,nullptr,nullptr,nullptr,{},nullptr,n7::RouteEffort::Local);
+            auto forest=n7::route_whole(cell,model,cfg,seed,until,{},n7::RouteEffort::Local);
             size_t missing=std::count_if(forest.begin(),forest.end(),
                                       [](const NetRoute& n){return !n.connected;});
             if (forest.empty()) continue;
@@ -441,7 +441,7 @@ std::vector<Placement> paired_trail_candidates(const Cell& cell,const Config& cf
             auto model=m.p;
             model.plan_contacts=model.extend_pode=true;
             auto until=std::min(budget.deadline,Clock::now()+std::chrono::milliseconds(680));
-            auto forest=n7::route_whole(cell,model,cfg,seed,until,nullptr,nullptr,nullptr,{},nullptr,n7::RouteEffort::Screen,
+            auto forest=n7::route_whole(cell,model,cfg,seed,until,{},n7::RouteEffort::Screen,
                                        nullptr,nullptr,model.route_seeds.get());
             if (forest.empty()) continue;
             size_t missing=std::count_if(forest.begin(),forest.end(),[](const NetRoute& n){return !n.connected;});

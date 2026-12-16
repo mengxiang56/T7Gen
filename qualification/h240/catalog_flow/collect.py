@@ -6,6 +6,7 @@ from launch import HERE,RAW,run,MASTER,jobs
 import summarize
 from summarize import read
 from measure import write
+from fixture_names import ROUTE_MARKERS
 from qualification_report import VOLTAGE_NOTICE
 SIG=('above','below','left','right')
 def emit(name,fields,rows):write(HERE/name,fields,rows)
@@ -64,7 +65,7 @@ def collect():
             assert sum(a['count'] for a in rows_attr)==int(job['physical_markers'])
         plan=json.loads((d/'plan.json').read_text());ivs=[]
         for line in (d/'fixture.log').read_text().splitlines():
-            if not line.startswith('STDGEN_ROUTE_MARKER\t'):continue
+            if not line.startswith(ROUTE_MARKERS):continue
             _,kind,r,_,box,layer,msg=line.split('\t',6)
             if kind!='Geometry' and 'Regular Wire' not in msg and 'Special Wire' not in msg:continue
             import re

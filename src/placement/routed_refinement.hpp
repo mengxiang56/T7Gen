@@ -1,7 +1,7 @@
 #pragma once
 #include "core.hpp"
 
-namespace stdgen::placement {
+namespace t7gen::placement {
 // True if every electrical device is a bank of parallel fingers
 // with multiple copies in each of at least two rows.
 bool distributed_parallel_banks(const Placement&);

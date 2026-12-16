@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 from library_placement_checks import TapFlanks
+from fixture_names import fixture_top
 from qualification_report import bbox, result, verify_stream, VOLTAGE_NOTICE
 from routed_neighbor_report import check_routes, positions
 
@@ -57,7 +58,7 @@ def audit(job, filled, fill_work, geometry, target, deck):
         raise ValueError('incomplete fill')
 
     drc = filled / 'checks/context'
-    units, markers = result(drc, 'MGEN_CONTEXT', deck)
+    units, markers = result(drc, fixture_top(job.parent), deck)
     rules = dict(re.findall(r'^RULECHECK (\S+)\s+\.+ TOTAL Result Count =\s*(\d+)',
                             (drc / 'DRC.rep').read_text(), re.M))
     if units != 20000 or len(rules) != 7277:

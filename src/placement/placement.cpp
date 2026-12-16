@@ -8,7 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace stdgen {
+namespace t7gen {
 namespace {
 std::string lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -137,4 +137,4 @@ std::vector<Cell> read_cdl(const std::filesystem::path& path) {
     if (cells.empty()) throw std::runtime_error("CDL contains no subcircuits");
     return cells;
 }
-} // namespace stdgen
+} // namespace t7gen
