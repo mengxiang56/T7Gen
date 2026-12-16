@@ -11,7 +11,6 @@ setNanoRouteMode -drouteUseLefPinTaperRule true
 setNanoRouteMode -drouteExpOptimizeTrimPatch true
 setNanoRouteMode -routeExpWithTrimMetal "-layer 2 -mask2 {-pitch 0.24 -core_offset 0.095 -width 0.03 } -mask2 {-pitch 0.24 -core_offset 0.225 -width 0.03 } -mask1 {-pitch 0.24 -core_offset 0.015 -width 0.03 } -mask1 {-pitch 0.24 -core_offset 0.145 -width 0.03 }"
 setNanoRouteMode -routeExpForbiddenTrimMetalNonStandardCell {0.050 0.170}
-if {[info exists ::env(T7GEN_PG_FIXTURE)]} {source [file join [file dirname [info script]] pg_fixture.tcl]}
 routeDesign
 set rmcount 0
 foreach mk [dbGet -e top.markers] {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Foundry TSMC 7nm H240 SVT multi-row control benchmark (original row heights).
 
-Extracts a balanced 16-cell suite (1-row, 2-row, 3-row, 4-row) directly from
+Extracts a balanced 17-cell suite (1-row, 2-row, 3-row, 4-row) directly from
 the licensed foundry LEF + SPICE netlist at --pdk, runs T7Gen at each cell's
 exact original row height, and compares generated area/width and routability
 against the original foundry footprints.

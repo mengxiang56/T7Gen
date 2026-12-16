@@ -1,8 +1,6 @@
 # Run with the H240/P57 PAR LEF and technology LEF matching the DRC stack.
-foreach option {BUILD_PLACEMENT PG_FIXTURE} {
-    if {![info exists ::env(T7GEN_$option)] && [info exists ::env(STDGEN_$option)]} {
-        set ::env(T7GEN_$option) $::env(STDGEN_$option)
-    }
+if {![info exists ::env(T7GEN_BUILD_PLACEMENT)] && [info exists ::env(STDGEN_BUILD_PLACEMENT)]} {
+    set ::env(T7GEN_BUILD_PLACEMENT) $::env(STDGEN_BUILD_PLACEMENT)
 }
 set kit $::env(N7_ROOT)
 set lib tcbn07_bwph240l8p57pd_base_svt
@@ -49,7 +47,6 @@ floorPlan -site core -s $core_width $core_height 0 0 0 0
 # The physical leaf rails use mask 2 for VDD and mask 1 for VSS.
 # At this floorplan origin the PG followpin at y=0 is VDD.
 set m0_masks {2 1 2 1 2 1 2 1 2 1}
-if {[info exists ::env(T7GEN_PG_FIXTURE)]} {set m0_masks {1 2 1 2 1 2 1 2 1 2}}
 add_tracks -pitch_pattern {m0 offset 0.0 pitch 0.06 {pitch 0.04 repeat 3} pitch 0.06 pitch 0.06 {pitch 0.04 repeat 3} pitch 0.06} \
     -mask_pattern [concat m0 $m0_masks {m1 2 1 m2 2 1 m3 1 2}] \
     -offset {m1 vert 0.0 m2 horiz 0.02 m3 vert 0.0 m4 horiz 0.056 m5 vert 0 m6 horiz 0.056 m7 vert 0 m8 horiz 0.056 m9 vert 0}

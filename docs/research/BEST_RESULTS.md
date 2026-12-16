@@ -18,7 +18,9 @@ E26-retire-final，`ce5e6f51` 对 `ee1f5af0`。M2，种子 1、7，每次上限 
 
 ## 2026-12-15 · 纳入 E26-night-search
 
-[历史最佳](catalog/best-m2.tsv)和[隔离填充筛查](catalog/best-m2-isolated.tsv)各 78 组。两表均更新了四行 MID200 和 MUL100 的同面积结果。MID200 为 35 CPP、21636 nm、109 孔，MUL100 为 19 CPP、9024 nm、60 孔，两者均零浮填。此前的 [历史表](catalog/best-m2-before-night.tsv)和[隔离表](catalog/best-m2-isolated-before-night.tsv)保留。历史 T7DRC 结论绑定原先的受测文件。
+[历史最佳](catalog/best-m2.tsv)和[隔离填充筛查](catalog/best-m2-isolated.tsv)各 78 组。两表均更新了四行 MID200 和 MUL100 的同面积结果。MID200 为 35 CPP、21636 nm、109 孔，MUL100 为 19 CPP、9024 nm、60 孔，两者均零浮填。[夜间搜索前的 78 组](catalog/best-m2-before-night.tsv)保留。历史 T7DRC 结论绑定原先的受测文件。
+
+从 MAC 六拓扑扩展前到夜间搜索前，六个历史时点的原资格表和隔离填充表逐字节相同，以下各时点共用一张表。V15 之前两表有差异，仍分别保留。当前两表按各自口径独立更新。
 
 按二进制汇总的 [R09](catalog/best-m2-1a269307.tsv) 28 组和 [R10](catalog/best-m2-ce5e6f51.tsv) 29 组包含不同预算。等预算比较查 [25 组配对表](catalog/r09-r10-3600.tsv)。独立 CCI 覆盖范围沿用各批记录。
 
@@ -32,21 +34,21 @@ E26-retire-final，`ce5e6f51` 对 `ee1f5af0`。M2，种子 1、7，每次上限 
 
 ## 2026-12-13 · R09
 
-[安装版 23 组](catalog/best-m2-1a269307-before-night.tsv) · [实物和独立 CCI](../../research_data/work/01a26f72-root/delivery/results.tsv) · [配对、扩种和近解](handoffs/2026-12-13-fusion.md) · [全历史 77 组](catalog/best-m2.tsv) · [隔离填充 77 组](catalog/best-m2-isolated.tsv)。上一轮 71 组保留为 [原资格](catalog/best-m2-before-r09.tsv) 和 [隔离填充](catalog/best-m2-isolated-before-r09.tsv)。FAN132 四行 23，MID200 四行 35，DIA184 四行 34，MUL100 四行 20，ALIGN148 八行 29。E26-Fnear 有 40 张真实回放，13 张末网加深无闭合。
+[安装版 23 组](catalog/best-m2-1a269307-before-night.tsv) · [实物和独立 CCI](../../research_data/work/01a26f72-root/delivery/results.tsv) · [配对、扩种和近解](handoffs/2026-12-13-fusion.md) · [R09 完成后、R10 之前的 77 组](catalog/best-m2-before-r10.tsv) · [R09 之前的 71 组](catalog/best-m2-before-r09.tsv)。FAN132 四行 23，MID200 四行 35，DIA184 四行 34，MUL100 四行 20，ALIGN148 八行 29。E26-Fnear 有 40 张真实回放，13 张末网加深无闭合。
 
 ## 2026-12-13 · FAN132 三种单元
-[同高优胜与接入备选](handoffs/2026-12-13-fanleaf.md) · [安装版 58 组](catalog/best-m2-01702e96.tsv) · [历史原资格 71 组](catalog/best-m2.tsv) · [填充筛选 71 组](catalog/best-m2-isolated.tsv)。新增 FCICOD1 单行和双行、FCISD1 双行、NR2D1 单行，原索引保留。
+[同高优胜与接入备选](handoffs/2026-12-13-fanleaf.md) · [安装版 58 组](catalog/best-m2-01702e96.tsv) · [跨版本 71 组](catalog/best-m2-before-r09.tsv)。新增 FCICOD1 单行和双行、FCISD1 双行、NR2D1 单行，原索引保留。
 
 ## 2026-12-13 · MAC 六组 900 秒
-[五组优胜和两张全接入备选](handoffs/2026-12-13-mac6-scale.md) · [安装版 54 组](catalog/best-m2-01702e96-before-fanleaf.tsv) · [历史原资格 67 组](catalog/best-m2-before-fanleaf.tsv) · [填充筛选 67 组](catalog/best-m2-isolated-before-fanleaf.tsv)。四行增加 MUL100、FAN132、MID200，更新 DIA184 和 FA4。旧表见下节。
+[五组优胜和两张全接入备选](handoffs/2026-12-13-mac6-scale.md) · [安装版 54 组](catalog/best-m2-01702e96-before-fanleaf.tsv) · [跨版本 67 组](catalog/best-m2-before-fanleaf.tsv)。四行增加 MUL100、FAN132、MID200，更新 DIA184 和 FA4。旧表见下节。
 
 ## 2026-12-13 · MAC 六拓扑扩展
 
-[跨高度最佳图、接入备选和近解](handoffs/2026-12-13-mac6.md) · [安装版 51 组](catalog/best-m2-01702e96-before-mac900.tsv) · [历史原资格 64 组](catalog/best-m2-before-mac900.tsv) · [填充筛选 64 组](catalog/best-m2-isolated-before-mac900.tsv)。本轮增加 7 个行数组合，原表保留在同名加 `-before-mac6` 的文件中。下节 44/57 组为 V15 原交付时点。
+[跨高度最佳图、接入备选和近解](handoffs/2026-12-13-mac6.md) · [安装版 51 组](catalog/best-m2-01702e96-before-mac900.tsv) · [跨版本 64 组](catalog/best-m2-before-mac900.tsv)。本轮增加 7 个行数组合，原表保留在同名加 `-before-mac6` 的文件中。下节 44/57 组为 V15 原交付时点。
 
 ## 2026-12-13 · 01702e96
 
-[安装版 M2 的 44 组](catalog/best-m2-01702e96-before-mac6.tsv) · [跨版本隔离填充 57 组](catalog/best-m2-isolated-before-mac6.tsv) · [原资格 57 组](catalog/best-m2-before-mac6.tsv) · [V15 配对、回归及恢复入口](handoffs/2026-12-13-v15.md)
+[安装版 M2 的 44 组](catalog/best-m2-01702e96-before-mac6.tsv) · [跨版本 57 组](catalog/best-m2-before-mac6.tsv) · [V15 配对、回归及恢复入口](handoffs/2026-12-13-v15.md)
 
 按原 CDL、M2 和行数选优。下列均通过电气回读、LEF、填充筛选和独立 CCI。浮空填充不为零，未做正式 T7DRC。跨版本记录含独立原型。以交接中的安装版配对比较 c21。
 
@@ -79,7 +81,7 @@ E26-Ujoint 的 192 管四行 35 CPP 是真实缺一网候选，见 run-2ce4bf574
 
 ## 之前交付的跨版本快照
 
-[M2 组内最佳 53 条](catalog/best-m2-before-frontier.tsv) 含完整 CDL 摘要、实验、来源路径与运行 ID。[迁移时索引](catalog/best-m2-r00.tsv)另存。下表是历史跨版本的入围实物，包含未合入原型和重复导出。它们证明曾经产生过这些图，不能保证当前二进制能复现，也不能证明通过正式 T7DRC。[入围和排序口径](knowledge/evaluation.md)。
+[M2 组内最佳 53 条](catalog/best-m2-before-frontier.tsv) 含完整 CDL 摘要、实验、来源路径与运行 ID。[迁移时索引](catalog/best-m2-r00.tsv)和 [E26 回放后索引](catalog/best-m2-e26-replay.tsv)各 42 组。仅 AO33D1 双行换为 run-9170e66a467af7bce0701ec6，同为 9 CPP，加权线长从 2720 降至 2580 nm，过孔从 15 增至 16。下表是历史跨版本的入围实物，包含未合入原型和重复导出。它们证明曾经产生过这些图，不能保证当前二进制能复现，也不能证明通过正式 T7DRC。[入围和排序口径](knowledge/evaluation.md)。
 
 |对象|行×CPP|行·CPP|加权 nm|过孔|浮空|run- 后缀|
 |---|---:|---:|---:|---:|---:|---|
