@@ -39,6 +39,22 @@ mem audit --baseline
 
 near 默认列前 20 条，missing 为最多缺网数。只从有 printed_cpp 的 native-layout 及同 trial 的 route-result、feedback-route、deep-route 取任务数为正、部分连通时缺网最少的一行。同一 trial 可能后来成功。反馈可能移动布局，宽度是父候选日志值。这里是历史试布线索，**不能据此还原坐标、宣称最终失败或计算成功率**。用 show 找 log，再用 gzip -cd 和行号回看。多线程日志交错，必须按同一 trial 关联，禁止用最近的上一条布局行代替。没有日志的实物不会冒充近解。
 
+## 恢复压缩的工作文件
+
+2026-12-16 起，部分已结束实验的工作目录用 `native.log.gz`、`cci.log.gz` 和 `snapshots/records.zip` 链接到本机归档对象。归档对象只读使用。不要对链接执行原地写入。已有 `show`、`best`、`near` 和台账备份命令保持原用法。重新导入优先读原日志，缺少原日志时会读相应的 gzip 文件。
+
+运行要求普通文件的历史脚本、枚举 `snapshots/*.json` 或设置 `MGEN_RECHECK` 之前，先恢复相应运行。下例在项目根目录执行。命令输出恢复路径，校验压缩对象与解压文件的 SHA-256，已存在且内容相同的文件会复用，内容冲突时停止。压缩对象继续保留。
+
+```bash
+python3 -B tools/research/memory.py restore run-55ca1ba3b50908d76cfad936
+```
+
+也可传入本机台账 `work/` 下的原始文件路径或子目录路径，按需还原单个文件或该目录中的归档文件。目录较大时先检查磁盘余量。直接读日志可用 `gzip -cd native.log.gz`。旧工具扫描整批文件之前应先按批次目录恢复，避免只读到保留的少数未压缩样本。
+
+独立备份使用 `python3 -B tools/research/memory.py --home /绝对路径/备份 restore 运行ID`，输出位于备份的 `work/`。有快照包的运行还可恢复包内留存的配置、原 CDL、状态以及存在的接口和映射文件。仅有日志压缩记录的运行只恢复日志。其余输入和生成器按原实验的 `show` 和 `evidence` 记录取得，回放仍要求对应版本。备份覆盖台账对象和索引，工作目录里其他未入库的文件需另行保管。
+
+[压缩范围、验证和备份](handoffs/2026-12-16-compression.md) · [快照重验](SNAPSHOT.md)
+
 ## 每轮工作协议
 
 先核对当前授权、源码差量、机器上真实进程和资源占用。每个 Agent 使用不同的对话 ID 加角色后缀。下面的占位符仅示范，不直接运行。修改时填 show 返回的实际 rev，不能猜测版本。

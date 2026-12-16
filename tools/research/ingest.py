@@ -2,10 +2,12 @@
 from concurrent.futures import ProcessPoolExecutor
 from collections import Counter
 from pathlib import Path
+import gzip
 import json
 import re
 import sys
 import signal
+import zlib
 from ledger import ROOT, archive, digest, encode, get, save_run
 
 LAYOUT = re.compile(r"^native-layout trial=(\d+) source=(\w+) .*?printed_cpp=(\d+)\b")
@@ -91,9 +93,20 @@ def read_run(args):
                    result="failed" if rc else "no_single_gds")
     trials = []
     for name in ("native.log", "run.log"):
-        if (d/name).is_file():
-            trials = near_trials(store("log", d/name, "log.gz").decode(errors="replace"))
-            break
+        plain, packed = d/name, d/(name + ".gz")
+        if plain.is_file():
+            data = plain.read_bytes()
+        elif packed.is_file() or packed.is_symlink():
+            # Recreate the original run identity even after local log compression.
+            try:
+                data = gzip.decompress(packed.read_bytes())
+            except (OSError, EOFError, zlib.error) as exc:
+                raise ValueError(f"unreadable compressed log {packed}") from exc
+        else:
+            continue
+        files["log"] = archive(home, data, "log.gz")
+        trials = near_trials(data.decode(errors="replace"))
+        break
     if (d/"run.json").is_file():
         store("run", d/"run.json", "json")
     paths = sorted((d/"gds").glob("*.gds*")) + sorted(d.glob("*.gds*"))

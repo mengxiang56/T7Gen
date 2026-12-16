@@ -1,17 +1,19 @@
 """Run with python3 -B -m unittest discover -s tests/research."""
 from concurrent.futures import ThreadPoolExecutor
+import gzip
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 TOOLS = Path(__file__).resolve().parents[2]/"tools/research"
 sys.path.insert(0, str(TOOLS))
 import ingest
 import memory
-from ledger import connect
+from ledger import archive, connect, digest
 
 
 class Memory(unittest.TestCase):
@@ -118,6 +120,15 @@ class Memory(unittest.TestCase):
             "deep-route trial=40 variant=3 jobs=54 disconnected=4 missing=a,b,c,d,\n")
         self.assertIn("failed",self.runcli("import","E1",d).stdout)
         self.assertIn("unchanged",self.runcli("import","E1",d).stdout)
+        plain, packed = d/"native.log", d/"native.log.gz"
+        original = plain.read_bytes()
+        packed.write_bytes(gzip.compress(original))
+        plain.unlink()
+        self.assertIn("unchanged",self.runcli("import","E1",d).stdout)
+        packed.write_bytes(b"broken")
+        self.assertIn("unreadable compressed log",self.runcli("import","E1",d,ok=False).stderr)
+        plain.write_bytes(original)
+        self.assertIn("unchanged",self.runcli("import","E1",d).stdout)
         self.assertIn("a,b,c,d",self.runcli("near","--cpp","18","--missing","4").stdout)
         self.assertNotIn("run-",self.runcli("best").stdout)
         (d/"status.json").write_text('{"rc":0,"cdl":"stale"}')
@@ -126,6 +137,42 @@ class Memory(unittest.TestCase):
         db.execute("UPDATE near SET missing=1")
         db.close()
         self.runcli("audit",ok=False)
+
+    def test_restore_work(self):
+        self.create()
+        db = connect(self.home)
+        data = b'{"trial":1}\n'
+        name = digest(data) + ".json"
+        pack = self.path/"records.zip"
+        with zipfile.ZipFile(pack, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(name, data)
+        def record(path, raw):
+            return [path, digest(raw), len(raw), 0o600, 1234567890000000000]
+        snap = "case/snapshots/" + name
+        groups = [
+            dict(run="run-test", sidecar="case/snapshots/records.zip",
+                 object=archive(self.home, pack.read_bytes(), "blob"), files=[record(snap, data)]),
+            dict(run="run-test", sidecar="case/native.log.gz",
+                 object=archive(self.home, b"log", "log.gz"), files=[record("case/native.log", b"log")])]
+        index = gzip.compress(json.dumps(dict(version=1, groups=groups)).encode())
+        db.execute("INSERT INTO evidence VALUES(?,?)",
+                   ("E1/work-index-v1.json.gz",archive(self.home,index,"blob")))
+        db.close()
+        copy = self.path/"copy"
+        self.runcli("backup",copy)
+        work = copy/"work"
+        self.runcli("restore",work/snap,home=copy)
+        self.assertEqual((work/snap).read_bytes(),data)
+        self.assertFalse((work/"case/native.log").exists())
+        self.runcli("restore","run-test",home=copy)
+        self.assertEqual((work/"case/native.log").read_bytes(),b"log")
+        (work/snap).write_bytes(b"new")
+        self.runcli("restore",work/"case",home=copy,ok=False)
+        self.assertEqual((work/snap).read_bytes(),b"new")
+        (work/snap).unlink()
+        (copy/groups[0]["object"]).write_bytes(b"broken")
+        self.runcli("restore",work/snap,home=copy,ok=False)
+        self.assertFalse((work/snap).exists())
 
     def test_backup(self):
         self.create()

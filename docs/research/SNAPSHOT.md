@@ -1,5 +1,7 @@
 # R05 候选快照与回放
 
+**已压缩的历史运行** 若目录含 `snapshots/records.zip`，先在项目根目录运行 `python3 -B tools/research/memory.py restore 运行ID`，再按下文从运行目录重验。只需要某个候选时也可以把运行 ID 换成原 JSON 路径。旧二进制要求原始哈希文件名和原始字节。直接枚举压缩目录中的 JSON 会漏掉已归档的候选。[恢复步骤](README.md#恢复压缩的工作文件)
+
 ## 已实现的阶段回放（2026-12-13，schema 2）
 
 在实验包目录执行。每次使用独立目录，`MGEN_BIN` 指向采集时的同一可执行文件，`RECORD` 取日志中 `snapshot ... file=` 的完整文件名。快照含器件、网名及工艺数据，随实验归档到本机台账。导入包后另用 `memory.py attach` 存快照和二进制，见[本轮交接](handoffs/2026-12-13-replay.md)。

@@ -80,6 +80,8 @@ def parser():
     f.add_argument("right")
     f = cmd.add_parser("backup")
     f.add_argument("destination", type=Path)
+    f = cmd.add_parser("restore", help="restore archived logs and snapshots without overwriting files")
+    f.add_argument("target", help="run ID, original file or directory under the ledger work directory")
     return p
 
 
@@ -294,7 +296,7 @@ def audit(db, home, baseline=False):
 def main():
     args = parser().parse_args()
     home = args.home.resolve() if args.home else default_home()
-    if args.cmd in ("audit","backup") and not (home/"memory.sqlite3").is_file():
+    if args.cmd in ("audit","backup","restore") and not (home/"memory.sqlite3").is_file():
         raise ValueError("missing ledger")
     db = connect(home)
     if not db.execute("SELECT 1 FROM runs LIMIT 1").fetchone():
@@ -343,6 +345,9 @@ def main():
                      left=l["rank"],right=r["rank"],delta_area_metal_vias=[b-a for a,b in zip(l["rank"][:3],r["rank"])]))
     elif args.cmd == "search":
         search(db,args)
+    elif args.cmd == "restore":
+        from restore import restore
+        print(restore(db, home, args.target))
     elif args.cmd == "backup":
         import shutil
         dest = args.destination.resolve()
