@@ -7,7 +7,7 @@ MGen 是 **TSMC 7nm（H240/P57、两鳍 SVT）** 专用的标准单元与融合�
 - 正式全库邻居验收（MDRC）见 [docs/MDRC.md](docs/MDRC.md)
 - 工程协作与方向红线见 [AGENTS.md](AGENTS.md)
 - 当前研发基线、实物索引和跨会话恢复见 [研发状态](docs/research/STATE.md) 与 [台账手册](docs/research/README.md)
-- 历史交接文档与实验产物归档于 [archive/](archive)（仅作追溯）
+- 早期交接和实验资料仅在本机 `archive/` 留存。清理前曾纳入 Git 的文件可用 `git ls-tree -r bd78146 -- archive/` 查询。
 
 ---
 
@@ -165,4 +165,4 @@ GDS 写出、晶体管网表回读、LEF 导出和 MDRC 各自有独立的通过
 | `tools/` | 行数扫描、原库对照、LVS 评估、电气回读与研发记忆管理 |
 | `tests/` | 5 个 H240 C++ 单元测试及 H240 NAND2 冒烟夹具 |
 | `docs/` | 当前有效的架构说明与 MDRC 手册 |
-| `archive/` | 历史交接日志与实验产物，仅供追溯 |
+| `archive/` | 本机可选的历史资料，Git 忽略。部分重复实物使用硬链接，修改前先复制到独立目录 |

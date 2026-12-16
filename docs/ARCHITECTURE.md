@@ -27,7 +27,7 @@ StdGen/
 │   └── fixtures/                 # H240 NAND2 冒烟夹具
 ├── third_party/                  # nlohmann/json
 ├── docs/                         # 当前真源架构文档与 MDRC 手册
-├── archive/
+├── archive/                      # 本机可选，Git 忽略，构建与当前回放无需此目录
 │   ├── docs/                     # 历史 MGen-HANDOFF 与旧 README（仅追溯）
 │   └── results/                  # 历史实验数据与报告（仅追溯）
 ├── reconstruction/tsmc7/

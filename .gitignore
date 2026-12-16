@@ -31,16 +31,8 @@ cmake-build-*/
 *.gds
 *.gds2
 
-# Keep archived reports and hand-written experiment tools.
-/archive/results/**/*
-!/archive/results/.gitignore
-!/archive/results/**/
-!/archive/results/**/*.md
-!/archive/results/tsmc7-library-test/test_generation.py
-!/archive/results/tsmc7-nand2-pex/compare.py
-!/archive/results/tsmc7-native-multirow/*/evidence-tools/*.cpp
-!/archive/results/tsmc7-native-multirow/*/run-support/observer.cpp
-!/archive/results/tsmc7-native-multirow/*/run-support/time-limit.diff
+# Historical experiments and reports are local only.
+/archive/
 
 # Shared local research ledger and generated physical evidence
 /research_data/
