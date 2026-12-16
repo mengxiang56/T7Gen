@@ -109,7 +109,9 @@ python3 tools/h240_readback.py run1/cell.gds2 cell.cdl --compare run2/cell.gds2 
 
 ### 复测和回读
 
-`tools/row_sweep.py` 默认保留配置指定的候选和精修方式。需要枚举备选与宽度中间结果时加 `--mode enumerate`。每次运行先写 `run.json`，结束后核对 `generation.json`、实印宽度和产物。初筛、反馈和 Deep 的最佳记录分别列出，空任务不计。布局变化可能改变任务分母。
+`tools/row_sweep.py` 默认保留配置指定的候选和精修方式。需要枚举备选与宽度中间结果时加 `--mode enumerate`。多行固定宽度实验在配置中设置 `para.H240_FIXED_WIDTH_NM`，取不小于 114 的 57 nm 整数倍。比较多个固定宽度时，每个宽度分别运行并使用独立输出目录。
+
+每次运行先写 `run.json`，结束后核对 `generation.json`、实印宽度和产物。初筛、反馈和 Deep 的最佳记录分别列出，空任务不计。布局变化可能改变任务分母。
 
 安装 Python 的 `klayout` 和 `networkx` 后可独立复查平铺 GDS 和原 CDL。按实际配置填写金属上限，支持 2、3、4。可用原库 GDS 对浮空位置逐点归因，保留未豁免的严格计数。
 
@@ -160,7 +162,7 @@ GDS 写出、晶体管网表回读、LEF 导出和 MDRC 各自有独立的通过
 | `src/` | C++17 生成器核心源码（`io/`、`placement/`、`routing/`、`tech/tsmc7/`） |
 | `runtime/` | 运行时随二进制部署的 `h240_sat/` 与 `h240_lef/` Python 模块 |
 | `qualification/h240/` | 正式 MDRC 全库邻居验收流水线（`reconstruction/tsmc7/run_h240_fixture.sh` 保留为兼容转发入口） |
-| `tools/` | `row_sweep.py`、`evaluate_rows.py` 与受控库打包工具 |
+| `tools/` | 行数扫描、原库对照、LVS 评估、电气回读与研发记忆管理 |
 | `tests/` | 5 个 H240 C++ 单元测试及 H240 NAND2 冒烟夹具 |
 | `docs/` | 当前有效的架构说明与 MDRC 手册 |
-| `archive/` | 历史交接日志、退役旧脚本及历史实验产物（非当前开发真源） |
+| `archive/` | 历史交接日志与实验产物，仅供追溯 |

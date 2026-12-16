@@ -21,7 +21,7 @@ StdGen/
 │   └── h240_lef/                 # 随可执行文件部署的 LEF 导出与公共模块
 ├── qualification/
 │   └── h240/                     # 正式 MDRC 全库 1,122 邻居验收流水线（catalog_flow、Tcl、配置）
-├── tools/                        # 行数扫描 row_sweep、LVS 评估 evaluate_rows、受控库打包
+├── tools/                        # 行数扫描、原库对照、LVS 评估、电气回读与研发记忆管理
 ├── tests/
 │   ├── unit/                     # 5 个 H240 C++ 单元测试源码与夹具数据
 │   └── fixtures/                 # H240 NAND2 冒烟夹具
@@ -29,7 +29,6 @@ StdGen/
 ├── docs/                         # 当前真源架构文档与 MDRC 手册
 ├── archive/
 │   ├── docs/                     # 历史 MGen-HANDOFF 与旧 README（仅追溯）
-│   ├── legacy/                   # 已退役的无活跃引用旧模板与诊断脚本
 │   └── results/                  # 历史实验数据与报告（仅追溯）
 ├── reconstruction/tsmc7/
 │   └── run_h240_fixture.sh       # 兼容转发包装脚本（转发至 qualification/h240/run_h240_fixture.sh）
